@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Pin wolf 0.2.42, lupin 0.1.63 and the std the 0.2.42 archives bundle (`d58f9e1c`).
+
 ## 0.1.0 — 2026-11-27
 
 - First 0.1.0 release of the implemented core utilities. Existing per-utility compatibility boundaries and named refusals remain; this is not a claim of complete GNU coreutils parity.
