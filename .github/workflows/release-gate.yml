@@ -90,6 +90,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: the Linux rows' image is held by one digest (ci/image-pin-test.py)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: python3 -I ci/image-pin-test.py
+
       - name: the bench tool, and macOS's GNU
         shell: bash
         run: |
@@ -147,7 +152,7 @@ jobs:
         run: |
           set -euo pipefail
           docker run --rm --memory 4g -e BORE_UTMP_CONTAINER=1 \
-            -v "$PWD:/lane:ro" -w /lane ubuntu:24.04 bash -c '
+            -v "$PWD:/lane:ro" -w /lane ubuntu:24.04@sha256:534baea6a22c03a63003dbc8dbe78fe34bc0d7e595d9a9dc9834884ff530eb55 bash -c '
               set -euo pipefail
               ulimit -c 0
               apt-get update -qq
@@ -229,7 +234,7 @@ jobs:
 
       - name: rm, mv and cp where / is disposable (a throwaway container)
         if: runner.os == 'Linux'
-        run: tools/roottest --engine docker --image ubuntu:24.04 --gnu .gnu-bin/bin
+        run: tools/roottest --engine docker --image ubuntu:24.04@sha256:534baea6a22c03a63003dbc8dbe78fe34bc0d7e595d9a9dc9834884ff530eb55 --gnu .gnu-bin/bin
 
       - name: kill -l and -t of every number, against GNU (boreutils#34, #41)
         run: |
@@ -239,8 +244,8 @@ jobs:
       - name: kill where it sends (a throwaway container a case)
         if: runner.os == 'Linux'
         run: |
-          tools/killtest-selftest --engine docker --image ubuntu:24.04 --gnu .gnu-bin/bin
-          tools/killtest --engine docker --image ubuntu:24.04 --gnu .gnu-bin/bin
+          tools/killtest-selftest --engine docker --image ubuntu:24.04@sha256:534baea6a22c03a63003dbc8dbe78fe34bc0d7e595d9a9dc9834884ff530eb55 --gnu .gnu-bin/bin
+          tools/killtest --engine docker --image ubuntu:24.04@sha256:534baea6a22c03a63003dbc8dbe78fe34bc0d7e595d9a9dc9834884ff530eb55 --gnu .gnu-bin/bin
 
       - name: kill where it sends (this runner, the test's own children)
         if: runner.os == 'macOS'
@@ -254,8 +259,8 @@ jobs:
           echo "the runner's core pattern: $(cat /proc/sys/kernel/core_pattern)"
           sudo sysctl -w kernel.core_pattern=core.%p
           export BORE_CORE_REQUIRE=1
-          tools/timeouttest-selftest --engine docker --image ubuntu:24.04 --gnu .gnu-bin/bin
-          tools/timeouttest --engine docker --image ubuntu:24.04 --gnu .gnu-bin/bin
+          tools/timeouttest-selftest --engine docker --image ubuntu:24.04@sha256:534baea6a22c03a63003dbc8dbe78fe34bc0d7e595d9a9dc9834884ff530eb55 --gnu .gnu-bin/bin
+          tools/timeouttest --engine docker --image ubuntu:24.04@sha256:534baea6a22c03a63003dbc8dbe78fe34bc0d7e595d9a9dc9834884ff530eb55 --gnu .gnu-bin/bin
 
       - name: timeout where it runs a command (this runner, a session a case)
         if: runner.os == 'macOS'
@@ -269,8 +274,8 @@ jobs:
       - name: the identity tools as root and as users (a throwaway container a case)
         if: runner.os == 'Linux'
         run: |
-          tools/idtest-selftest --engine docker --image ubuntu:24.04 --gnu .gnu-bin/bin
-          tools/idtest --engine docker --image ubuntu:24.04 --gnu .gnu-bin/bin
+          tools/idtest-selftest --engine docker --image ubuntu:24.04@sha256:534baea6a22c03a63003dbc8dbe78fe34bc0d7e595d9a9dc9834884ff530eb55 --gnu .gnu-bin/bin
+          tools/idtest --engine docker --image ubuntu:24.04@sha256:534baea6a22c03a63003dbc8dbe78fe34bc0d7e595d9a9dc9834884ff530eb55 --gnu .gnu-bin/bin
 
       - name: the identity tools on this runner, as its own user
         if: runner.os == 'macOS'
@@ -279,8 +284,8 @@ jobs:
       - name: cat where its input is its output (a throwaway container a case)
         if: runner.os == 'Linux'
         run: |
-          tools/inouttest-selftest --engine docker --image ubuntu:24.04 --gnu .gnu-bin/bin
-          tools/inouttest --engine docker --image ubuntu:24.04 --gnu .gnu-bin/bin
+          tools/inouttest-selftest --engine docker --image ubuntu:24.04@sha256:534baea6a22c03a63003dbc8dbe78fe34bc0d7e595d9a9dc9834884ff530eb55 --gnu .gnu-bin/bin
+          tools/inouttest --engine docker --image ubuntu:24.04@sha256:534baea6a22c03a63003dbc8dbe78fe34bc0d7e595d9a9dc9834884ff530eb55 --gnu .gnu-bin/bin
 
       - name: cat where its input is its output (this runner, under a file-size limit)
         if: runner.os == 'macOS'
@@ -349,7 +354,7 @@ jobs:
 
       - name: kill where it sends, through bore's links (a throwaway container a case)
         if: ${{ !cancelled() && steps.bore.outcome == 'success' && runner.os == 'Linux' }}
-        run: tools/killtest --engine docker --image ubuntu:24.04 --gnu .gnu-bin/bin --bin "$BORE_LINKS"
+        run: tools/killtest --engine docker --image ubuntu:24.04@sha256:534baea6a22c03a63003dbc8dbe78fe34bc0d7e595d9a9dc9834884ff530eb55 --gnu .gnu-bin/bin --bin "$BORE_LINKS"
 
       - name: kill where it sends, through bore's links (this runner, the test's own children)
         if: ${{ !cancelled() && steps.bore.outcome == 'success' && runner.os == 'macOS' }}
@@ -357,7 +362,7 @@ jobs:
 
       - name: the identity tools through bore's links, as root and as users (a throwaway container a case)
         if: ${{ !cancelled() && steps.bore.outcome == 'success' && runner.os == 'Linux' }}
-        run: tools/idtest --engine docker --image ubuntu:24.04 --gnu .gnu-bin/bin --bin "$BORE_LINKS"
+        run: tools/idtest --engine docker --image ubuntu:24.04@sha256:534baea6a22c03a63003dbc8dbe78fe34bc0d7e595d9a9dc9834884ff530eb55 --gnu .gnu-bin/bin --bin "$BORE_LINKS"
 
       - name: the identity tools through bore's links, on this runner as its own user
         if: ${{ !cancelled() && steps.bore.outcome == 'success' && runner.os == 'macOS' }}
@@ -365,11 +370,11 @@ jobs:
 
       - name: rm, mv and cp through bore's links, where / is disposable (a throwaway container)
         if: ${{ !cancelled() && steps.bore.outcome == 'success' && runner.os == 'Linux' }}
-        run: tools/roottest --engine docker --image ubuntu:24.04 --gnu .gnu-bin/bin --bin "$BORE_LINKS"
+        run: tools/roottest --engine docker --image ubuntu:24.04@sha256:534baea6a22c03a63003dbc8dbe78fe34bc0d7e595d9a9dc9834884ff530eb55 --gnu .gnu-bin/bin --bin "$BORE_LINKS"
 
       - name: cat through bore's links, where its input is its output (a throwaway container a case)
         if: ${{ !cancelled() && steps.bore.outcome == 'success' && runner.os == 'Linux' }}
-        run: tools/inouttest --engine docker --image ubuntu:24.04 --gnu .gnu-bin/bin --bin "$BORE_LINKS"
+        run: tools/inouttest --engine docker --image ubuntu:24.04@sha256:534baea6a22c03a63003dbc8dbe78fe34bc0d7e595d9a9dc9834884ff530eb55 --gnu .gnu-bin/bin --bin "$BORE_LINKS"
 
       - name: cat through bore's links, where its input is its output (this runner, under a file-size limit)
         if: ${{ !cancelled() && steps.bore.outcome == 'success' && runner.os == 'macOS' }}
@@ -489,8 +494,8 @@ jobs:
         run: tools/fetch-toolchain
       - name: inouttest (a throwaway container a case)
         run: |
-          tools/inouttest-selftest --engine docker --image ubuntu:24.04 --gnu .gnu-bin/bin
-          tools/inouttest --engine docker --image ubuntu:24.04 --gnu .gnu-bin/bin
+          tools/inouttest-selftest --engine docker --image ubuntu:24.04@sha256:534baea6a22c03a63003dbc8dbe78fe34bc0d7e595d9a9dc9834884ff530eb55 --gnu .gnu-bin/bin
+          tools/inouttest --engine docker --image ubuntu:24.04@sha256:534baea6a22c03a63003dbc8dbe78fe34bc0d7e595d9a9dc9834884ff530eb55 --gnu .gnu-bin/bin
 
   kill:
     name: kill, measured and repeated (boreutils#36, #34)
@@ -535,7 +540,7 @@ jobs:
           if [ "$RUNNER_OS" = "macOS" ]; then
             kt="tools/killtest --engine none --gnu .gnu-bin/bin"
           else
-            kt="tools/killtest --engine docker --image ubuntu:24.04 --gnu .gnu-bin/bin"
+            kt="tools/killtest --engine docker --image ubuntu:24.04@sha256:534baea6a22c03a63003dbc8dbe78fe34bc0d7e595d9a9dc9834884ff530eb55 --gnu .gnu-bin/bin"
           fi
           $kt --record placing: | grep '^#' || true
           bad=0
@@ -564,7 +569,7 @@ jobs:
           if [ "$RUNNER_OS" = "macOS" ]; then
             kt="tools/killtest --engine none --gnu .gnu-bin/bin"
           else
-            kt="tools/killtest --engine docker --image ubuntu:24.04 --gnu .gnu-bin/bin"
+            kt="tools/killtest --engine docker --image ubuntu:24.04@sha256:534baea6a22c03a63003dbc8dbe78fe34bc0d7e595d9a9dc9834884ff530eb55 --gnu .gnu-bin/bin"
           fi
           printf '[[case]]\nname = "retired: {pid0} -l"\nargs = ["{pid0}", "-l"]\n' > "$RUNNER_TEMP/retired.toml"
           red=0
@@ -615,8 +620,8 @@ jobs:
             echo "the runner's core pattern: $(cat /proc/sys/kernel/core_pattern)"
             sudo sysctl -w kernel.core_pattern=core.%p
             export BORE_CORE_REQUIRE=1
-            tt="tools/timeouttest --engine docker --image ubuntu:24.04 --gnu .gnu-bin/bin"
-            tools/timeouttest-selftest --engine docker --image ubuntu:24.04 --gnu .gnu-bin/bin
+            tt="tools/timeouttest --engine docker --image ubuntu:24.04@sha256:534baea6a22c03a63003dbc8dbe78fe34bc0d7e595d9a9dc9834884ff530eb55 --gnu .gnu-bin/bin"
+            tools/timeouttest-selftest --engine docker --image ubuntu:24.04@sha256:534baea6a22c03a63003dbc8dbe78fe34bc0d7e595d9a9dc9834884ff530eb55 --gnu .gnu-bin/bin
           fi
           selftest=$?
           bad=0
