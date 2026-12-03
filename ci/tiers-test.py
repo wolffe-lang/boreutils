@@ -291,7 +291,10 @@ vexpect("a green full run", run_of("full", FULL_JOBS), 0)
 vexpect("a green pr run", run_of("pr", in_order(code_jobs)), 0)
 vexpect("a noop run", run_of("noop", []), 0)
 vexpect("a noop run whose jobs output is absent", run_of("noop", [], drop=["jobs"]), 0)
-vexpect("a chosen job failed", run_of("full", FULL_JOBS, {last: failed}), 1)
+vexpect("a chosen job failed", run_of("full", FULL_JOBS, {first: failed}), 1)
+for state in ("failure", "cancelled"):
+    vexpect("nightly informational field %s is not a verdict" % state,
+            run_of("nightly", NIGHTLY[1], {"field": {"result": state, "outputs": {}}}, hosts=ALL_HOSTS), 0)
 vexpect("a chosen job failed in a pr run", run_of("pr", in_order(code_jobs), {code_jobs[0]: failed}), 1)
 vexpect("a chosen job was skipped", run_of("pr", in_order(code_jobs), {code_jobs[0]: {"result": "skipped", "outputs": {}}}), 1)
 vexpect("a chosen job was cancelled", run_of("pr", in_order(code_jobs), {code_jobs[0]: {"result": "cancelled", "outputs": {}}}), 1)
