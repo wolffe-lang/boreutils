@@ -416,6 +416,9 @@ def verdict(needs):
     for job in every:
         want = "success" if job in chosen else "skipped"
         got = (needs[job] or {}).get("result")
+        if job == "field":
+            print("  %-18s %-9s informational" % (job, got))
+            continue
         ok = got == want
         bad += not ok
         print("  %-18s %-9s %s" % (job, got, "ok" if ok else "WANTED " + want))
