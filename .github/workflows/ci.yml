@@ -26,9 +26,9 @@
 # The `field` job below is the other half of the ruling and is
 # INFORMATION, not a verdict: it runs the distro's own GNU so the
 # divergences the cases name with gnu_min / gnu_max stay honest. It is
-# non-blocking about WHAT GNU ANSWERED and blocking about WHETHER THE
-# LEG RAN — that is B98's ruling, and `tools/field-verdict` is where it
-# is written down and `tools/field-verdict-selftest` is the gate on it.
+# informational to the tier verdict even if it fails or is cancelled.
+# `tools/field-verdict` distinguishes divergence from an incomplete run,
+# and `tools/field-verdict-selftest` checks that distinction.
 #
 # The toolchain is acquired from the release archives BY DIGEST
 # (tools/fetch-toolchain refuses on a mismatch); nothing is built from
@@ -63,8 +63,8 @@
 # request's push no longer runs the macOS leg, and it runs before the
 # merge, on every trunk push and every night. The `tier` job fails unless
 # the plan succeeded, the jobs and hosts it chose are that tier's, every
-# chosen job succeeded and every other was skipped; so a green `tier full`
-# is "both hosts and the field, green", and a green `tier pr` is never
+# chosen verdict job succeeded and every other verdict job was skipped; a
+# green `tier full` means both hosts passed, and a green `tier pr` is never
 # that. A red nightly opens an issue (`nightly-red`).
 #
 # THE MERGE RULE: a lane's PR merges only with a green `tier full` at its
@@ -708,8 +708,8 @@ jobs:
 
       # And the ruling, which is NOT continue-on-error: a leg that
       # cannot say whether it finished has produced no information, so a
-      # signal death or a harness refusal reds the build even though a
-      # verdict difference does not (B98).
+      # signal death or a harness refusal fails this informational job even
+      # though a verdict difference does not.
       - name: what that exit code MEANS (B98)
         shell: bash
         run: tools/field-verdict '${{ steps.differential.outputs.code }}'
@@ -970,8 +970,8 @@ jobs:
   # The run's verdict, and its name: `tier full`, `tier pr` or `tier noop`.
   # It needs every job, runs unless the run was cancelled, and fails unless
   # the plan succeeded, the jobs and hosts it chose are the tier's, every
-  # chosen job succeeded and every other job was skipped (ci/tiers.py
-  # verdict). lane-audit.sh reads this job's name and conclusion.
+  # chosen verdict job succeeded and every other verdict job was skipped
+  # (ci/tiers.py verdict). The field job is informational. lane-audit.sh reads this job's name and conclusion.
   tier:
     name: tier ${{ needs.plan.outputs.tier || 'unplanned' }}
     if: ${{ (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-matrix') || contains(github.event.pull_request.labels.*.name, 'ci') || contains(github.event.pull_request.labels.*.name, 'release-matrix')) && (!cancelled()) }}
@@ -989,7 +989,7 @@ jobs:
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
-      - name: every chosen job succeeded, every other was skipped
+      - name: every chosen verdict job succeeded, every other was skipped
         env:
           NEEDS: ${{ toJSON(needs) }}
         run: python3 ci/tiers.py verdict
