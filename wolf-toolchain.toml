@@ -17,8 +17,8 @@
 # Bumps are deliberate: their own commit, every lane green at the new
 # pin, this note saying what the bump changes.
 #
-# The current release pair is wolf 0.2.40 and lupin 0.1.62, with
-# bundled std be1d10fa2798cc6bc2a1fd0b2e559e283469c9bf. Release asset
+# The current release pair is wolf 0.2.43 and lupin 0.1.63, with
+# bundled std 20e8daba49745fa56d92bfd3d6a3c76de0457f4d. Release asset
 # digests were read twice before the move.
 #
 # ## The bump to 0.2.16 / 0.1.38 (bu07, 2026-09-24)
@@ -51,6 +51,28 @@
 #     `List[i32]` (s175): this repository builds every list with
 #     `List[T]()` and pushes, because lupin 0.1.36 refused list
 #     literals, so the literal's element type is unreachable here.
+#
+# ## The bump to 0.2.43 / 0.1.63 (2026-12-03)
+#
+# Three releases on the compiler, one on the interpreter, with the
+# bundled std 20e8daba (199 commits on be1d10fa). Each digest was read
+# from the release API twice (wolf-lang release 466875231, wolf-interp
+# release 456389804), equal both times; the tags name 4d7602bf and
+# 2becebc4. What a downstream reads at this bump:
+#
+#   * The native ABI is wolf-abi-3 (since 0.2.42): a list's header no
+#     longer stores the element size, so every list is eight bytes
+#     smaller. No utility holds an exact figure of what a value charges.
+#   * `for` bindings, `get`, `first`, `last` and slice elements are
+#     charged as copies (wolf_mem's accounting, not behaviour).
+#   * New prelude names: `os_hostname` (0.2.42), six `net_*` builtins
+#     and the `unreachable` mark (0.2.43). No utility spells any of them.
+#   * The Linux glibc floor is 2.34 for every program. The unwinder
+#     stays in libgcc_s (wolffe-lang/wolf-lang#1242), and the runtime
+#     defines the two pidfd calls itself (wolffe-lang/wolf-lang#1243),
+#     so `bore`, `split` and `timeout` no longer need 2.39, as they did
+#     at 0.2.40. 0.2.42, which needed 2.35 for every program, was never
+#     pinned here.
 #
 # ## The bump to 0.2.36 / 0.1.58 (r41p, 2026-10-31)
 #
@@ -594,24 +616,24 @@
 # TAG names, which is the thing this file pins.
 
 [wolf]
-version = "0.2.40"
+version = "0.2.43"
 repo = "wolffe-lang/wolf-lang"
-rev = "b333b9da8560e4e1dfd6e30099d14d98e752f9e1"
-version_line = "wolf 0.2.40 (wolfgang, pin b333b9d)"
-aarch64-apple-darwin = "3f18a56562fb089da05a50a612e031cd297f20a617b9e6e7ada768fbeb69e72b"
-x86_64-unknown-linux-gnu = "bc2020e0b7400c18162a6072c299c65c0582ea74a0eba22aaa57ca04ae13e7e1"
-aarch64-unknown-linux-gnu = "cea26eea215e7cdba60db2870c0eb4d2c5738065046ec5fe6e0eec7da55e48cd"
+rev = "4d7602bf6003d65ed6550426b57dccb617d697f2"
+version_line = "wolf 0.2.43 (wolfgang, pin 4d7602b)"
+aarch64-apple-darwin = "225949d0c7c5abc657429415a1c04424ff43ca990aa57686a0e224eac71205a4"
+x86_64-unknown-linux-gnu = "578280f71544b45ec8cf941cbf4064ae1680602cc83409064fc34670a5cbd2cb"
+aarch64-unknown-linux-gnu = "6714e34d4de0b91aa69b1e9ef486b19071f4367e04db122eb768f3f97630e3c9"
 
 [lupin]
-# The reference interpreter paired with wolf 0.2.40; its conformance
+# The reference interpreter paired with wolf 0.2.43; its conformance
 # pin is 5f1f1c9.
-version = "0.1.62"
+version = "0.1.63"
 repo = "wolffe-lang/wolf-interp"
-rev = "72eff3c99b3a9e434b059f5dd3e4b1d29c862ddc"
-version_line = "lupin 0.1.62 (wolf-interp, reference interpreter at pin 5f1f1c9)"
-aarch64-apple-darwin = "228790ef3aef7605a2f9524abdcb6de5c8a5fa179437d82f3d3af262495a4e7f"
-x86_64-unknown-linux-gnu = "3b3bf9c23a9e545a4a99e65a5183d0c5e71e91d6bfb8a189147e2701c03e177f"
-aarch64-unknown-linux-gnu = "f5391308ad9cd8ae1e31a42e7a17c1453679e2a0ac03f83783c4ac52e650ef2e"
+rev = "2becebc40bfb897de99c8e38f972566a5ae3059b"
+version_line = "lupin 0.1.63 (wolf-interp, reference interpreter at pin 5f1f1c9)"
+aarch64-apple-darwin = "8e6a14d7192170275af558f7258f1705c70ea9b7b7721ef87db9949d20d4482a"
+x86_64-unknown-linux-gnu = "45e71c6f8f577f045312d58be28e70abd5f94f2160740043976da041501df554"
+aarch64-unknown-linux-gnu = "3a8e83f26cf24a3a40450e1508fe66b51abdf53d077107dcac33f3768fd92a6e"
 
 [std]
 # wolf-std ships no release archive, so the tree is pinned by commit:
@@ -744,5 +766,7 @@ aarch64-unknown-linux-gnu = "f5391308ad9cd8ae1e31a42e7a17c1453679e2a0ac03f83783c
 # x86-64 archive). 2386522e -> 78b9d3cb touches std.fs, json, list, os,
 # process, signal, term and time; r41's control above built every
 # utility against the bundle.
+# MOVED AT THE 0.2.43 BUMP to wolf-std 20e8daba, the commit every 0.2.43
+# archive bundles (`std/STD-REV`), 199 commits on be1d10fa.
 repo = "wolffe-lang/wolf-std"
-rev = "be1d10fa2798cc6bc2a1fd0b2e559e283469c9bf"
+rev = "20e8daba49745fa56d92bfd3d6a3c76de0457f4d"
