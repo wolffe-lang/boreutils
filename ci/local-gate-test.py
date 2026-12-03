@@ -126,6 +126,15 @@ class Gate(unittest.TestCase):
                 new = new.replace("        if: ${{ " + GATE + " }}\n", "")
                 new = new.replace("          EVENT: ${{ " + EVENT + " }}", "          EVENT: ${{ github.event_name }}")
                 new = new.replace(CHEAP, "").replace("      - name: local gate wiring proof\n        run: python3 -I ci/local-gate-test.py\n", "")
+                # The field is informational to the tier verdict. These text
+                # updates do not change a preserved command or its wiring.
+                if name == BASE["main"] and job == "field":
+                    old = old.replace(
+                        "# signal death or a harness refusal reds the build even though a\n      # verdict difference does not (B98).",
+                        "# signal death or a harness refusal fails this informational job even\n      # though a verdict difference does not.")
+                if name == BASE["main"] and job == "tier":
+                    old = old.replace("every chosen job succeeded, every other was skipped",
+                                      "every chosen verdict job succeeded, every other was skipped")
                 self.assertEqual(new, old, (name, job))
         if BASE["new_router"]:
             self.assertEqual(blocks(self.main())["plan"], BASE["router_body"])
