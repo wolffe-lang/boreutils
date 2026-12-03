@@ -378,22 +378,28 @@ fails 13
 proved "siblings: the good stand-in green, the plant red in all thirteen cases"
 
 # symbols (M8's second half): on linux, bore's symbol table names nothing of
-# the runtime's thread path. The control is the separate `true`; the plant
-# is the separate `sleep`, which carries all four symbols when it is static
-# and imports the two pthread ones when it is linked dynamically (scanf then
-# stays inside libc). Off linux, and for a program that is not ELF, the step
-# is a SKIP with its reason.
+# the runtime's thread path. The control is the separate `true`. The plant
+# is tools/multicalltest-symbols-plant.c, built here with cc: it calls
+# pthread_create and pthread_getattr_np itself, so its dynamic build imports
+# both whatever the wolf runtime links, and the step must fail by each name.
+# (The separate `sleep` was the plant until wolf 0.2.41, whose runtime runs a
+# wait inline off the task pool: a program with no task links no worker
+# start, so `sleep` names neither.) Off linux, and for a program that is not
+# ELF, the step is a SKIP with its reason.
 mt --bore "$bin/true" symbols
 must 0 "symbols with the separate true as bore"
 if [ "$(uname -s)" = Linux ]; then
     seen "ok   bore-symbols: no pthread_create, pthread_getattr_np or scanf in "
-    mt --bore "$bin/sleep" symbols
-    must 1 "symbols with the separate sleep as bore"
+    plant=$work/symbols-plant
+    if ! out=$(${CC:-cc} -O0 -pthread -o "$plant" tools/multicalltest-symbols-plant.c 2>&1); then
+        refuse "${CC:-cc} could not build tools/multicalltest-symbols-plant.c"
+    fi
+    mt --bore "$plant" symbols
+    must 1 "symbols with the pthread plant as bore"
     seen "FAIL bore-symbols: pthread_create"
     seen "FAIL bore-symbols: pthread_getattr_np"
-    n=$(echo "$out" | grep -c '^FAIL ' || true)
-    [ "$n" -eq 2 ] || [ "$n" -eq 4 ] || refuse "$n FAIL lines, not 2 (dynamic) or 4 (static)"
-    proved "symbols: the separate true green, the separate sleep red by each symbol"
+    fails 2
+    proved "symbols: the separate true green, the pthread plant red by each symbol"
 else
     seen "SKIP bore-symbols: "
     proved "symbols: SKIP with its reason (not linux)"
