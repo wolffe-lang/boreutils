@@ -132,6 +132,10 @@ class Gate(unittest.TestCase):
                     old = old.replace(
                         "# signal death or a harness refusal reds the build even though a\n      # verdict difference does not (B98).",
                         "# signal death or a harness refusal fails this informational job even\n      # though a verdict difference does not.")
+                if name == BASE["main"] and job == "timeout":
+                    old = old.replace(
+                        "# chosen job succeeded and every other job was skipped (ci/tiers.py\n  # verdict). lane-audit.sh reads this job's name and conclusion.",
+                        "# chosen verdict job succeeded and every other verdict job was skipped\n  # (ci/tiers.py verdict). The field job is informational. lane-audit.sh reads this job's name and conclusion.")
                 if name == BASE["main"] and job == "tier":
                     old = old.replace("every chosen job succeeded, every other was skipped",
                                       "every chosen verdict job succeeded, every other was skipped")
