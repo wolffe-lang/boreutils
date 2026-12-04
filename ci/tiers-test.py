@@ -1091,5 +1091,13 @@ say(t20_why is None, "T20 one version: %s" % (t20_why or "%s in src/bore/bore.lu
 if t20_why:
     print("FAIL one-version " + t20_why)  # by name, for a record's plant evidence
 
+# The release completion must bypass an implicitly skipped ancestor, but
+# still require the verified commit and the final tier verdict to succeed.
+release_gate = _t20_read(".github/workflows/release-gate.yml")
+complete = re.search(r"^  complete:\n(.*?)(?=^  [A-Za-z0-9_-]+:\n|\Z)", release_gate, re.M | re.S)
+condition = "    if: ${{ !cancelled() && needs.verify.result == 'success' && needs.tier.result == 'success' }}\n"
+say(complete is not None and "    needs: [verify, tier]\n" in complete.group(1)
+    and condition in complete.group(1), "release completion survives planned skips only after successful verification and verdict")
+
 print("tiers-test: %s" % ("PASS" if fails == 0 else "FAIL (%d)" % fails))
 sys.exit(1 if fails else 0)
