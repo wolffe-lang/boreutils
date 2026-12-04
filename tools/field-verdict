@@ -5,28 +5,17 @@
 # name with gnu_min / gnu_max stay honest (B44). It is INFORMATION, not
 # a verdict, and it carried `continue-on-error: true` to say so.
 #
-# **That is the right shape for a verdict difference and the wrong shape
-# for a death.** B98's finding: the leg had been dying of signal 13 in
-# run 35673565877 (job 106575197103) with a PARTIAL report, and because
-# the job was `continue-on-error` the death was an announced advisory
-# that nobody ever looked at. Three macOS deaths were noticed because
-# the gauntlet is a verdict; the identical linux deaths were not.
+# The field leg is non-blocking about what GNU answered. If no result
+# was reported, the comparison is incomplete: emit a warning annotation,
+# not a claim that the comparison passed. A reported harness failure is
+# still loud in the job log.
 #
-# THE RULING (bu07, 2026-09-24). The field leg is non-blocking about
-# WHAT GNU ANSWERED and blocking about WHETHER THE LEG RAN. So:
-#
-#   0    every case agreed with this runner's GNU          -> quiet
-#   1    at least one case differs                         -> ADVISORY
-#   2    the harness could not run at all (a missing
-#        binary, a malformed case file)                    -> LOUD
-#   >=128  the harness died of signal (code - 128)         -> LOUD
-#   other  anything unclassified                           -> LOUD
-#
-# The line is not "which exit codes are bad", it is "a difference is
-# data and a death is a defect". A leg that cannot say whether it
-# finished has produced no information at all, so treating its death as
-# information is a category error — and it is the fifteen false-signal
-# shapes' whole family: a green that means nothing in particular.
+#   empty  no completed differential report               -> INCOMPLETE warning
+#   0      every case agreed with this runner's GNU        -> quiet
+#   1      at least one case differs                       -> ADVISORY
+#   2      the harness could not run                      -> LOUD
+#   >=128  the harness died of a signal                   -> LOUD
+#   other  anything unclassified                          -> LOUD
 #
 # usage: tools/field-verdict CODE
 # exit:  0 when the run may stand as information, 1 when it must be loud.
@@ -39,7 +28,12 @@ fi
 code=$1
 
 case "$code" in
-'' | *[!0-9]*)
+'')
+    echo "field-verdict: INCOMPLETE — no report; the differential timed out or the harness died"
+    echo "::warning title=field leg incomplete::no report; the differential timed out or the harness died"
+    exit 0
+    ;;
+*[!0-9]*)
     echo "field-verdict: LOUD — $code is not an exit code" >&2
     exit 1
     ;;

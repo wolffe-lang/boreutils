@@ -57,6 +57,8 @@ jobs:
         run: test "$(git rev-parse 'HEAD^{tree}')" = "${{ steps.tree.outputs.tree }}"
       - name: the planner can say no (ci/tiers-test.py)
         if: ${{ github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-matrix') || contains(github.event.pull_request.labels.*.name, 'ci') || contains(github.event.pull_request.labels.*.name, 'release-matrix') }}
+        env:
+          FIELD_TIMEOUT_WITNESS: ${{ github.event_name == 'workflow_dispatch' && inputs.only == 'field' && 'true' || 'false' }}
         run: python3 ci/tiers-test.py
       - name: the plan
         if: ${{ github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-matrix') || contains(github.event.pull_request.labels.*.name, 'ci') || contains(github.event.pull_request.labels.*.name, 'release-matrix') }}
@@ -380,7 +382,7 @@ jobs:
     needs: plan
     if: ${{ (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-matrix') || contains(github.event.pull_request.labels.*.name, 'ci') || contains(github.event.pull_request.labels.*.name, 'release-matrix')) && (contains(fromJSON(needs.plan.outputs.jobs || '[]'), 'field')) }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 180
     env:
       BORE_GNU_PREFIX: ""
       BORE_ORACLE_ANY: "1"
@@ -398,6 +400,7 @@ jobs:
 
       - name: the differential suite against the distro's GNU
         id: differential
+        timeout-minutes: 45
         continue-on-error: true
         shell: bash
         run: |

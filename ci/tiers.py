@@ -34,8 +34,8 @@ THE TIERS. A job is a job of .github/workflows/ci.yml between `plan` and
            (`ttyprobe`, boreutils#27: 200 trials a cell on macOS), the
            deep sweep that no push runs.
   partial  a dispatch with `only` naming one job (bu25): that job alone, as
-           before (ttyprobe, macos-suite, inout, kill, timeout; these five
-           run on request and are no other tier's).
+           before (field, ttyprobe, macos-suite, inout, kill, timeout; the latter
+           five run on request and are no other tier's).
 
 A dispatch with `tier` pr reads the dispatched branch's change against
 trunk (the merge base) exactly as a pull request's, so a plant can ask for
@@ -113,6 +113,7 @@ def pr_leg(job, leg):
 
 # The jobs a dispatch's `only` input runs alone (bu25), by its value.
 ONLY = {
+    "field": "field",
     "ttyprobe": "ttyprobe",
     "macos-suite": "macos-suite",
     "inout": "inout",
@@ -126,7 +127,7 @@ ON_REQUEST = ("ttyprobe", "macos-suite", "inout", "kill", "timeout")
 SWEEPS = ("ttyprobe",)
 EXTRA_TIERS = {
     "nightly": (lambda every: [j for j in every if j not in ON_REQUEST or j in SWEEPS], True, True),
-    "partial": (lambda every: [j for j in every if j in ON_REQUEST], False, False),
+    "partial": (lambda every: [j for j in every if j in ON_REQUEST or j == "field"], False, False),
 }
 
 

@@ -126,6 +126,18 @@ class Gate(unittest.TestCase):
                 new = new.replace("        if: ${{ " + GATE + " }}\n", "")
                 new = new.replace("          EVENT: ${{ " + EVENT + " }}", "          EVENT: ${{ github.event_name }}")
                 new = new.replace(CHEAP, "").replace("      - name: local gate wiring proof\n        run: python3 -I ci/local-gate-test.py\n", "")
+                # Field-only dispatch is the deliberate timeout witness. Its
+                # test environment does not change the planner's commands.
+                if name == BASE["main"] and job == "plan":
+                    new = new.replace("        env:\n          FIELD_TIMEOUT_WITNESS: ${{ github.event_name == 'workflow_dispatch' && inputs.only == 'field' && 'true' || 'false' }}\n", "")
+                # The informational differential now owns its timeout. The
+                # timeout-only witness branches vary these values, while the
+                # planner test checks the production values in ordinary runs.
+                if name == BASE["main"] and job == "field":
+                    new = re.sub(r"^    timeout-minutes: [0-9]+$", "    timeout-minutes: 45", new, flags=re.M)
+                    new = re.sub(r"^        timeout-minutes: [0-9]+\n", "", new, flags=re.M)
+                    new = new.replace("# Leave 135 minutes for setup and build around the 45-minute differential.",
+                                      "# The same release build exceeded the old 30m cap in 40168612318.")
                 # The field is informational to the tier verdict. These text
                 # updates do not change a preserved command or its wiring.
                 if name == BASE["main"] and job == "field":

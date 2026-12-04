@@ -111,9 +111,9 @@ on:
         options: [full, pr]
         default: full
       only:
-        description: "all (the matrix), ttyprobe (macOS: boreutils#27's probe), macos-suite (macOS: the ls suite, repeated), inout (ubuntu: tools/inouttest), kill-macos / kill-ubuntu (one host: tools/killprobe and tools/killtest, repeated), timeout-macos / timeout-ubuntu (one host: tools/timeouttest, repeated)"
+        description: "all (the matrix), field (informational GNU comparison), ttyprobe (macOS: boreutils#27's probe), macos-suite (macOS: the ls suite, repeated), inout (ubuntu: tools/inouttest), kill-macos / kill-ubuntu (one host: tools/killprobe and tools/killtest, repeated), timeout-macos / timeout-ubuntu (one host: tools/timeouttest, repeated)"
         type: choice
-        options: [all, ttyprobe, macos-suite, inout, kill-macos, kill-ubuntu, timeout-macos, timeout-ubuntu]
+        options: [all, field, ttyprobe, macos-suite, inout, kill-macos, kill-ubuntu, timeout-macos, timeout-ubuntu]
         default: all
 
 # The plan job reads this workflow's runs at a trunk push's commit (ci/tiers.py); no job writes.
@@ -175,6 +175,8 @@ jobs:
         run: test "$(git rev-parse 'HEAD^{tree}')" = "${{ steps.tree.outputs.tree }}"
       - name: the planner can say no (ci/tiers-test.py)
         if: ${{ github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-matrix') || contains(github.event.pull_request.labels.*.name, 'ci') || contains(github.event.pull_request.labels.*.name, 'release-matrix') }}
+        env:
+          FIELD_TIMEOUT_WITNESS: ${{ github.event_name == 'workflow_dispatch' && inputs.only == 'field' && 'true' || 'false' }}
         run: python3 ci/tiers-test.py
       - name: the plan
         if: ${{ github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-matrix') || contains(github.event.pull_request.labels.*.name, 'ci') || contains(github.event.pull_request.labels.*.name, 'release-matrix') }}
@@ -673,8 +675,8 @@ jobs:
     # lives on the one step that earns it — the differential run, whose
     # exit 1 is a divergence and is DATA — and `tools/field-verdict`
     # decides which of the two a given exit code is.
-    # The same release build exceeded the old 30m cap in 40168612318.
-    timeout-minutes: 45
+    # Leave 135 minutes for setup and build around the 45-minute differential.
+    timeout-minutes: 180
     env:
       BORE_GNU_PREFIX: ""
       BORE_ORACLE_ANY: "1"
@@ -696,6 +698,7 @@ jobs:
       # the runner's own GNU is the finding this leg exists to make.
       - name: the differential suite against the distro's GNU
         id: differential
+        timeout-minutes: 45
         continue-on-error: true
         shell: bash
         run: |

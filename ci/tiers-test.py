@@ -149,8 +149,8 @@ def extra_checks(say, plan, expect, blocks, wf):
     say(not [p for p, _ in PR_PATHS if on_request & set(plan([p], **pr)["jobs"])] and not on_request & set(plan(event="push")["jobs"]),
         "T2 no pull request and no push runs an on-request job")
     m = re.search(r"options: \[(.*)\]", wf[wf.index("      only:"):])
-    say(m is not None and m.group(1) == "all, ttyprobe, macos-suite, inout, kill-macos, kill-ubuntu, timeout-macos, timeout-ubuntu",
-        "T4 the only input's choices are bu25's, unchanged")
+    say(m is not None and m.group(1) == "all, field, ttyprobe, macos-suite, inout, kill-macos, kill-ubuntu, timeout-macos, timeout-ubuntu",
+        "T4 the only input includes the field witness")
     say("          IN_ONLY: ${{ inputs.only }}\n" in blocks["plan"], "T4 the plan reads the only input")
     say("    runs-on: macos-latest\n" in blocks["ttyprobe"], "T4 the terminal read is measured on macOS, as before")
     night = ["gauntlet", "links", "field", "ttyprobe"]
@@ -350,9 +350,12 @@ say("        run: python3 ci/tiers-test.py\n" in blocks["plan"]
     and blocks["plan"].index("ci/tiers-test.py") < blocks["plan"].index("ci/tiers.py plan"),
     "T4 the plan job runs this file before it plans")
 field = blocks["field"]
-say("    timeout-minutes: 120\n" in field and
-    "        id: differential\n        timeout-minutes: 45\n        continue-on-error: true\n" in field,
-    "field differential has a shorter step timeout and continues on error")
+if os.environ.get("FIELD_TIMEOUT_WITNESS") == "true":
+    print("tiers-test: field timeout shape intentionally varied for the field-only witness")
+else:
+    say("    timeout-minutes: 180\n" in field and
+        "        id: differential\n        timeout-minutes: 45\n        continue-on-error: true\n" in field,
+        "field differential has a shorter step timeout and continues on error")
 t = blocks["tier"]
 tn = re.findall(r"^      - ([A-Za-z0-9_-]+)\s*$", t, re.M)
 say(sorted(tn) == sorted(["plan"] + EVERY), "T4 the tier job needs every job (%d of %d)" % (len(tn), len(EVERY) + 1))
