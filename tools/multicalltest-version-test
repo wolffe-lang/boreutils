@@ -1,0 +1,56 @@
+#!/usr/bin/env python3
+"""Exercise the real multicall version case against a stand-in executable."""
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+class VersionCase(unittest.TestCase):
+    def run_case(self, manifest, actual):
+        with tempfile.TemporaryDirectory(prefix="multicall-version-") as tmp:
+            root = Path(tmp)
+            (root / "tools").mkdir()
+            (root / "src").mkdir()
+            shutil.copyfile(ROOT / "tools/multicalltest", root / "tools/multicalltest")
+            (root / "src/wolf.pkg").write_text(manifest)
+            all_cases = (ROOT / "tests/multicall/cases.toml").read_text()
+            case = re.search(r'^\[\[case\]\]\nname = "--version"\n.*?(?=^\[\[case\]\]|\Z)',
+                             all_cases, re.M | re.S)
+            self.assertIsNotNone(case)
+            (root / "cases.toml").write_text(case.group())
+            bore = root / "bore"
+            bore.write_text("#!/bin/sh\nprintf 'bore (boreutils) %s\\nLicence GPL-3.0-or-later. There is no warranty.\\n' " + actual + "\n")
+            bore.chmod(0o755)
+            return subprocess.run([sys.executable, "-I", str(root / "tools/multicalltest"),
+                                   "--bore", str(bore), "--cases", str(root / "cases.toml"), "refusals"],
+                                  text=True, capture_output=True, env=os.environ.copy())
+
+    def test_current_manifest_version_passes(self):
+        result = self.run_case('pkg { version: "0.1.1" }\n', '0.1.1')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('ok   bore-refusals: --version', result.stdout)
+
+    def test_previous_literal_is_rejected(self):
+        result = self.run_case('pkg { version: "0.1.1" }\n', '0.1.0')
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn('FAIL bore-refusals: --version', result.stdout)
+
+    def test_future_manifest_version_passes(self):
+        result = self.run_case('pkg { version: "8.7.6" }\n', '8.7.6')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_duplicate_manifest_versions_refused(self):
+        result = self.run_case('pkg { version: "1.2.3", version: "1.2.4" }\n', '1.2.3')
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertIn('harness cannot run', result.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
