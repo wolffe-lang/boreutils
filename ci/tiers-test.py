@@ -136,6 +136,8 @@ def extra_checks(say, plan, expect, blocks, wf):
     for only, job in [("ttyprobe", "ttyprobe"), ("macos-suite", "macos-suite"), ("inout", "inout"), ("kill-macos", "kill"),
                       ("kill-ubuntu", "kill"), ("timeout-macos", "timeout"), ("timeout-ubuntu", "timeout")]:
         expect("T1 a dispatch with only=%s" % only, plan(event="workflow_dispatch", flags=["--input", "only=" + only]), "partial", [job])
+    expect("T1 a dispatch with only=field", plan(event="workflow_dispatch", flags=["--input", "only=field"]), "partial", ["field"])
+    vexpect("a green partial run of field", run_of("partial", ["field"]), 0)
     expect("T1 a dispatch with only=all", plan(event="workflow_dispatch", flags=["--input", "only=all"]), "full", FULL_JOBS)
     expect("T1 a dispatch with only=all, tier pr, code", plan(["src/ls/ls.lu"], event="workflow_dispatch", tier="pr",
                                                              flags=["--input", "only=all"]), "pr", CODE_PATH[1])
@@ -347,6 +349,10 @@ say('        run: python3 ci/tiers.py plan --merge --github-output "$GITHUB_OUTP
 say("        run: python3 ci/tiers-test.py\n" in blocks["plan"]
     and blocks["plan"].index("ci/tiers-test.py") < blocks["plan"].index("ci/tiers.py plan"),
     "T4 the plan job runs this file before it plans")
+field = blocks["field"]
+say("    timeout-minutes: 120\n" in field and
+    "        id: differential\n        timeout-minutes: 45\n        continue-on-error: true\n" in field,
+    "field differential has a shorter step timeout and continues on error")
 t = blocks["tier"]
 tn = re.findall(r"^      - ([A-Za-z0-9_-]+)\s*$", t, re.M)
 say(sorted(tn) == sorted(["plan"] + EVERY), "T4 the tier job needs every job (%d of %d)" % (len(tn), len(EVERY) + 1))

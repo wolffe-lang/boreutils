@@ -36,6 +36,10 @@ expect() {
     fi
 }
 
+expect 0 '' "missing differential result is incomplete"
+out=$(tools/field-verdict '' 2>&1) || true
+case "$out" in *INCOMPLETE*) echo "ok   missing result is named INCOMPLETE" ;; *) echo "FAIL missing result must be INCOMPLETE"; fails=$((fails + 1));; esac
+case "$out" in *'::warning title=field leg incomplete::no report; the differential timed out or the harness died'*) echo "ok   incomplete result emits a warning annotation" ;; *) echo "FAIL incomplete result must emit a warning annotation"; fails=$((fails + 1));; esac
 expect 0 0 "agreement is quiet"
 expect 0 1 "a verdict difference is an advisory, not a failure"
 expect 1 2 "a harness that could not run is loud"
