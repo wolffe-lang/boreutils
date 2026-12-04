@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.1 — 2026-12-04
+
+- Correct the release gate so a planned skipped job cannot prevent the final verification from passing its tested commit to the release workflow.
+- Keep failures and cancellations of the informational field job out of the tier verdict.
+- Version 0.1.0 was tagged but not published.
+
 ## 0.1.0 — 2026-12-03
 
 - First 0.1.0 release of the implemented core utilities. Existing per-utility compatibility boundaries and named refusals remain; this is not a claim of complete GNU coreutils parity.
