@@ -237,7 +237,7 @@ def step_refusals(o):
     if not cases:
         raise HarnessError(f"{o['cases']}: no cases")
     red = 0
-    keys = {"name", "argv0", "argv0_hex", "args", "args_hex", "stdout", "stdout_hex", "stderr", "stderr_hex", "status"}
+    keys = {"name", "argv0", "argv0_hex", "args", "args_hex", "stdout", "stdout_hex", "stdout_version", "stderr", "stderr_hex", "status"}
 
     def text_or_hex(c, key, default):
         if key in c and key + "_hex" in c:
@@ -252,7 +252,22 @@ def step_refusals(o):
             raise HarnessError(f"{o['cases']}: malformed case {c.get('name', '?')!r}")
         try:
             argv = [text_or_hex(c, "argv0", "bore")] + text_or_hex(c, "args", [])
-            want = (text_or_hex(c, "stdout", ""), text_or_hex(c, "stderr", ""), c["status"])
+            stdout = text_or_hex(c, "stdout", "")
+            if "stdout_version" in c:
+                if (c["stdout_version"] is not True or "stdout" not in c
+                        or "stdout_hex" in c or stdout.count(b"{version}") != 1):
+                    raise HarnessError(f"{o['cases']}: case {c['name']!r}: invalid version template")
+                manifest = os.path.join(ROOT, "src", "wolf.pkg")
+                try:
+                    with open(manifest, encoding="utf-8") as fh:
+                        source = re.sub(r"//[^\n]*", "", fh.read())
+                except OSError as e:
+                    raise HarnessError(f"{manifest}: {e}")
+                versions = re.findall(r'\bversion\s*:\s*"([^"]+)"', source)
+                if len(versions) != 1 or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", versions[0]):
+                    raise HarnessError(f"{manifest}: expected exactly one stable version")
+                stdout = stdout.replace(b"{version}", versions[0].encode())
+            want = (stdout, text_or_hex(c, "stderr", ""), c["status"])
         except ValueError as e:
             raise HarnessError(f"{o['cases']}: case {c['name']!r}: {e}")
         code, out, err = run_named(o["bore"], argv)
