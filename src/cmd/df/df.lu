@@ -1,28 +1,675 @@
 //! df — report file system space usage.
 //!
-//! Not written yet: every call but `--help` and `--version` is refused by
-//! name, status 1, so that each of df's rows is seen red by its own name
-//! before the program is written.
+//! References consulted: POSIX.1-2024 `df`; GNU coreutils 9.11's manual
+//! ("df invocation", "Block size"); proc_pid_mountinfo(5) and statfs(2);
+//! macOS mount(8); and black-box runs of GNU coreutils 9.11's df on Linux
+//! and macOS. Never GNU source.
+//!
+//! The mount table is /proc/self/mountinfo on Linux and PAX, and the lines
+//! macOS's /sbin/mount prints on macOS. wolf has no call that lists the
+//! mounts, and those lines are read strictly: one that does not read
+//! refuses the table rather than be guessed at. The figures are wolf-std's
+//! `fs.statfs`. The table's parsing and the rules that need no host call
+//! (dummies, remote sources, Use%, the columns) are `dfcore`'s, each a
+//! unit row in src/df_test.lu.
 
 use bore
+use dfcore
+use std.fs
+
+struct Config {
+    all: bool,
+    local: bool,
+    inodes: bool,
+    print_type: bool,
+    posix: bool,
+    total: bool,
+    output: bool,
+    fields: List[str],
+    types: List[str],
+    excludes: List[str],
+}
+
+/// The table as read: its entries, or why there is none.
+struct Table {
+    ok: bool,
+    mounts: List[dfcore.Mount],
+    why: str,
+}
+
+/// Each entry's device (by `stat` of its mount point; -1 when that failed
+/// or a filter drops it), whether it is the entry kept for that device,
+/// and which entry is when it is not.
+struct Seen {
+    devs: List[int],
+    kept: List[bool],
+    keeper: List[int],
+}
+
+/// The sums under a total row: bytes, and inode counts.
+struct Sums {
+    size: int,
+    used: int,
+    avail: int,
+    files: int,
+    ifree: int,
+}
+
+fn every_field() -> List[str] {
+    ["source", "fstype", "itotal", "iused", "iavail", "ipcent", "size", "used", "avail", "pcent", "file", "target"]
+}
+
+fn holds(list: List[str], name: str) -> bool {
+    for x in list {
+        if x == name {
+            return true
+        }
+    }
+    false
+}
 
 /// Runs `df` on ARGS, the arguments after its name. The status is the
 /// utility's.
 pub fn main(args: List[str]) -> int {
-    if args.len == 1 && (args[0] == "--help" || args[0] == "--version") {
-        var out = bore.stdout()
-        let text = if args[0] == "--help" then help() else bore.version_text("df")
-        bore.put(mut out, text) else |_| {}
-        return bore.finish(mut out, "df", 0)
+    var opts = List[bore.Opt]()
+    for pair in [
+        "a:all",
+        "h:human-readable",
+        "H:si",
+        "i:inodes",
+        "k:",
+        "l:local",
+        ":no-sync",
+        "P:portability",
+        ":sync",
+        ":total",
+        "T:print-type",
+        "v:",
+        ":help",
+        ":version",
+    ] {
+        let at = pair.find(":") else 0
+        (mut opts).push(bore.flag(pair[..at], pair[at + 1..]))
     }
-    bore.warn("df", "not written yet")
-    1
+    for pair in ["B:block-size", "t:type", "x:exclude-type"] {
+        let at = pair.find(":") else 0
+        (mut opts).push(bore.takes(pair[..at], pair[at + 1..]))
+    }
+    (mut opts).push(bore.optional("", "output"))
+    let p = bore.parse(opts, args, bore.permute())
+    var out = bore.stdout()
+    var c = Config {
+        all: false,
+        local: false,
+        inodes: false,
+        print_type: false,
+        posix: false,
+        total: false,
+        output: false,
+        fields: List[str](),
+        types: List[str](),
+        excludes: List[str](),
+    }
+    var b = bore.block_bytes(1024)
+    var chosen = false
+    var i = 0
+    while i < p.keys.len {
+        let k = p.keys[i]
+        let v = p.values[i]
+        if k == "help" {
+            bore.put(mut out, help()) else |_| {}
+            return bore.finish(mut out, "df", 0)
+        }
+        if k == "version" {
+            bore.put(mut out, bore.version_text("df")) else |_| {}
+            return bore.finish(mut out, "df", 0)
+        }
+        if k == "all" { c.all = true }
+        if k == "local" { c.local = true }
+        if k == "total" { c.total = true }
+        if k == "type" { (mut c.types).push(copy v) }
+        if k == "exclude-type" { (mut c.excludes).push(copy v) }
+        if k == "block-size" {
+            b = bore.block_size(v) else |_| {
+                bore.warn("df", bore.block_size_complaint(v, if p.short[i] then "-B" else "--block-size"))
+                return 1
+            }
+            chosen = true
+        }
+        if k == "human-readable" || k == "si" {
+            b = bore.block_size(if k == "si" then "si" else "human-readable") else bore.block_bytes(1024)
+            chosen = true
+        }
+        if k == "k" {
+            b = bore.block_bytes(1024)
+            chosen = true
+        }
+        if k == "inodes" || k == "print-type" || k == "portability" {
+            if c.output {
+                let letter = if k == "inodes" then "i" else if k == "print-type" then "T" else "P"
+                return bore.usage_error("df", "options -{letter} and --output are mutually exclusive")
+            }
+            if k == "inodes" { c.inodes = true }
+            if k == "print-type" { c.print_type = true }
+            if k == "portability" { c.posix = true }
+        }
+        if k == "output" {
+            if c.inodes || c.print_type || c.posix {
+                let letter = if c.inodes then "i" else if c.print_type then "T" else "P"
+                return bore.usage_error("df", "options -{letter} and --output are mutually exclusive")
+            }
+            c.output = true
+            let names = if p.given[i] then v.split(",") else every_field()
+            for name in names {
+                if !holds(every_field(), name) {
+                    return bore.usage_error("df", "option --output: field {bore.quote(name)} unknown")
+                }
+                if holds(c.fields, name) {
+                    return bore.usage_error("df", "option --output: field {bore.quote(name)} used more than once")
+                }
+                (mut c.fields).push(copy name)
+            }
+        }
+        i += 1
+    }
+    if !bore.ok(p) {
+        return bore.usage_error("df", p.error)
+    }
+    for t in c.types {
+        if holds(c.excludes, t) {
+            bore.warn("df", "file system type {bore.quote(t)} both selected and excluded")
+            return 1
+        }
+    }
+    if !chosen {
+        // -P reads none of the variables; POSIXLY_CORRECT makes the
+        // standing unit 512 (measured: `512B-blocks`, `512-blocks` under -P).
+        let posixly = (env_get("POSIXLY_CORRECT") else "").len > 0
+        let standing = bore.block_bytes(if posixly then 512 else 1024)
+        if c.posix {
+            b = standing
+        } else {
+            b = bore.block_size_env(["DF_BLOCK_SIZE", "BLOCK_SIZE", "BLOCKSIZE"]) else standing
+        }
+    }
+    if !c.output {
+        (mut c.fields).push("source")
+        if c.print_type {
+            (mut c.fields).push("fstype")
+        }
+        if c.inodes {
+            for f in ["itotal", "iused", "iavail", "ipcent"] {
+                (mut c.fields).push(f)
+            }
+        } else {
+            for f in ["size", "used", "avail", "pcent"] {
+                (mut c.fields).push(f)
+            }
+        }
+        (mut c.fields).push("target")
+    }
+    run(c, b, p.operands, mut out)
+}
+
+fn run(c: Config, b: bore.BlockSize, operands: List[str], mut out: bore.Out) -> int {
+    let table = read_table()
+    var rows = List[List[str]]()
+    var sums = Sums { size: 0, used: 0, avail: 0, files: 0, ifree: 0 }
+    var failed = false
+    if operands.len == 0 {
+        if !table.ok {
+            bore.warn("df", "cannot read table of mounted file systems: {table.why}")
+            return 1
+        }
+        listing(c, b, table.mounts, mut rows, mut sums)
+    } else {
+        if !table.ok && (c.all || c.local || c.types.len > 0 || c.excludes.len > 0) {
+            bore.warn("df", "cannot read table of mounted file systems: {table.why}")
+            return 1
+        }
+        for op in operands {
+            if !operand(c, b, table, op, mut rows, mut sums) {
+                failed = true
+            }
+        }
+    }
+    if rows.len == 0 {
+        if !failed {
+            bore.warn("df", "no file systems processed")
+        }
+        return 1
+    }
+    if c.total {
+        (mut rows).push(total_row(c, b, sums))
+    }
+    var all = List[List[str]]()
+    var head = List[str]()
+    var right = List[bool]()
+    var least = List[int]()
+    for f in c.fields {
+        (mut head).push(header(f, c, b))
+        (mut right).push(dfcore.right_aligned(f))
+        (mut least).push(dfcore.minimum_width(f))
+    }
+    (mut all).push(head)
+    for r in rows {
+        (mut all).push(copy r)
+    }
+    for line in dfcore.columns(all, right, least) {
+        bore.put(mut out, line + "\n") else |_| {}
+    }
+    if operands.len > 0 && !table.ok {
+        bore.flush(mut out) else |_| {}
+        bore.warn("df", "Warning: cannot read table of mounted file systems: {table.why}")
+    }
+    bore.finish(mut out, "df", if failed then 1 else 0)
+}
+
+fn header(f: str, c: Config, b: bore.BlockSize) -> str {
+    let human = b.human != 0
+    if f == "source" { return "Filesystem" }
+    if f == "fstype" { return "Type" }
+    if f == "itotal" { return "Inodes" }
+    if f == "iused" { return "IUsed" }
+    if f == "iavail" { return "IFree" }
+    if f == "ipcent" { return "IUse%" }
+    if f == "size" {
+        if human { return "Size" }
+        if c.posix { return "{bore.block_unit_text(b)}-blocks" }
+        return "{bore.block_unit_name(b)}-blocks"
+    }
+    if f == "used" { return "Used" }
+    if f == "avail" { return if human || c.output then "Avail" else "Available" }
+    if f == "pcent" { return if c.posix && !human then "Capacity" else "Use%" }
+    if f == "file" { return "File" }
+    "Mounted on"
+}
+
+/// Whether `-t` and `-x` let a file system of type `fstype` through.
+fn selected(c: Config, fstype: str) -> bool {
+    if c.types.len > 0 && !holds(c.types, fstype) {
+        return false
+    }
+    !holds(c.excludes, fstype)
+}
+
+/// Whether `-l` drops `m`: on macOS a file system without the `local`
+/// flag (measured: autofs goes); elsewhere a remote source or type.
+fn remote(m: dfcore.Mount) -> bool {
+    if os_name() == "macos" {
+        return !holds(m.options, "local")
+    }
+    dfcore.is_remote(m.source, m.fstype)
+}
+
+fn no_table(why: str) -> Table {
+    Table { ok: false, mounts: List[dfcore.Mount](), why: why }
+}
+
+fn read_table() -> Table {
+    if os_name() == "macos" {
+        return mac_table()
+    }
+    let raw = fs_read_bytes("/proc/self/mountinfo") else |_| {
+        return no_table(bore.io_error())
+    }
+    let mounts = dfcore.mountinfo(raw) else |_| {
+        return no_table("a name in /proc/self/mountinfo is not UTF-8, which df cannot hold yet (wolf-lang#687)")
+    }
+    Table { ok: true, mounts: mounts, why: "" }
+}
+
+/// macOS's table: what /sbin/mount prints, read strictly.
+fn mac_table() -> Table {
+    let (r, w) = os_pipe() else |_| {
+        return no_table(bore.io_error())
+    }
+    let h = os_spawn_fds("/sbin/mount", List[str](), [1, w]) else |_| {
+        let _ = fs_close(r) else |_| {}
+        let _ = fs_close(w) else |_| {}
+        return no_table("/sbin/mount could not be run")
+    }
+    let _ = fs_close(w) else |_| {}
+    var data = List[byte]()
+    var done = false
+    var bad = false
+    while !done {
+        let part = fs_read_chunk(r, 65536) else |e| match e {
+            eof => {
+                done = true
+                List[byte]()
+            },
+            io => {
+                done = true
+                bad = true
+                List[byte]()
+            },
+        }
+        if part.len == 0 {
+            done = true
+        }
+        for x in part {
+            (mut data).push(x)
+        }
+    }
+    let _ = fs_close(r) else |_| {}
+    let status = os_wait(h) else |_| {
+        return no_table("/sbin/mount could not be waited for")
+    }
+    if bad {
+        return no_table("reading what /sbin/mount printed failed")
+    }
+    if status != 0 {
+        return no_table("/sbin/mount exited {status}")
+    }
+    let text = str_from_utf8(data) else |_| {
+        return no_table("/sbin/mount printed a name that is not UTF-8, which df cannot hold yet (wolf-lang#687)")
+    }
+    let mounts = dfcore.mount_lines(text) else |_| {
+        return no_table(
+            "line {dfcore.first_unreadable(text)} of what /sbin/mount printed does not read as SOURCE on TARGET (TYPE, ...)",
+        )
+    }
+    Table { ok: true, mounts: mounts, why: "" }
+}
+
+/// Each entry's device, and which entry is kept for each device: of two
+/// on one device a shorter mount point wins, and of two on one mount
+/// point the later wins, being the one on top (measured: a bind mount and
+/// the lower of an over-mount are the duplicates, and rootfs under the
+/// root).
+fn devices(c: Config, mounts: List[dfcore.Mount]) -> Seen {
+    var devs = List[int]()
+    var kept = List[bool]()
+    var keeper = List[int]()
+    var i = 0
+    while i < mounts.len {
+        let m = mounts[i]
+        var dev = -1
+        if selected(c, m.fstype) && !(c.local && remote(m)) {
+            let r = fs_stat(m.target) else |_| {
+                List[int]()
+            }
+            if r.len > 10 {
+                dev = bore.rec_dev(r)
+            }
+        }
+        var mine = dev != -1
+        var by = i
+        var j = 0
+        while j < i && dev != -1 {
+            if devs[j] == dev && kept[j] {
+                let earlier = mounts[j].target
+                if m.target.len < earlier.len || m.target == earlier {
+                    kept[j] = false
+                    keeper[j] = i
+                } else {
+                    mine = false
+                    by = j
+                }
+            }
+            j += 1
+        }
+        (mut devs).push(dev)
+        (mut kept).push(mine)
+        (mut keeper).push(by)
+        i += 1
+    }
+    Seen { devs: devs, kept: kept, keeper: keeper }
+}
+
+fn listing(c: Config, b: bore.BlockSize, mounts: List[dfcore.Mount], mut rows: List[List[str]], mut sums: Sums) {
+    let seen = devices(c, mounts)
+    var i = 0
+    while i < mounts.len {
+        let m = mounts[i]
+        let at = i
+        i += 1
+        if !selected(c, m.fstype) || c.local && remote(m) {
+            continue
+        }
+        if seen.devs[at] == -1 {
+            if c.all {
+                (mut rows).push(dash_row(c, m))
+            }
+            continue
+        }
+        if !seen.kept[at] {
+            if c.all {
+                var k = seen.keeper[at]
+                var steps = 0
+                while !seen.kept[k] && steps < mounts.len {
+                    k = seen.keeper[k]
+                    steps += 1
+                }
+                // A duplicate with the kept entry's own source prints its
+                // figures; one with another source, and rootfs, prints `-`.
+                if mounts[k].source == m.source && m.fstype != "rootfs" {
+                    if !figures_row(c, b, m, m.target, "-", false, mut rows, mut sums) {
+                        (mut rows).push(dash_row(c, m))
+                    }
+                } else {
+                    (mut rows).push(dash_row(c, m))
+                }
+            }
+            continue
+        }
+        if (m.fstype == "rootfs" || dfcore.is_dummy(m.fstype)) && !c.all {
+            continue
+        }
+        if !figures_row(c, b, m, m.target, "-", !c.all, mut rows, mut sums) && c.all {
+            (mut rows).push(dash_row(c, m))
+        }
+    }
+}
+
+/// A row of `m` with `-` for its type and every figure: an entry whose
+/// mount point could not be read, or a duplicate on another source.
+fn dash_row(c: Config, m: dfcore.Mount) -> List[str] {
+    var r = List[str]()
+    for f in c.fields {
+        if f == "source" {
+            (mut r).push(dfcore.printable(m.source))
+        } else if f == "target" {
+            (mut r).push(dfcore.printable(m.target))
+        } else {
+            (mut r).push("-")
+        }
+    }
+    r
+}
+
+/// An inode count: scaled under -h and -H (measured: 2000 prints 2.0K),
+/// as it is otherwise, whatever the block size.
+fn count_text(n: int, b: bore.BlockSize) -> str {
+    if b.human != 0 {
+        return bore.block_figure(n, b)
+    }
+    "{n}"
+}
+
+/// Adds a row of `m` with the figures of the file system that holds
+/// `path`, and its sums. `hide_empty` adds nothing for a file system with
+/// no blocks, as a listing without -a does. False when `path` could not
+/// be read; nothing is added then.
+fn figures_row(
+    c: Config,
+    b: bore.BlockSize,
+    m: dfcore.Mount,
+    path: str,
+    file: str,
+    hide_empty: bool,
+    mut rows: List[List[str]],
+    mut sums: Sums,
+) -> bool {
+    let v = fs.statfs(path) else |_| {
+        return false
+    }
+    if hide_empty && v.blocks == 0 {
+        return true
+    }
+    let unit = if v.fragment_size > 0 then v.fragment_size else v.block_size
+    let used = v.blocks - v.free
+    let size_b = v.blocks * unit
+    let used_b = used * unit
+    let avail_b = v.available * unit
+    let iused = v.files - v.free_files
+    var r = List[str]()
+    for f in c.fields {
+        if f == "source" {
+            (mut r).push(dfcore.printable(m.source))
+        } else if f == "fstype" {
+            (mut r).push(dfcore.printable(m.fstype))
+        } else if f == "itotal" {
+            (mut r).push(count_text(v.files, b))
+        } else if f == "iused" {
+            (mut r).push(count_text(iused, b))
+        } else if f == "iavail" {
+            (mut r).push(count_text(v.free_files, b))
+        } else if f == "ipcent" {
+            (mut r).push(dfcore.pcent(iused, v.free_files))
+        } else if f == "size" {
+            (mut r).push(bore.block_figure(size_b, b))
+        } else if f == "used" {
+            (mut r).push(bore.block_figure(used_b, b))
+        } else if f == "avail" {
+            (mut r).push(bore.block_figure(avail_b, b))
+        } else if f == "pcent" {
+            (mut r).push(dfcore.pcent(used, v.available))
+        } else if f == "file" {
+            (mut r).push(dfcore.printable(file))
+        } else {
+            (mut r).push(dfcore.printable(m.target))
+        }
+    }
+    (mut rows).push(copy r)
+    sums.size += size_b
+    sums.used += used_b
+    sums.avail += avail_b
+    sums.files += v.files
+    sums.ifree += v.free_files
+    true
+}
+
+/// The total row (measured): `total` in the source column, or in the
+/// mount point's when there is no source column; `-` in the type, file
+/// and mount point columns otherwise; the sums, and Use% of the sums.
+fn total_row(c: Config, b: bore.BlockSize, s: Sums) -> List[str] {
+    let has_source = holds(c.fields, "source")
+    var r = List[str]()
+    for f in c.fields {
+        if f == "source" {
+            (mut r).push("total")
+        } else if f == "target" {
+            (mut r).push(if has_source then "-" else "total")
+        } else if f == "fstype" || f == "file" {
+            (mut r).push("-")
+        } else if f == "itotal" {
+            (mut r).push(count_text(s.files, b))
+        } else if f == "iused" {
+            (mut r).push(count_text(s.files - s.ifree, b))
+        } else if f == "iavail" {
+            (mut r).push(count_text(s.ifree, b))
+        } else if f == "ipcent" {
+            (mut r).push(dfcore.pcent(s.files - s.ifree, s.ifree))
+        } else if f == "size" {
+            (mut r).push(bore.block_figure(s.size, b))
+        } else if f == "used" {
+            (mut r).push(bore.block_figure(s.used, b))
+        } else if f == "avail" {
+            (mut r).push(bore.block_figure(s.avail, b))
+        } else {
+            (mut r).push(dfcore.pcent(s.used, s.avail))
+        }
+    }
+    r
+}
+
+/// One FILE operand: its row, or its diagnostic (false). The entry is the
+/// one whose mount point is the longest holding the operand's real path
+/// (measured: `/Users/x` is `/`'s on macOS); the figures are those of the
+/// file system that holds the operand. Without a table the entry is `-`
+/// on the highest directory still on the operand's device.
+fn operand(c: Config, b: bore.BlockSize, t: Table, op: str, mut rows: List[List[str]], mut sums: Sums) -> bool {
+    let r = fs_stat(op) else |_| {
+        bore.input_error("df", op, bore.io_error())
+        return false
+    }
+    let real = fs.realpath(op) else |_| {
+        bore.input_error("df", op, bore.io_error())
+        return false
+    }
+    var mount = dfcore.mount_of("-", "/", "-")
+    var found = false
+    if t.ok {
+        var targets = List[str]()
+        for x in t.mounts {
+            (mut targets).push(copy x.target)
+        }
+        let at = dfcore.longest_prefix(targets, real)
+        if at >= 0 {
+            mount = copy t.mounts[at]
+            found = true
+        }
+    }
+    if !found {
+        mount = dfcore.mount_of("-", mount_point_of(real, bore.rec_dev(r)), "-")
+    }
+    if !selected(c, mount.fstype) || c.local && remote(mount) {
+        return true
+    }
+    if !figures_row(c, b, mount, op, op, false, mut rows, mut sums) {
+        bore.input_error("df", op, bore.io_error())
+        return false
+    }
+    true
+}
+
+/// Without a table: the highest directory above `path` still on device
+/// `dev`, which is its mount point.
+fn mount_point_of(path: str, dev: int) -> str {
+    var at = path
+    while at != "/" {
+        let parent = fs.parent(at) else "/"
+        let up = if parent.len == 0 then "/" else parent
+        let r = fs_stat(up) else |_| {
+            return at
+        }
+        if bore.rec_dev(r) != dev {
+            return at
+        }
+        at = up
+    }
+    at
 }
 
 fn help() -> str {
     """
     Usage: df [OPTION]... [FILE]...
-    Show how much space each file system holds and has free.
+    Show how much space each mounted file system holds, uses and has free;
+    with FILE operands, only the file systems that hold them.
+
+      -a, --all             also list dummy, duplicate and unreadable file systems
+      -B, --block-size=SIZE  print sizes in units of SIZE (1K, 1M, 1MB, ...)
+      -h, --human-readable  print sizes in powers of 1024 (12K, 3.4M)
+      -H, --si              print sizes in powers of 1000 (12k, 3.5M)
+      -i, --inodes          list file serial numbers in place of blocks
+      -k                    the same as --block-size=1K
+      -l, --local           list local file systems only
+          --no-sync         read the figures without syncing first (the default)
+          --output[=FIELDS]  print the named FIELDS, or all of them, in order
+      -P, --portability     the POSIX output format
+          --sync            accepted; the figures are read as they stand
+          --total           end with a row of sums
+      -t, --type=TYPE       list only file systems of type TYPE
+      -T, --print-type      print each file system's type
+      -x, --exclude-type=TYPE  leave out file systems of type TYPE
+      -v                    ignored
+          --help            show this help and exit
+          --version         show the version and exit
+
+    FIELDS: source, fstype, itotal, iused, iavail, ipcent, size, used,
+    avail, pcent, file, target.
 
     boreutils: https://github.com/wolffe-lang/boreutils
     """
