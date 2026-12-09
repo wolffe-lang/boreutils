@@ -1,0 +1,60 @@
+#!/bin/sh
+# dftest-selftest — prove tools/dftest can see a difference.
+#
+# A gate nobody has watched fail is not a gate. This runs dftest with
+# GNU's df on every side over tests/df/selftest.toml, whose plants give
+# our side an option GNU's was not given, and passes only when dftest
+# exits 1, each plant is a FAIL line of its own that names the field it
+# changed and prints GNU's side, and the control passes. On Linux the
+# layout is a container's; on macOS a read-only image.
+#
+# usage: tools/dftest-selftest [dftest's options]
+set -eu
+BORE_ROOT=$(cd "$(dirname "$0")/.." && pwd)
+cd "$BORE_ROOT"
+
+if [ "$(uname -s)" = Darwin ]; then
+    image=" on the image"
+    control="control: the image on both sides"
+    unit="plant: ours prints the image in another unit"
+else
+    image=""
+    control="control: the same df on both sides"
+    unit="plant: ours prints a different unit"
+fi
+refuse="plant: ours refuses an option$image"
+
+out=$(tools/dftest "$@" --gnu-as-ours --cases tests/df/selftest.toml 2>&1) && status=0 || status=$?
+if [ "$status" -ne 1 ]; then
+    echo "dftest-selftest: REFUSED — dftest exited $status over the planted"
+    echo "dftest-selftest: differences; it must exit 1. Output was:"
+    printf '%s\n' "$out"
+    exit 1
+fi
+for planted in "$unit" "$refuse"; do
+    if ! printf '%s\n' "$out" | grep -qF "FAIL $planted"; then
+        echo "dftest-selftest: REFUSED — the plant '$planted' did not fail:"
+        printf '%s\n' "$out"
+        exit 1
+    fi
+done
+for said in "release stdout:" "dev stdout:" "release exit: 1, gnu 0" "release stderr:" \
+            "gnu stdout: 'Filesystem" "gnu exit: 0"; do
+    if ! printf '%s\n' "$out" | grep -qF "$said"; then
+        echo "dftest-selftest: REFUSED — no line says: $said"
+        printf '%s\n' "$out"
+        exit 1
+    fi
+done
+if ! printf '%s\n' "$out" | grep -qF "ok   $control"; then
+    echo "dftest-selftest: REFUSED — the control did not pass:"
+    printf '%s\n' "$out"
+    exit 1
+fi
+if ! printf '%s\n' "$out" | grep -qF "dftest: 1 passed, 2 failed, 0 skipped"; then
+    echo "dftest-selftest: REFUSED — the count is not one control and two plants:"
+    printf '%s\n' "$out"
+    exit 1
+fi
+printf '%s\n' "$out" | grep -E '^(FAIL|ok  )'
+echo "dftest-selftest: dftest saw every planted difference and passed the control"
