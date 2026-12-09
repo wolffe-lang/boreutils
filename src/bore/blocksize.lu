@@ -1,0 +1,361 @@
+//! bore.blocksize — a block size as GNU's df, du and ls read one: from
+//! `-B`, `--block-size` and the `*_BLOCK_SIZE` variables. The three read
+//! one grammar (measured against all three, on linux x86-64 and macOS
+//! arm64); only the option's name in a message differs.
+//!
+//! References consulted: GNU coreutils 9.11's manual ("Block size", "df
+//! invocation") and black-box runs of its df, du and ls under LC_ALL=C.
+//! Never GNU source.
+//!
+//! The grammar, as measured:
+//!
+//! - one leading `'` may come first (thousands separators, of which the C
+//!   locale has none);
+//! - then a word, any non-empty prefix of `human-readable` (powers of
+//!   1024) or of `si` (powers of 1000);
+//! - or a number as `strtoumax` reads one in base 0 — blanks skipped, one
+//!   `+`, `0x` hexadecimal, a leading `0` octal — with a unit after it.
+//!   A unit with no number stands for one of it, and is then shown after
+//!   every figure;
+//! - a unit is one of `k K m M g G t T P E Z Y`, followed by nothing or by
+//!   `iB` (powers of 1024), or by `B` or `D` (powers of 1000);
+//! - refused as invalid: a value of 0 (whatever follows it), a `-`, and no
+//!   digits with no unit; as an invalid suffix: anything else after a
+//!   number, the letters `p e z y` included, which name no unit; as too
+//!   large: past 2^64 - 1.
+//!
+//! The value is kept exactly, as two 32-bit halves, because GNU takes up
+//! to 2^64 - 1 and a size's own name (`19EB-blocks`) depends on all of it.
+
+use std.env
+
+/// A block size: a fixed unit, or one of the two human scales.
+pub struct BlockSize {
+    /// The unit in bytes, saturated at 2^63 - 1: a figure divided by any
+    /// larger unit rounds up to the same 1 (or stays 0). 0 under a human
+    /// scale.
+    unit: int,
+    /// The unit's high and low 32 bits, exactly.
+    hi: int,
+    lo: int,
+    /// 0 a fixed unit; 1 human powers of 1024; 2 human powers of 1000.
+    human: int,
+    /// The unit shown after each figure when the spelling named a unit
+    /// with no number (`K`, `kB`, `MiB`); otherwise empty.
+    suffix: str,
+    /// A leading `'` was given.
+    grouping: bool,
+}
+
+/// 2^32: the weight of the high half.
+fn half() -> int {
+    4294967296
+}
+
+/// A fixed unit of `n` bytes, `n` positive.
+pub fn block_bytes(n: int) -> BlockSize {
+    BlockSize { unit: n, hi: n / half(), lo: n % half(), human: 0, suffix: "", grouping: false }
+}
+
+fn human_scale(power: int, grouping: bool) -> BlockSize {
+    BlockSize { unit: 0, hi: 0, lo: 0, human: power, suffix: "", grouping: grouping }
+}
+
+/// A 64-bit value in two halves, and what a division left over.
+struct Halves {
+    hi: int,
+    lo: int,
+    rem: int,
+}
+
+fn halves_div(hi: int, lo: int, d: int) -> Halves {
+    let r = hi % d
+    let x = r * half() + lo
+    Halves { hi: hi / d, lo: x / d, rem: x % d }
+}
+
+fn halves_mul(hi: int, lo: int, m: int) -> Halves {
+    let l = lo * m
+    Halves { hi: hi * m + l / half(), lo: l % half(), rem: 0 }
+}
+
+fn is_blank(c: int) -> bool {
+    c == 32 || c >= 9 && c <= 13
+}
+
+/// The digit `c` stands for in `base`, or -1.
+fn digit_in(c: int, base: int) -> int {
+    var d = -1
+    if c >= 48 && c <= 57 {
+        d = c - 48
+    } else if base == 16 && c >= 97 && c <= 102 {
+        d = c - 87
+    } else if base == 16 && c >= 65 && c <= 70 {
+        d = c - 55
+    }
+    if d >= base {
+        return -1
+    }
+    d
+}
+
+/// The power a unit letter names (k 1 through Y 8), 0 for a letter GNU
+/// takes as a suffix but gives no unit (`p e z y`), and -1 for any other
+/// byte.
+fn unit_power(c: int) -> int {
+    let names = "KMGTPEZY"
+    var i = 0
+    while i < names.len {
+        let upper = names.bytes()[i] as int
+        if c == upper {
+            return i + 1
+        }
+        i += 1
+    }
+    if c == 107 || c == 109 || c == 103 || c == 116 {
+        // k m g t: the four lower-case units
+        return if c == 107 then 1 else if c == 109 then 2 else if c == 103 then 3 else 4
+    }
+    if c == 112 || c == 101 || c == 122 || c == 121 {
+        return 0
+    }
+    -1
+}
+
+/// The letter of a power, `k` for the first power of 1000.
+fn unit_letter(power: int, base: int) -> str {
+    if base == 1000 && power == 1 {
+        return "k"
+    }
+    "KMGTPEZY"[power - 1..power]
+}
+
+/// `text` as a block size, or why GNU refuses it.
+pub fn block_size(text: str) -> BlockSize ! {invalid, bad_suffix, large} {
+    var t = text
+    var grouping = false
+    if t.starts_with("'") {
+        grouping = true
+        t = t[1..]
+    }
+    if t.len > 0 && "human-readable".starts_with(t) {
+        return human_scale(1, grouping)
+    }
+    if t.len > 0 && "si".starts_with(t) {
+        return human_scale(2, grouping)
+    }
+    let bs = t.bytes()
+    var i = 0
+    while i < bs.len && is_blank(bs[i] as int) {
+        i += 1
+    }
+    if i < bs.len && bs[i] as int == 45 {
+        return invalid
+    }
+    if i < bs.len && bs[i] as int == 43 {
+        i += 1
+    }
+    var base = 10
+    if i < bs.len && bs[i] as int == 48 {
+        base = 8
+        if i + 2 < bs.len && (bs[i + 1] as int == 120 || bs[i + 1] as int == 88) &&
+            digit_in(bs[i + 2] as int, 16) >= 0 {
+            base = 16
+            i += 2
+        }
+    }
+    var hi = 0
+    var lo = 0
+    var digits = 0
+    var big = false
+    while i < bs.len {
+        let d = digit_in(bs[i] as int, base)
+        if d < 0 {
+            break
+        }
+        if !big {
+            let m = halves_mul(hi, lo, base)
+            let l = m.lo + d
+            hi = m.hi + l / half()
+            lo = l % half()
+            big = hi >= half()
+        }
+        digits += 1
+        i += 1
+    }
+    var shown = false
+    var rest = t
+    if digits == 0 {
+        // A unit alone stands for one of it, and is shown after each figure.
+        if t.len == 0 || unit_power(t.bytes()[0] as int) < 0 {
+            return invalid
+        }
+        shown = true
+        hi = 0
+        lo = 1
+    } else {
+        if big {
+            return large
+        }
+        if hi == 0 && lo == 0 {
+            return invalid
+        }
+        rest = t[i..]
+    }
+    var unit_shown = ""
+    if rest.len > 0 {
+        let power = unit_power(rest.bytes()[0] as int)
+        if power <= 0 {
+            return bad_suffix
+        }
+        let after = rest[1..]
+        var unit_base = 1024
+        var shape = ""
+        if after == "B" || after == "D" {
+            unit_base = 1000
+            shape = "B"
+        } else if after == "iB" {
+            shape = "iB"
+        } else if after.len != 0 {
+            return bad_suffix
+        }
+        var k = 0
+        while k < power {
+            let m = halves_mul(hi, lo, unit_base)
+            if m.hi >= half() {
+                return large
+            }
+            hi = m.hi
+            lo = m.lo
+            k += 1
+        }
+        if shown {
+            let letter = if shape == "B" then unit_letter(power, 1000) else unit_letter(power, 1024)
+            unit_shown = letter + shape
+        }
+    }
+    let unit = if hi >= 2147483648 then 9223372036854775807 else hi * half() + lo
+    BlockSize { unit: unit, hi: hi, lo: lo, human: 0, suffix: unit_shown, grouping: grouping }
+}
+
+/// GNU's message for a block size `block_size` refuses; `opt` is the
+/// option as it was given (`-B`, `--block-size`). The argument goes in
+/// plain quotes, nothing inside escaped (measured: `'''1K'`).
+pub fn block_size_complaint(text: str, opt: str) -> str {
+    let q = "'{text}'"
+    var said = "invalid {opt} argument {q}"
+    let _ = block_size(text) else |e| {
+        said = match e {
+            invalid => "invalid {opt} argument {q}",
+            bad_suffix => "invalid suffix in {opt} argument {q}",
+            large => "{opt} argument {q} too large",
+        }
+        block_bytes(1)
+    }
+    said
+}
+
+/// The block size the environment names: the first of `names` that is
+/// set decides. `unset` when none is; `invalid` when the first set one
+/// does not parse, which leaves the caller's default (measured: an
+/// invalid `DF_BLOCK_SIZE` hides a valid `BLOCK_SIZE`).
+pub fn block_size_env(names: List[str]) -> BlockSize ! {unset, invalid} {
+    for n in names {
+        if !env.has(n) {
+            continue
+        }
+        let v = env_get(n) else ""
+        let b = block_size(v) else |_| {
+            return invalid
+        }
+        return b
+    }
+    unset
+}
+
+/// `n` bytes as a figure in `b`: rounded up to the unit, with the unit
+/// shown when the spelling named one alone, or GNU's human form.
+pub fn block_figure(n: int, b: BlockSize) -> str {
+    if b.human != 0 {
+        return human(n, b.human == 2)
+    }
+    "{n / b.unit + if n % b.unit != 0 then 1 else 0}{b.suffix}"
+}
+
+/// The exact unit in decimal.
+pub fn block_unit_text(b: BlockSize) -> str {
+    if b.hi == 0 {
+        return "{b.lo}"
+    }
+    var digits = ""
+    var hi = b.hi
+    var lo = b.lo
+    while hi > 0 || lo > 0 {
+        let q = halves_div(hi, lo, 10)
+        digits = "{q.rem}" + digits
+        hi = q.hi
+        lo = q.lo
+    }
+    digits
+}
+
+/// The unit's name in df's header (`1K`, `3kB`, `4.1kB`, `1.5M`): powers
+/// of 1024 when the unit is a multiple of 1024 and not of 1000, else
+/// powers of 1000 with a `B`; rounded up, one decimal below 10, a `.0`
+/// dropped. A unit named alone is named as given (`1KiB`).
+pub fn block_unit_name(b: BlockSize) -> str {
+    if b.suffix.len > 0 {
+        return "1{b.suffix}"
+    }
+    // 2^32 is 296 more than a multiple of 1000.
+    let by_1000 = ((b.hi % 1000) * 296 + b.lo % 1000) % 1000
+    let base = if b.lo % 1024 == 0 && by_1000 != 0 then 1024 else 1000
+    var power = 0
+    var hi = b.hi
+    var lo = b.lo
+    var left = false
+    while power < 8 && (hi > 0 || lo >= base) {
+        let q = halves_div(hi, lo, base)
+        hi = q.hi
+        lo = q.lo
+        if q.rem != 0 {
+            left = true
+        }
+        power += 1
+    }
+    let tag = if base == 1000 then "B" else ""
+    if power == 0 {
+        return "{lo}{tag}"
+    }
+    // Tenths, rounded up: 10 * unit / base^power.
+    let ten = halves_mul(b.hi, b.lo, 10)
+    var th = ten.hi
+    var tl = ten.lo
+    var inexact = false
+    var k = 0
+    while k < power {
+        let q = halves_div(th, tl, base)
+        th = q.hi
+        tl = q.lo
+        if q.rem != 0 {
+            inexact = true
+        }
+        k += 1
+    }
+    var tenths = th * half() + tl
+    if inexact {
+        tenths += 1
+    }
+    if tenths < 100 {
+        let text = if tenths % 10 == 0 then "{tenths / 10}" else "{tenths / 10}.{tenths % 10}"
+        return text + unit_letter(power, base) + tag
+    }
+    var whole = hi * half() + lo
+    if left {
+        whole += 1
+    }
+    if whole >= base && power < 8 {
+        return "1" + unit_letter(power + 1, base) + tag
+    }
+    "{whole}" + unit_letter(power, base) + tag
+}

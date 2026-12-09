@@ -1,0 +1,142 @@
+//! A block size as GNU's df, du and ls read one (`bore/blocksize.lu`):
+//! the grammar's rows, the refusals' three kinds, the unit shown after a
+//! figure, and the unit's name in df's header, every expectation measured
+//! against GNU coreutils 9.11 on linux and macOS.
+
+use bore
+
+fn kind(text: str) -> str {
+    var k = "ok"
+    let _ = bore.block_size(text) else |e| {
+        k = match e {
+            invalid => "invalid",
+            bad_suffix => "suffix",
+            large => "large",
+        }
+        bore.block_bytes(1)
+    }
+    k
+}
+
+fn unit(text: str) -> int {
+    let b = bore.block_size(text) else |_| {
+        return -1
+    }
+    b.unit
+}
+
+fn shown(text: str) -> str {
+    let b = bore.block_size(text) else |_| {
+        return "?"
+    }
+    b.suffix
+}
+
+fn scale(text: str) -> int {
+    let b = bore.block_size(text) else |_| {
+        return -1
+    }
+    b.human
+}
+
+fn named(text: str) -> str {
+    let b = bore.block_size(text) else |_| {
+        return "?"
+    }
+    bore.block_unit_name(b)
+}
+
+fn exact(text: str) -> str {
+    let b = bore.block_size(text) else |_| {
+        return "?"
+    }
+    bore.block_unit_text(b)
+}
+
+fn figure(n: int, text: str) -> str {
+    let b = bore.block_size(text) else |_| {
+        return "?"
+    }
+    bore.block_figure(n, b)
+}
+
+fn main() {
+    // Numbers, read as strtoumax reads them in base 0.
+    assert(unit("1") == 1, "1")
+    assert(unit("512") == 512, "512")
+    assert(unit("0x10") == 16, "hexadecimal")
+    assert(unit("0X10") == 16, "hexadecimal, upper case")
+    assert(unit("010") == 8, "octal")
+    assert(unit("+1") == 1, "a plus")
+    assert(unit(" 1K") == 1024, "a leading blank")
+    assert(unit(" +1") == 1, "a blank, then a plus")
+    assert(unit("0x1G") == 1073741824, "hexadecimal with a unit")
+    // Units.
+    assert(unit("1K") == 1024 && shown("1K") == "", "1K")
+    assert(unit("K") == 1024 && shown("K") == "K", "K alone is shown")
+    assert(shown("k") == "K", "k shows K")
+    assert(unit("KB") == 1000 && shown("KB") == "kB", "KB")
+    assert(shown("kB") == "kB", "kB")
+    assert(unit("KiB") == 1024 && shown("KiB") == "KiB", "KiB")
+    assert(shown("kiB") == "KiB", "kiB shows KiB")
+    assert(unit("m") == 1048576 && shown("m") == "M", "m")
+    assert(shown("g") == "G" && shown("t") == "T", "g and t")
+    assert(unit("MB") == 1000000 && shown("MB") == "MB", "MB")
+    assert(unit("1KD") == 1000 && shown("1KD") == "", "D is decimal")
+    assert(unit("2KiB") == 2048, "2KiB")
+    assert(unit("1024k") == 1048576, "1024k")
+    assert(unit("E") == 1152921504606846976, "E")
+    // The words, and the quote.
+    assert(scale("human-readable") == 1 && scale("human") == 1 && scale("h") == 1, "human-readable")
+    assert(scale("human-r") == 1, "a longer prefix")
+    assert(scale("si") == 2 && scale("s") == 2, "si")
+    assert(scale("'h") == 1 && scale("'si") == 2, "a quoted word")
+    assert(unit("'1K") == 1024 && unit("'K") == 1024 && shown("'K") == "K", "a quoted number")
+    // Refused as invalid.
+    for t in [
+        "", "0", "00", "-1", "-0", "+0", "0K", "0M", "0x", "08", "09", "0b1", "+ 1", "- 1",
+        " ", "'", "''1K", "b", "B", "R", "Q", "iB", "junk", "Human-readable", "HUMAN-READABLE",
+        "human-readable ", " human-readable", "human-readable-", "si-", "H", "S",
+    ] {
+        assert(kind(t) == "invalid", "invalid: '{t}'")
+    }
+    // Refused as an invalid suffix.
+    for t in [
+        "1b", "1B", "Ki", "1Ki", "1.5K", "1K ", "1e3", "1KX", "1R", "1Q", "p", "e", "z", "y",
+        "1KIB", "1KIb", "Kib", "1Kib", "1 K", "1K\t", "1\n", "'1'", "1KK", "1MiBB", "1iB", "1i",
+        "1D", "1Kd", "K0", "1K0",
+    ] {
+        assert(kind(t) == "suffix", "suffix: '{t}'")
+    }
+    // Refused as too large: past 2^64 - 1.
+    for t in ["Z", "Y", "1Z", "1Y", "16E", "18446744073709551616", "99999999999999999999"] {
+        assert(kind(t) == "large", "large: '{t}'")
+    }
+    // The largest units, exactly.
+    assert(exact("18446744073709551615") == "18446744073709551615", "2^64 - 1")
+    assert(exact("8E") == "9223372036854775808", "2^63")
+    assert(unit("8E") == 9223372036854775807, "2^63 saturates for division")
+    assert(exact("1K") == "1024", "1K exactly")
+    // df's header: the unit's name.
+    for pair in [
+        "1=1B", "512=512B", "999=999B", "1000=1kB", "1001=1.1kB", "1023=1.1kB", "1024=1K",
+        "1536=1.6kB", "1900=1.9kB", "1901=2kB", "1999=2kB", "2000=2kB", "2048=2K", "3000=3kB",
+        "4097=4.1kB", "9999=10kB", "10240=10K", "10241=11kB", "12345=13kB", "19999=20kB",
+        "102400=100K", "999999=1MB", "1024000=1.1MB", "1048576=1M", "1048577=1.1MB",
+        "1049600=1.1M", "1572864=1.5M", "999999999=1GB", "1099511627777=1.1TB",
+        "1152921504606846976=1E", "1000000000000000000=1EB", "9223372036854775807=9.3EB",
+        "9223372036854775808=8E", "18446744073709551615=19EB", "5000000000000000000=5EB",
+        "K=1K", "KB=1kB", "KiB=1KiB", "MiB=1MiB", "1KiB=1K", "1MB=1MB",
+    ] {
+        let at = pair.find("=") else 0
+        let got = named(pair[0..at])
+        assert(got == pair[at + 1..], "header {pair}: {got}")
+    }
+    // Figures: rounded up, the unit shown when named alone.
+    assert(figure(4153344, "1") == "4153344", "bytes")
+    assert(figure(249856, "3") == "83286", "rounded up")
+    assert(figure(4096, "K") == "4K", "a shown unit")
+    assert(figure(0, "M") == "0M", "zero with a shown unit")
+    assert(figure(5, "8E") == "1", "a huge unit")
+    assert(figure(0, "8E") == "0", "zero, a huge unit")
+}
