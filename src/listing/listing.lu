@@ -606,7 +606,7 @@ fn take_option(mut o: Opts, k: str, v: str, given: bool) -> int {
         o.quote = false
     } else if k == "block-size" {
         if !take_block_size(mut o, v) {
-            bore.warn(o.prog, "invalid --block-size argument {bore.quote(v)}")
+            bore.warn(o.prog, bore.block_size_complaint(v, "--block-size"))
             return 2
         }
     } else if k == "escape" {
@@ -2653,23 +2653,15 @@ fn escaped(name: str) -> str {
 
 // GNU documented display units, measured independently against 9.11.
 // A unit without a numeric coefficient prints that suffix on every value.
+/// `--block-size`'s word in GNU's grammar, which df and du share
+/// (bore/blocksize.lu): false when GNU refuses it.
 fn take_block_size(mut o: Opts, word: str) -> bool {
-    var text = word
-    if text.starts_with("'") { text = text[1..] }
-    if text == "human-readable" || text == "si" {
-        o.human = if text == "si" then 2 else 1
-        o.block_size = 0
-        o.block_suffix = ""
-        return true
+    let b = bore.block_size(word) else |_| {
+        return false
     }
-    var numeric = false
-    if text.len > 0 { numeric = text.bytes()[0] as int >= 48 && text.bytes()[0] as int <= 57 }
-    let parsed = bore.parse_count(if numeric then text else "1{text}") else { return false }
-    let unit = bore.count_value(parsed)
-    if bore.count_minus(parsed) || unit < 1 { return false }
-    o.block_size = unit
-    o.human = 0
-    o.block_suffix = if numeric then "" else text
+    o.human = b.human
+    o.block_size = if b.human != 0 then 0 else b.unit
+    o.block_suffix = b.suffix
     true
 }
 
