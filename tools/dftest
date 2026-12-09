@@ -312,7 +312,8 @@ def report(label, got):
 
 
 def run_darwin(layouts, cases, paths, only):
-    scratch = tempfile.mkdtemp(prefix="bore-dftest.")
+    # The real path: hdiutil names a mount point by it, and /var is a link.
+    scratch = os.path.realpath(tempfile.mkdtemp(prefix="bore-dftest."))
     attached = []
     failed = passed = skipped = 0
     try:
@@ -348,6 +349,8 @@ def run_darwin(layouts, cases, paths, only):
                 for line in att.stdout.splitlines():
                     if line.rstrip().endswith(mnt):
                         dev = line.split()[0]
+                if not dev.startswith("/dev/"):
+                    die(f"layout {lname}: hdiutil named no device for {mnt}: {att.stdout.strip()!r}")
                 places[f"{{img:{img}}}"] = mnt
                 places[f"{{dev:{img}}}"] = dev
             for c in mine:
