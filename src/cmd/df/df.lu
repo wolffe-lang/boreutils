@@ -648,7 +648,22 @@ fn operand(
     }
     var mount = dfcore.mount_of("-", "/", "-")
     var found = false
-    if t.ok {
+    // A mounted device names its file system: the entry it is the source
+    // of, with that file system's figures (measured on macOS with a disk
+    // image's device).
+    var device = false
+    if t.ok && bore.rec_kind(r) == bore.kind_block() {
+        var k = 0
+        while k < t.mounts.len {
+            if t.mounts[k].source == op || t.mounts[k].source == real {
+                mount = copy t.mounts[k]
+                found = true
+                device = true
+            }
+            k += 1
+        }
+    }
+    if t.ok && !found {
         var targets = List[str]()
         for x in t.mounts {
             (mut targets).push(copy x.target)
@@ -665,7 +680,8 @@ fn operand(
     if !selected(c, mount.fstype) || c.local && remote(mount) {
         return true
     }
-    if !figures_row(c, b, mount, op, op, false, mut rows, mut sums) {
+    let path = if device then copy mount.target else op
+    if !figures_row(c, b, mount, path, op, false, mut rows, mut sums) {
         bore.input_error("df", op, bore.io_error())
         return false
     }
