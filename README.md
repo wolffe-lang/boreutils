@@ -427,7 +427,7 @@ random sources and dynamic/static/wolf buffering witnesses. Run it only in a
 throwaway Ubuntu container, with both tiers built.
 
 `df` reads its figures through wolf-std's `fs.statfs` (wolf 0.2.43). wolf has
-no call that lists the mounted file systems, so the table is
+no call that lists the mounted file systems (wolf-lang#1331), so the table is
 `/proc/self/mountinfo` on Linux and PAX, and on macOS the lines
 `/sbin/mount` prints, read strictly: a line that does not read as `SOURCE on
 TARGET (TYPE, ...)` refuses the whole table, by name and line, rather than
@@ -1889,6 +1889,9 @@ shipped in 0.2.22 and are used by `tail`, `head` and `wc`.
   a mode, `ls -Z`, `stat %C`; `getfacl`, `cp -a`'s attributes beyond.
 - **#686** (closed, wolf 0.2.43): the file-system record. `df` reads it;
   `stat -f` does not yet.
+- **#1331**, no call lists the mounted file systems: `df` reads
+  `/proc/self/mountinfo`, and on macOS parses the lines `/sbin/mount`
+  prints, refusing the table at a line it cannot read.
 - **#687**, a name that is not UTF-8 is listable and nothing else: `ls`
   reports and skips it, and so do `rm -r` and `cp -r` (bu21) — its
   directory then stays, and the status is 1. As an OPERAND it never
