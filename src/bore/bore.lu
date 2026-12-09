@@ -113,7 +113,9 @@ pub fn optional(short: str, long: str) -> Opt {
 /// `keys[i]` is the long name of the i-th option given (its short name
 /// when it has no long name) and `values[i]` its argument, `""` when it
 /// takes none; `given[i]` says whether an argument was supplied at all,
-/// which only an `optional` option can leave false while taking one.
+/// which only an `optional` option can leave false while taking one;
+/// `short[i]` says whether it was given by its short name (`-B`), which
+/// GNU's messages for some arguments name as given.
 /// Parsing stops at the first error, so every option before it is
 /// present: a program that acts on `--help` in order behaves as GNU's
 /// does for `--help -x` (help) and `-x --help` (the error).
@@ -121,6 +123,7 @@ pub struct Parsed {
     keys: List[str],
     values: List[str],
     given: List[bool],
+    short: List[bool],
     operands: List[str],
     error: str,
 }
@@ -146,6 +149,7 @@ pub fn parse(spec: List[Opt], args: List[str], permute: bool) -> Parsed {
         keys: List[str](),
         values: List[str](),
         given: List[bool](),
+        short: List[bool](),
         operands: List[str](),
         error: "",
     }
@@ -200,6 +204,7 @@ pub fn parse(spec: List[Opt], args: List[str], permute: bool) -> Parsed {
             (mut p.keys).push(o.long)
             (mut p.values).push(value)
             (mut p.given).push(given)
+            (mut p.short).push(false)
         } else if a.starts_with("-") && a.len > 1 {
             var off = 1
             var done = false
@@ -236,6 +241,7 @@ pub fn parse(spec: List[Opt], args: List[str], permute: bool) -> Parsed {
                 (mut p.keys).push(key_of(o))
                 (mut p.values).push(value)
                 (mut p.given).push(given)
+                (mut p.short).push(true)
             }
         } else {
             (mut p.operands).push(a)
