@@ -1,0 +1,368 @@
+# df: the rows a host cannot move, against GNU coreutils 9.11.
+#
+# A file system's figures move under every writer on a live host, so no
+# row here prints one: these are option, field and block-size errors,
+# missing operands, filters that select nothing, and listings whose
+# columns hold no figure (`--output=source,fstype,target`, `file`), which
+# both sides read from the same mount table within a second. The figures
+# are compared where nothing else writes: in mount tables a container
+# case makes itself (tools/dftest, tests/df/) and on disk images a macOS
+# case attaches read-only.
+#
+# References consulted: POSIX.1-2024 df; GNU coreutils 9.11's manual
+# ("df invocation", "Block size") and black-box runs of its df, du and ls.
+# Never GNU source.
+
+[tree.files]
+scratch = { f = "x\n", "d/g" = "y\n" }
+scratch_dirs = ["d"]
+scratch_links = { l = "d", dangle = "nowhere" }
+
+[[case]]
+name = "help"
+args = ["--help"]
+compare = ["exit"]
+
+[[case]]
+name = "version"
+args = ["--version"]
+compare = ["exit"]
+
+# --- usage: options and fields
+[[case]]
+name = "usage: an unknown short option"
+args = ["-Z"]
+
+[[case]]
+name = "usage: an unknown long option"
+args = ["--bogus"]
+
+[[case]]
+name = "usage: an ambiguous long option"
+args = ["--s"]
+
+[[case]]
+name = "usage: -B without its argument"
+args = ["-B"]
+
+[[case]]
+name = "usage: --block-size without its argument"
+args = ["--block-size"]
+
+[[case]]
+name = "usage: -t without its argument"
+args = ["-t"]
+
+[[case]]
+name = "usage: --type without its argument"
+args = ["--type"]
+
+[[case]]
+name = "usage: -x without its argument"
+args = ["-x"]
+
+[[case]]
+name = "usage: -T with --output"
+args = ["-T", "--output"]
+
+[[case]]
+name = "usage: --output with -T"
+args = ["--output", "-T"]
+
+[[case]]
+name = "usage: -i with --output"
+args = ["-i", "--output=source"]
+
+[[case]]
+name = "usage: --output with -i"
+args = ["--output=source", "-i"]
+
+[[case]]
+name = "usage: -P with --output"
+args = ["-P", "--output"]
+
+[[case]]
+name = "usage: --output with -P"
+args = ["--output=target", "-P"]
+
+[[case]]
+name = "usage: -T, -i and --output"
+args = ["-T", "-i", "--output"]
+
+[[case]]
+name = "usage: an unknown field"
+args = ["--output=bogus"]
+
+[[case]]
+name = "usage: an unknown field after a known one"
+args = ["--output=source,bogus"]
+
+[[case]]
+name = "usage: a field in capitals"
+args = ["--output=SOURCE"]
+
+[[case]]
+name = "usage: a field twice in one list"
+args = ["--output=source,source"]
+
+[[case]]
+name = "usage: a field twice across two lists"
+args = ["--output=source", "--output=target,source"]
+
+[[case]]
+name = "usage: an empty field list"
+args = ["--output="]
+
+[[case]]
+name = "usage: a trailing comma"
+args = ["--output=source,"]
+
+[[case]]
+name = "usage: a leading comma"
+args = ["--output=,source"]
+
+[[case]]
+name = "usage: two commas"
+args = ["--output=source,,target"]
+
+# --- blocksize: spellings GNU refuses (df, du and ls refuse the same)
+[[case]]
+name = "blocksize: zero"
+args = ["-B", "0"]
+
+[[case]]
+name = "blocksize: two zeros"
+args = ["-B", "00"]
+
+[[case]]
+name = "blocksize: negative"
+args = ["-B", "-1"]
+
+[[case]]
+name = "blocksize: empty"
+args = ["-B", ""]
+
+[[case]]
+name = "blocksize: a word"
+args = ["-B", "junk"]
+
+[[case]]
+name = "blocksize: a word in capitals"
+args = ["-B", "Human-readable"]
+
+[[case]]
+name = "blocksize: b alone"
+args = ["-B", "b"]
+
+[[case]]
+name = "blocksize: B alone"
+args = ["-B", "B"]
+
+[[case]]
+name = "blocksize: R, a unit too large to name"
+args = ["-B", "R"]
+
+[[case]]
+name = "blocksize: an invalid suffix, Ki"
+args = ["-B", "Ki"]
+
+[[case]]
+name = "blocksize: an invalid suffix, 1Ki"
+args = ["-B", "1Ki"]
+
+[[case]]
+name = "blocksize: an invalid suffix, 1b"
+args = ["-B", "1b"]
+
+[[case]]
+name = "blocksize: an invalid suffix, 1B"
+args = ["-B", "1B"]
+
+[[case]]
+name = "blocksize: an invalid suffix, a fraction"
+args = ["-B", "1.5K"]
+
+[[case]]
+name = "blocksize: an invalid suffix, a trailing space"
+args = ["-B", "1K "]
+
+[[case]]
+name = "blocksize: an invalid suffix, an exponent"
+args = ["-B", "1e3"]
+
+[[case]]
+name = "blocksize: an invalid suffix, a letter after the unit"
+args = ["-B", "1KX"]
+
+[[case]]
+name = "blocksize: too large, Z"
+args = ["-B", "Z"]
+
+[[case]]
+name = "blocksize: too large, Y"
+args = ["-B", "Y"]
+
+[[case]]
+name = "blocksize: too large, 16E"
+args = ["-B", "16E"]
+
+[[case]]
+name = "blocksize: too large, 2 to the 64th"
+args = ["-B", "18446744073709551616"]
+
+[[case]]
+name = "blocksize: too large, twenty nines"
+args = ["-B", "99999999999999999999"]
+
+[[case]]
+name = "blocksize: the long option, a word"
+args = ["--block-size=junk"]
+
+[[case]]
+name = "blocksize: the long option, an invalid suffix"
+args = ["--block-size=Ki"]
+
+[[case]]
+name = "blocksize: the long option, too large"
+args = ["--block-size=Z"]
+
+[[case]]
+name = "blocksize: the long option, zero"
+args = ["--block-size=0"]
+
+# --- filter: selections that leave nothing, and contradictions
+[[case]]
+name = "filter: a type selected and excluded"
+args = ["-t", "tmpfs", "-x", "tmpfs"]
+
+[[case]]
+name = "filter: the second type selected and excluded"
+args = ["-t", "a", "-t", "b", "-x", "b"]
+
+[[case]]
+name = "filter: excluded before it is selected"
+args = ["-x", "c", "-t", "c"]
+
+[[case]]
+name = "filter: a type no file system has"
+args = ["-t", "bore-no-such-type"]
+
+[[case]]
+name = "filter: a type no file system has, with a total"
+args = ["-t", "bore-no-such-type", "--total"]
+
+[[case]]
+name = "filter: a type no file system has, with an operand"
+tree = "files"
+args = ["-t", "bore-no-such-type", "{scratch}/f"]
+
+[[case]]
+name = "filter: a type no file system has, the long option"
+args = ["--type=bore-no-such-type"]
+
+# --- operand: files that are not there
+[[case]]
+name = "operand: missing"
+args = ["/bore-df-no-such-file"]
+
+[[case]]
+name = "operand: missing, a name to quote"
+args = ["no such file"]
+
+[[case]]
+name = "operand: empty"
+args = [""]
+
+[[case]]
+name = "operand: missing among present ones"
+tree = "files"
+args = ["--output=source,fstype,target,file", "{scratch}/f", "{scratch}/missing", "{scratch}/d"]
+
+[[case]]
+name = "operand: a link to nothing"
+tree = "files"
+args = ["--output=target", "dangle"]
+
+[[case]]
+name = "operand: under a file"
+tree = "files"
+args = ["--output=target", "f/x"]
+
+# --- numberless: which file system, without its figures
+[[case]]
+name = "numberless: the listing"
+args = ["--output=source,fstype,target"]
+
+[[case]]
+name = "numberless: the listing, every file system"
+args = ["-a", "--output=source,fstype,target"]
+
+[[case]]
+name = "numberless: the local listing"
+args = ["-l", "--output=source,target"]
+
+[[case]]
+name = "numberless: the local listing, every file system"
+args = ["-a", "-l", "--output=source,target"]
+
+[[case]]
+name = "numberless: one column"
+args = ["--output=target"]
+
+[[case]]
+name = "numberless: the fields split over two options"
+args = ["--output=target,source", "--output=fstype"]
+
+[[case]]
+name = "numberless: a total"
+args = ["--output=source,target", "--total"]
+
+[[case]]
+name = "numberless: a total without a source column"
+args = ["--output=target,fstype", "--total"]
+
+[[case]]
+name = "numberless: after a sync"
+args = ["--sync", "--output=source,target"]
+
+[[case]]
+name = "numberless: tmpfs excluded"
+args = ["-x", "tmpfs", "--output=source,fstype,target"]
+
+[[case]]
+name = "numberless: the file column with no operand"
+args = ["--output=file,target"]
+
+[[case]]
+name = "numberless: operands by absolute path"
+tree = "files"
+args = ["--output=file,source,fstype,target", "{scratch}/f", "{scratch}/d", "{scratch}"]
+
+[[case]]
+name = "numberless: operands by relative path"
+tree = "files"
+args = ["--output=file,target", ".", "f", "d/", "d/g", "l"]
+
+[[case]]
+name = "numberless: the same operand twice"
+tree = "files"
+args = ["--output=file,target", "f", "f"]
+
+[[case]]
+name = "numberless: an operand and a total"
+tree = "files"
+args = ["--output=file,target", "--total", "f"]
+
+[[case]]
+name = "numberless: an operand, every file system"
+tree = "files"
+args = ["-a", "--output=source,target", "f"]
+
+[[case]]
+name = "numberless: an operand, local only"
+tree = "files"
+args = ["-l", "--output=source,target", "f"]
+
+[[case]]
+name = "numberless: the root"
+args = ["--output=source,fstype,target,file", "/"]
