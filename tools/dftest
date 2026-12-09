@@ -55,6 +55,10 @@ usage: tools/dftest [--engine docker|podman|none] [--image IMAGE]
                     [--gnu DIR] [--bin DIR] [--cases FILE] [--run-arg ARG]...
                     [--gnu-as-ours] [NAME-SUBSTRING...]
 
+GNU's df is DIR/df for --gnu DIR; otherwise the first of
+${BORE_GNU_PREFIX}df on PATH and .gnu-bin/bin/df that is the oracle of
+record, as tools/difftest finds it.
+
 --bin DIR holds DIR/release/df and DIR/dev/df (static on Linux); without
 it both tiers are built. --run-arg gives the engine's `run` one more
 argument for each layout's container (a memory limit, say). On Linux
@@ -384,6 +388,34 @@ def run_darwin(layouts, cases, paths, only):
     return passed, failed, skipped
 
 
+def says_oracle(exe, oracle):
+    """Whether `exe --version` names the oracle of record."""
+    try:
+        said = subprocess.run([exe, "--version"], capture_output=True, text=True, timeout=30)
+    except OSError:
+        return False
+    return (said.stdout.splitlines() or [""])[0] == f"df (GNU coreutils) {oracle}"
+
+
+def find_gnu(gnudir, oracle):
+    """GNU's df: DIR/df for --gnu DIR; otherwise the first of
+    `${BORE_GNU_PREFIX}df` on PATH and .gnu-bin/bin/df (tools/fetch-oracle's
+    build) that is the oracle of record, as tools/difftest finds it."""
+    if gnudir:
+        exe = os.path.join(gnudir, "df")
+        if not os.access(exe, os.X_OK):
+            die(f"no GNU df at {exe}")
+        if not says_oracle(exe, oracle):
+            die(f"the df given as GNU's is not coreutils {oracle}'s: {exe}")
+        return exe
+    prefix = os.environ.get("BORE_GNU_PREFIX", "")
+    for exe in (shutil.which(prefix + "df"), os.path.join(ROOT, ".gnu-bin", "bin", "df")):
+        if exe and os.access(exe, os.X_OK) and says_oracle(exe, oracle):
+            return os.path.abspath(exe)
+    die(f"GNU coreutils {oracle}'s df is not on PATH (prefix {prefix!r}) nor in .gnu-bin/bin "
+        "(run tools/fetch-oracle)")
+
+
 def main(argv):
     engine = image = bindir = gnudir = None
     cases_path = os.path.join(ROOT, "tests", "df", "cases.toml")
@@ -425,17 +457,10 @@ def main(argv):
     if boxed and shutil.which(engine) is None:
         die(f"no container engine ({engine}) on PATH")
     image = image or "ubuntu:24.04"
-    gnudir = gnudir or os.path.join(ROOT, ".gnu-bin", "bin")
-    gnu = os.path.join(gnudir, "df")
     with open(os.path.join(ROOT, "gnu-oracle.toml"), "rb") as fh:
         oracle = str(tomllib.load(fh)["oracle"]["version"])
-    if not os.access(gnu, os.X_OK):
-        die(f"no GNU df at {gnu} (run tools/fetch-oracle)")
-    if not boxed:
-        said = subprocess.run([gnu, "--version"], capture_output=True, text=True)
-        first = (said.stdout.splitlines() or [""])[0]
-        if first != f"df (GNU coreutils) {oracle}":
-            die(f"the df given as GNU's is not coreutils {oracle}'s: {gnu}: {first!r}")
+    gnu = find_gnu(gnudir, oracle)
+    gnudir = os.path.dirname(gnu)
     with open(cases_path, "rb") as fh:
         doc = tomllib.load(fh)
     layouts = doc.get("layout", {})
