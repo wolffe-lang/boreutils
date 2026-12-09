@@ -1,0 +1,3574 @@
+# df where its figures cannot move, against GNU coreutils 9.11 (tools/dftest).
+#
+# On Linux every layout is a mount table the case's container makes itself:
+# a tmpfs root of a stated size, the layout's own mounts, files and links,
+# and /proc (or a mount table the layout writes, for the types and sources
+# a container cannot mount). On macOS a layout is read-only disk images.
+# Both sides read the same table, and nothing writes while they run.
+#
+# References consulted: POSIX.1-2024 df; GNU coreutils 9.11's manual
+# ("df invocation", "Block size"), proc_pid_mountinfo(5), statfs(2) and
+# black-box runs of GNU's df. Never GNU source.
+
+# Three tmpfs of known sizes and contents.
+[layout.plain]
+ops = [
+    ["mount", "tmpfs", "tmpfs", "/m/a", "size=1m,nr_inodes=64"],
+    ["file", "/m/a/f", "102400"],
+    ["dir", "/m/a/d"],
+    ["mount", "tmpfs", "tmpfs", "/m/b", "size=10m,nr_inodes=1000"],
+    ["file", "/m/b/x1", "1048576"],
+    ["file", "/m/b/x2", "2048"],
+    ["file", "/m/b/x0", "0"],
+    ["dir", "/m/b/d"],
+    ["mount", "tmpfs", "tmpfs", "/m/c", "size=40k,nr_inodes=16"],
+    ["file", "/m/c/p", "4096"],
+]
+
+# Sizes and contents that cross each unit, the 10-boundary and the round-up edge;
+# a full one, one with no size limit, and inode counts of 3 and of none.
+[layout.round]
+ops = [
+    ["mount", "tmpfs", "tmpfs", "/m/r01", "size=4k,nr_inodes=64"],
+    ["mount", "tmpfs", "tmpfs", "/m/r02", "size=8k,nr_inodes=64"],
+    ["file", "/m/r02/f", "4096"],
+    ["mount", "tmpfs", "tmpfs", "/m/r03", "size=12k,nr_inodes=64"],
+    ["file", "/m/r03/f", "4096"],
+    ["mount", "tmpfs", "tmpfs", "/m/r04", "size=12k,nr_inodes=64"],
+    ["file", "/m/r04/f", "8192"],
+    ["mount", "tmpfs", "tmpfs", "/m/r05", "size=1020k,nr_inodes=64"],
+    ["mount", "tmpfs", "tmpfs", "/m/r06", "size=1024k,nr_inodes=64"],
+    ["mount", "tmpfs", "tmpfs", "/m/r07", "size=1028k,nr_inodes=64"],
+    ["file", "/m/r07/f", "4096"],
+    ["mount", "tmpfs", "tmpfs", "/m/r08", "size=10236k,nr_inodes=64"],
+    ["mount", "tmpfs", "tmpfs", "/m/r09", "size=10240k,nr_inodes=64"],
+    ["mount", "tmpfs", "tmpfs", "/m/r10", "size=10244k,nr_inodes=64"],
+    ["mount", "tmpfs", "tmpfs", "/m/r11", "size=102396k,nr_inodes=64"],
+    ["mount", "tmpfs", "tmpfs", "/m/r12", "size=1048572k,nr_inodes=64"],
+    ["mount", "tmpfs", "tmpfs", "/m/r13", "size=1048576k,nr_inodes=64"],
+    ["mount", "tmpfs", "tmpfs", "/m/r14", "size=1000k,nr_inodes=64"],
+    ["mount", "tmpfs", "tmpfs", "/m/r15", "size=1000k,nr_inodes=64"],
+    ["file", "/m/r15/f", "4096"],
+    ["mount", "tmpfs", "tmpfs", "/m/r16", "size=976k,nr_inodes=64"],
+    ["mount", "tmpfs", "tmpfs", "/m/r17", "size=4096k,nr_inodes=64"],
+    ["file", "/m/r17/f", "2097152"],
+    ["mount", "tmpfs", "tmpfs", "/m/r18", "size=2048k,nr_inodes=64"],
+    ["file", "/m/r18/f", "1048576"],
+    ["mount", "tmpfs", "tmpfs", "/m/r19", "size=40k,nr_inodes=64"],
+    ["file", "/m/r19/f", "40960"],
+    ["mount", "tmpfs", "tmpfs", "/m/r20", "size=4294967296k,nr_inodes=64"],
+    ["mount", "tmpfs", "tmpfs", "/m/r21", "size=0"],
+    ["mount", "tmpfs", "tmpfs", "/m/r22", "size=64k,nr_inodes=3"],
+    ["file", "/m/r22/a", "0"],
+    ["file", "/m/r22/b", "0"],
+    ["mount", "tmpfs", "tmpfs", "/m/r23", "size=64k,nr_inodes=0"],
+]
+
+# Bind mounts, an over-mount, sources that read as remote, the kernel's own
+# file systems, and long names for the widths.
+[layout.table]
+ops = [
+    ["mount", "tmpfs", "tmpfs", "/m/a", "size=1m,nr_inodes=64"],
+    ["file", "/m/a/f", "4096"],
+    ["dir", "/m/z/longer"],
+    ["bind", "/m/a", "/m/z/longer/bind"],
+    ["bind", "/m/a", "/m/s"],
+    ["file", "/m/fb", "0"],
+    ["bind", "/m/a/f", "/m/fb"],
+    ["mount", "tmpfs", "tmpfs", "/m/over", "size=1m"],
+    ["file", "/m/over/under", "4096"],
+    ["mount", "tmpfs", "tmpfs", "/m/over", "size=2m"],
+    ["mount", "tmpfs", "srv:/export", "/m/nfs", "size=1m"],
+    ["mount", "tmpfs", "//srv/share", "/m/smb", "size=1m"],
+    ["mount", "tmpfs", "none", "/m/none", "size=1m"],
+    ["mount", "tmpfs", "a-forty-byte-long-source-name-for-widths", "/m/long", "size=1m"],
+    ["mount", "tmpfs", "tmpfs", "/m/a-long-target-directory-name-of-sixty-bytes-or-so-here", "size=1m"],
+    ["mount", "sysfs", "sysfs", "/m/sys", ""],
+    ["mount", "mqueue", "mqueue", "/m/mq", ""],
+    ["mount", "devpts", "devpts", "/m/pts", "newinstance,ptmxmode=0666"],
+    ["mount", "ramfs", "ramfs", "/m/ram", ""],
+    ["mount", "cgroup2", "cgroup2", "/m/cg", ""],
+    ["mount", "proc", "proc", "/m/proc2", ""],
+    ["mount", "tmpfs", "tmpfs", "/m/unl", "size=0"],
+    ["mount", "tmpfs", "tmpfs", "/m/dupsrc", "size=1m"],
+    ["mount", "tmpfs", "tmpfs", "/m/dupsrc2", "size=1m"],
+]
+
+# Mount points and sources that the table escapes or that hold control bytes.
+[layout.names]
+ops = [
+    ["mount", "tmpfs", "tmpfs", "/m/sp ace", "size=1m"],
+    ["mount", "tmpfs", "tmpfs", "/m/tab\there", "size=1m"],
+    ["mount", "tmpfs", "tmpfs", "/m/nl\nhere", "size=1m"],
+    ["mount", "tmpfs", "tmpfs", "/m/back\\slash", "size=1m"],
+    ["mount", "tmpfs", "tmpfs", "/m/utf8-é", "size=1m"],
+    ["mount", "tmpfs", "tmpfs", "/m/colon:here", "size=1m"],
+    ["mount", "tmpfs", "tmpfs", "/m/ctl\u0001a", "size=1m"],
+    ["mount", "tmpfs", "tmpfs", "/m/del\u007fa", "size=1m"],
+    ["mount", "tmpfs", "tmpfs", "/m/esc\u001ba", "size=1m"],
+    ["mount", "tmpfs", "tmpfs", "/m/cr\u000da", "size=1m"],
+    ["mount", "tmpfs", "src with space", "/m/srcspace", "size=1m"],
+    ["mount", "tmpfs", "src\twith\ttab", "/m/srctab", "size=1m"],
+]
+
+# No table at all: /proc is an empty directory.
+[layout.noproc]
+proc = "none"
+ops = [
+    ["mount", "tmpfs", "tmpfs", "/m/a", "size=1m,nr_inodes=64"],
+    ["file", "/m/a/f", "4096"],
+]
+
+# Real tmpfs mounts, each its own device and with blocks, listed under the
+# types and sources a container cannot mount: which types are hidden and
+# which are remote.
+[layout.faketypes]
+proc = "fake"
+ops = [
+    ["mount", "tmpfs", "tmpfs", "/m/f/nfs4", "size=64k,nr_inodes=16"],
+    ["mount", "tmpfs", "tmpfs", "/m/f/nfs", "size=64k,nr_inodes=16"],
+    ["mount", "tmpfs", "tmpfs", "/m/f/nfsplain", "size=64k,nr_inodes=16"],
+    ["mount", "tmpfs", "tmpfs", "/m/f/cifs", "size=64k,nr_inodes=16"],
+    ["mount", "tmpfs", "tmpfs", "/m/f/cifsplain", "size=64k,nr_inodes=16"],
+    ["mount", "tmpfs", "tmpfs", "/m/f/smb3", "size=64k,nr_inodes=16"],
+    ["mount", "tmpfs", "tmpfs", "/m/f/smbfs", "size=64k,nr_inodes=16"],
+    ["mount", "tmpfs", "tmpfs", "/m/f/smb3plain", "size=64k,nr_inodes=16"],
+    ["mount", "tmpfs", "tmpfs", "/m/f/autofs", "size=64k,nr_inodes=16"],
+    ["mount", "tmpfs", "tmpfs", "/m/f/sshfs", "size=64k,nr_inodes=16"],
+    ["mount", "tmpfs", "tmpfs", "/m/f/sshfsplain", "size=64k,nr_inodes=16"],
+    ["mount", "tmpfs", "tmpfs", "/m/f/fuse", "size=64k,nr_inodes=16"],
+    ["mount", "tmpfs", "tmpfs", "/m/f/fuseblk", "size=64k,nr_inodes=16"],
+    ["mount", "tmpfs", "tmpfs", "/m/f/squash", "size=64k,nr_inodes=16"],
+    ["mount", "tmpfs", "tmpfs", "/m/f/overlay", "size=64k,nr_inodes=16"],
+    ["mount", "tmpfs", "tmpfs", "/m/f/devtmpfs", "size=64k,nr_inodes=16"],
+    ["mount", "tmpfs", "tmpfs", "/m/f/binfmt", "size=64k,nr_inodes=16"],
+    ["mount", "tmpfs", "tmpfs", "/m/f/security", "size=64k,nr_inodes=16"],
+    ["mount", "tmpfs", "tmpfs", "/m/f/debug", "size=64k,nr_inodes=16"],
+    ["mount", "tmpfs", "tmpfs", "/m/f/trace", "size=64k,nr_inodes=16"],
+    ["mount", "tmpfs", "tmpfs", "/m/f/config", "size=64k,nr_inodes=16"],
+    ["mount", "tmpfs", "tmpfs", "/m/f/pstore", "size=64k,nr_inodes=16"],
+    ["mount", "tmpfs", "tmpfs", "/m/f/bpf", "size=64k,nr_inodes=16"],
+    ["mount", "tmpfs", "tmpfs", "/m/f/huge", "size=64k,nr_inodes=16"],
+    ["mount", "tmpfs", "tmpfs", "/m/f/nsfs", "size=64k,nr_inodes=16"],
+    ["mount", "tmpfs", "tmpfs", "/m/f/efivar", "size=64k,nr_inodes=16"],
+    ["mount", "tmpfs", "tmpfs", "/m/f/fusectl", "size=64k,nr_inodes=16"],
+    ["mount", "tmpfs", "tmpfs", "/m/f/rpcpipe", "size=64k,nr_inodes=16"],
+    ["mount", "tmpfs", "tmpfs", "/m/f/nfsd", "size=64k,nr_inodes=16"],
+    ["mount", "tmpfs", "tmpfs", "/m/f/zfs", "size=64k,nr_inodes=16"],
+    ["mount", "tmpfs", "tmpfs", "/m/f/afs", "size=64k,nr_inodes=16"],
+    ["mount", "tmpfs", "tmpfs", "/m/f/iso", "size=64k,nr_inodes=16"],
+    ["mount", "tmpfs", "tmpfs", "/m/f/vfat", "size=64k,nr_inodes=16"],
+    ["mount", "tmpfs", "tmpfs", "/m/f/xfs", "size=64k,nr_inodes=16"],
+    ["mount", "tmpfs", "tmpfs", "/m/f/btrfs", "size=64k,nr_inodes=16"],
+    ["mount", "tmpfs", "tmpfs", "/m/f/ext4", "size=64k,nr_inodes=16"],
+    ["mount", "tmpfs", "tmpfs", "/m/f/ext2", "size=64k,nr_inodes=16"],
+    ["mount", "tmpfs", "tmpfs", "/m/f/ext3", "size=64k,nr_inodes=16"],
+    ["mount", "tmpfs", "tmpfs", "/m/f/ramfs", "size=64k,nr_inodes=16"],
+    ["mount", "tmpfs", "tmpfs", "/m/f/proc", "size=64k,nr_inodes=16"],
+    ["mount", "tmpfs", "tmpfs", "/m/f/sysfs", "size=64k,nr_inodes=16"],
+    ["mount", "tmpfs", "tmpfs", "/m/f/cgroup", "size=64k,nr_inodes=16"],
+    ["mount", "tmpfs", "tmpfs", "/m/f/cgroup2", "size=64k,nr_inodes=16"],
+    ["mount", "tmpfs", "tmpfs", "/m/f/devpts", "size=64k,nr_inodes=16"],
+    ["mount", "tmpfs", "tmpfs", "/m/f/mqueue", "size=64k,nr_inodes=16"],
+    ["mount", "tmpfs", "tmpfs", "/m/f/selinux", "size=64k,nr_inodes=16"],
+    ["mount", "tmpfs", "tmpfs", "/m/f/tmpfs", "size=64k,nr_inodes=16"],
+    ["mount", "tmpfs", "tmpfs", "/m/f/tmpnone", "size=64k,nr_inodes=16"],
+    ["mount", "tmpfs", "tmpfs", "/m/f/tmpdash", "size=64k,nr_inodes=16"],
+    ["mount", "tmpfs", "tmpfs", "/m/f/extcolon", "size=64k,nr_inodes=16"],
+    ["mount", "tmpfs", "tmpfs", "/m/f/extslash", "size=64k,nr_inodes=16"],
+    ["mount", "tmpfs", "tmpfs", "/m/f/extcolonend", "size=64k,nr_inodes=16"],
+    ["mount", "tmpfs", "tmpfs", "/m/f/extv6", "size=64k,nr_inodes=16"],
+    ["mount", "tmpfs", "tmpfs", "/m/f/ninep", "size=64k,nr_inodes=16"],
+    ["mount", "tmpfs", "tmpfs", "/m/f/virtiofs", "size=64k,nr_inodes=16"],
+    ["mount", "tmpfs", "tmpfs", "/m/f/ceph", "size=64k,nr_inodes=16"],
+    ["mount", "tmpfs", "tmpfs", "/m/f/lustre", "size=64k,nr_inodes=16"],
+    ["mount", "tmpfs", "tmpfs", "/m/f/gfs", "size=64k,nr_inodes=16"],
+    ["mount", "tmpfs", "tmpfs", "/m/f/gfs2", "size=64k,nr_inodes=16"],
+    ["mount", "tmpfs", "tmpfs", "/m/f/ocfs2", "size=64k,nr_inodes=16"],
+    ["mount", "tmpfs", "tmpfs", "/m/f/ncpfs", "size=64k,nr_inodes=16"],
+    ["mount", "tmpfs", "tmpfs", "/m/f/ncp", "size=64k,nr_inodes=16"],
+    ["mount", "tmpfs", "tmpfs", "/m/f/coda", "size=64k,nr_inodes=16"],
+    ["mount", "tmpfs", "tmpfs", "/m/f/auristor", "size=64k,nr_inodes=16"],
+    ["mount", "tmpfs", "tmpfs", "/m/f/kafs", "size=64k,nr_inodes=16"],
+    ["mount", "tmpfs", "tmpfs", "/m/f/gluster", "size=64k,nr_inodes=16"],
+    ["mount", "tmpfs", "tmpfs", "/m/f/glusterfuse", "size=64k,nr_inodes=16"],
+    ["mount", "tmpfs", "tmpfs", "/m/f/davfs", "size=64k,nr_inodes=16"],
+    ["mount", "tmpfs", "tmpfs", "/m/f/snfs", "size=64k,nr_inodes=16"],
+    ["mount", "tmpfs", "tmpfs", "/m/f/panfs", "size=64k,nr_inodes=16"],
+    ["mount", "tmpfs", "tmpfs", "/m/f/mfs", "size=64k,nr_inodes=16"],
+    ["mount", "tmpfs", "tmpfs", "/m/f/lofs", "size=64k,nr_inodes=16"],
+    ["mount", "tmpfs", "tmpfs", "/m/f/ignore", "size=64k,nr_inodes=16"],
+    ["mount", "tmpfs", "tmpfs", "/m/f/nonetype", "size=64k,nr_inodes=16"],
+    ["mount", "tmpfs", "tmpfs", "/m/f/kernfs", "size=64k,nr_inodes=16"],
+    ["mount", "tmpfs", "tmpfs", "/m/f/subfs", "size=64k,nr_inodes=16"],
+    ["mount", "tmpfs", "tmpfs", "/m/f/devfs", "size=64k,nr_inodes=16"],
+    ["mount", "tmpfs", "tmpfs", "/m/f/portal", "size=64k,nr_inodes=16"],
+    ["mount", "tmpfs", "tmpfs", "/m/f/rootfs", "size=64k,nr_inodes=16"],
+    ["mount", "tmpfs", "tmpfs", "/m/f/usbfs", "size=64k,nr_inodes=16"],
+    ["mount", "tmpfs", "tmpfs", "/m/f/xenfs", "size=64k,nr_inodes=16"],
+    ["mount", "tmpfs", "tmpfs", "/m/f/procfs", "size=64k,nr_inodes=16"],
+    ["mount", "tmpfs", "tmpfs", "/m/f/fd", "size=64k,nr_inodes=16"],
+    ["mount", "tmpfs", "tmpfs", "/m/f/mntfs", "size=64k,nr_inodes=16"],
+    ["mount", "tmpfs", "tmpfs", "/m/f/ctfs", "size=64k,nr_inodes=16"],
+    ["mount", "tmpfs", "tmpfs", "/m/f/objfs", "size=64k,nr_inodes=16"],
+    ["mount", "tmpfs", "tmpfs", "/m/f/sharefs", "size=64k,nr_inodes=16"],
+    ["mount", "tmpfs", "tmpfs", "/m/f/binder", "size=64k,nr_inodes=16"],
+    ["mountinfo", "30 1 {dev /} / / rw,relatime - tmpfs tmpfs rw"],
+    ["mountinfo", "31 30 {dev /m/f/nfs4} / /m/f/nfs4 rw,relatime - nfs4 srv:/x rw"],
+    ["mountinfo", "32 30 {dev /m/f/nfs} / /m/f/nfs rw,relatime - nfs srv:/y rw"],
+    ["mountinfo", "33 30 {dev /m/f/nfsplain} / /m/f/nfsplain rw,relatime - nfs plainsrc rw"],
+    ["mountinfo", "34 30 {dev /m/f/cifs} / /m/f/cifs rw,relatime - cifs //srv/s rw"],
+    ["mountinfo", "35 30 {dev /m/f/cifsplain} / /m/f/cifsplain rw,relatime - cifs plaincifs rw"],
+    ["mountinfo", "36 30 {dev /m/f/smb3} / /m/f/smb3 rw,relatime - smb3 //srv/t rw"],
+    ["mountinfo", "37 30 {dev /m/f/smbfs} / /m/f/smbfs rw,relatime - smbfs //srv/u rw"],
+    ["mountinfo", "38 30 {dev /m/f/smb3plain} / /m/f/smb3plain rw,relatime - smb3 plainsmb3 rw"],
+    ["mountinfo", "39 30 {dev /m/f/autofs} / /m/f/autofs rw,relatime - autofs systemd-1 rw"],
+    ["mountinfo", "40 30 {dev /m/f/sshfs} / /m/f/sshfs rw,relatime - fuse.sshfs u@h:/p rw"],
+    ["mountinfo", "41 30 {dev /m/f/sshfsplain} / /m/f/sshfsplain rw,relatime - fuse.sshfs uhp rw"],
+    ["mountinfo", "42 30 {dev /m/f/fuse} / /m/f/fuse rw,relatime - fuse fusesrc rw"],
+    ["mountinfo", "43 30 {dev /m/f/fuseblk} / /m/f/fuseblk rw,relatime - fuseblk /dev/sdz1 rw"],
+    ["mountinfo", "44 30 {dev /m/f/squash} / /m/f/squash rw,relatime - squashfs /dev/loop0 rw"],
+    ["mountinfo", "45 30 {dev /m/f/overlay} / /m/f/overlay rw,relatime - overlay overlay rw"],
+    ["mountinfo", "46 30 {dev /m/f/devtmpfs} / /m/f/devtmpfs rw,relatime - devtmpfs udev rw"],
+    ["mountinfo", "47 30 {dev /m/f/binfmt} / /m/f/binfmt rw,relatime - binfmt_misc binfmt_misc rw"],
+    ["mountinfo", "48 30 {dev /m/f/security} / /m/f/security rw,relatime - securityfs securityfs rw"],
+    ["mountinfo", "49 30 {dev /m/f/debug} / /m/f/debug rw,relatime - debugfs debugfs rw"],
+    ["mountinfo", "50 30 {dev /m/f/trace} / /m/f/trace rw,relatime - tracefs tracefs rw"],
+    ["mountinfo", "51 30 {dev /m/f/config} / /m/f/config rw,relatime - configfs configfs rw"],
+    ["mountinfo", "52 30 {dev /m/f/pstore} / /m/f/pstore rw,relatime - pstore pstore rw"],
+    ["mountinfo", "53 30 {dev /m/f/bpf} / /m/f/bpf rw,relatime - bpf bpf rw"],
+    ["mountinfo", "54 30 {dev /m/f/huge} / /m/f/huge rw,relatime - hugetlbfs hugetlbfs rw"],
+    ["mountinfo", "55 30 {dev /m/f/nsfs} / /m/f/nsfs rw,relatime - nsfs nsfs rw"],
+    ["mountinfo", "56 30 {dev /m/f/efivar} / /m/f/efivar rw,relatime - efivarfs efivarfs rw"],
+    ["mountinfo", "57 30 {dev /m/f/fusectl} / /m/f/fusectl rw,relatime - fusectl fusectl rw"],
+    ["mountinfo", "58 30 {dev /m/f/rpcpipe} / /m/f/rpcpipe rw,relatime - rpc_pipefs sunrpc rw"],
+    ["mountinfo", "59 30 {dev /m/f/nfsd} / /m/f/nfsd rw,relatime - nfsd nfsd rw"],
+    ["mountinfo", "60 30 {dev /m/f/zfs} / /m/f/zfs rw,relatime - zfs pool/ds rw"],
+    ["mountinfo", "61 30 {dev /m/f/afs} / /m/f/afs rw,relatime - afs afs rw"],
+    ["mountinfo", "62 30 {dev /m/f/iso} / /m/f/iso rw,relatime - iso9660 /dev/sr0 rw"],
+    ["mountinfo", "63 30 {dev /m/f/vfat} / /m/f/vfat rw,relatime - vfat /dev/sda1 rw"],
+    ["mountinfo", "64 30 {dev /m/f/xfs} / /m/f/xfs rw,relatime - xfs /dev/sda2 rw"],
+    ["mountinfo", "65 30 {dev /m/f/btrfs} / /m/f/btrfs rw,relatime - btrfs /dev/sda3 rw"],
+    ["mountinfo", "66 30 {dev /m/f/ext4} / /m/f/ext4 rw,relatime - ext4 /dev/sda4 rw"],
+    ["mountinfo", "67 30 {dev /m/f/ext2} / /m/f/ext2 rw,relatime - ext2 /dev/vda2 rw"],
+    ["mountinfo", "68 30 {dev /m/f/ext3} / /m/f/ext3 rw,relatime - ext3 /dev/root rw"],
+    ["mountinfo", "69 30 {dev /m/f/ramfs} / /m/f/ramfs rw,relatime - ramfs ramfs rw"],
+    ["mountinfo", "70 30 {dev /m/f/proc} / /m/f/proc rw,relatime - proc proc rw"],
+    ["mountinfo", "71 30 {dev /m/f/sysfs} / /m/f/sysfs rw,relatime - sysfs sysfs rw"],
+    ["mountinfo", "72 30 {dev /m/f/cgroup} / /m/f/cgroup rw,relatime - cgroup cgroup rw"],
+    ["mountinfo", "73 30 {dev /m/f/cgroup2} / /m/f/cgroup2 rw,relatime - cgroup2 cgroup2 rw"],
+    ["mountinfo", "74 30 {dev /m/f/devpts} / /m/f/devpts rw,relatime - devpts devpts rw"],
+    ["mountinfo", "75 30 {dev /m/f/mqueue} / /m/f/mqueue rw,relatime - mqueue mqueue rw"],
+    ["mountinfo", "76 30 {dev /m/f/selinux} / /m/f/selinux rw,relatime - selinuxfs selinuxfs rw"],
+    ["mountinfo", "77 30 {dev /m/f/tmpfs} / /m/f/tmpfs rw,relatime - tmpfs tmpfs rw"],
+    ["mountinfo", "78 30 {dev /m/f/tmpnone} / /m/f/tmpnone rw,relatime - tmpfs none rw"],
+    ["mountinfo", "79 30 {dev /m/f/tmpdash} / /m/f/tmpdash rw,relatime - tmpfs - rw"],
+    ["mountinfo", "80 30 {dev /m/f/extcolon} / /m/f/extcolon rw,relatime - ext4 host:/weird rw"],
+    ["mountinfo", "81 30 {dev /m/f/extslash} / /m/f/extslash rw,relatime - ext4 //x/y rw"],
+    ["mountinfo", "82 30 {dev /m/f/extcolonend} / /m/f/extcolonend rw,relatime - ext4 x: rw"],
+    ["mountinfo", "83 30 {dev /m/f/extv6} / /m/f/extv6 rw,relatime - ext4 [::1]:/v6 rw"],
+    ["mountinfo", "84 30 {dev /m/f/ninep} / /m/f/ninep rw,relatime - 9p hostshare rw"],
+    ["mountinfo", "85 30 {dev /m/f/virtiofs} / /m/f/virtiofs rw,relatime - virtiofs tag0 rw"],
+    ["mountinfo", "86 30 {dev /m/f/ceph} / /m/f/ceph rw,relatime - ceph cephsrc rw"],
+    ["mountinfo", "87 30 {dev /m/f/lustre} / /m/f/lustre rw,relatime - lustre lustresrc rw"],
+    ["mountinfo", "88 30 {dev /m/f/gfs} / /m/f/gfs rw,relatime - gfs /dev/dm-2 rw"],
+    ["mountinfo", "89 30 {dev /m/f/gfs2} / /m/f/gfs2 rw,relatime - gfs2 /dev/dm-0 rw"],
+    ["mountinfo", "90 30 {dev /m/f/ocfs2} / /m/f/ocfs2 rw,relatime - ocfs2 /dev/dm-1 rw"],
+    ["mountinfo", "91 30 {dev /m/f/ncpfs} / /m/f/ncpfs rw,relatime - ncpfs srv/vol rw"],
+    ["mountinfo", "92 30 {dev /m/f/ncp} / /m/f/ncp rw,relatime - ncp srv/v2 rw"],
+    ["mountinfo", "93 30 {dev /m/f/coda} / /m/f/coda rw,relatime - coda codasrc rw"],
+    ["mountinfo", "94 30 {dev /m/f/auristor} / /m/f/auristor rw,relatime - auristorfs aur rw"],
+    ["mountinfo", "95 30 {dev /m/f/kafs} / /m/f/kafs rw,relatime - kafs kafssrc rw"],
+    ["mountinfo", "96 30 {dev /m/f/gluster} / /m/f/gluster rw,relatime - glusterfs gl rw"],
+    ["mountinfo", "97 30 {dev /m/f/glusterfuse} / /m/f/glusterfuse rw,relatime - fuse.glusterfs glf rw"],
+    ["mountinfo", "98 30 {dev /m/f/davfs} / /m/f/davfs rw,relatime - davfs dav rw"],
+    ["mountinfo", "99 30 {dev /m/f/snfs} / /m/f/snfs rw,relatime - snfs snfssrc rw"],
+    ["mountinfo", "100 30 {dev /m/f/panfs} / /m/f/panfs rw,relatime - panfs panfssrc rw"],
+    ["mountinfo", "101 30 {dev /m/f/mfs} / /m/f/mfs rw,relatime - mfs mfssrc rw"],
+    ["mountinfo", "102 30 {dev /m/f/lofs} / /m/f/lofs rw,relatime - lofs lofssrc rw"],
+    ["mountinfo", "103 30 {dev /m/f/ignore} / /m/f/ignore rw,relatime - ignore ignoresrc rw"],
+    ["mountinfo", "104 30 {dev /m/f/nonetype} / /m/f/nonetype rw,relatime - none nonetype rw"],
+    ["mountinfo", "105 30 {dev /m/f/kernfs} / /m/f/kernfs rw,relatime - kernfs kernfssrc rw"],
+    ["mountinfo", "106 30 {dev /m/f/subfs} / /m/f/subfs rw,relatime - subfs subfssrc rw"],
+    ["mountinfo", "107 30 {dev /m/f/devfs} / /m/f/devfs rw,relatime - devfs devfssrc rw"],
+    ["mountinfo", "108 30 {dev /m/f/portal} / /m/f/portal rw,relatime - fuse.portal portal rw"],
+    ["mountinfo", "109 30 {dev /m/f/rootfs} / /m/f/rootfs rw,relatime - rootfs rootfs rw"],
+    ["mountinfo", "110 30 {dev /m/f/usbfs} / /m/f/usbfs rw,relatime - usbfs usbfs rw"],
+    ["mountinfo", "111 30 {dev /m/f/xenfs} / /m/f/xenfs rw,relatime - xenfs xenfs rw"],
+    ["mountinfo", "112 30 {dev /m/f/procfs} / /m/f/procfs rw,relatime - procfs procfs rw"],
+    ["mountinfo", "113 30 {dev /m/f/fd} / /m/f/fd rw,relatime - fd fdsrc rw"],
+    ["mountinfo", "114 30 {dev /m/f/mntfs} / /m/f/mntfs rw,relatime - mntfs mntfssrc rw"],
+    ["mountinfo", "115 30 {dev /m/f/ctfs} / /m/f/ctfs rw,relatime - ctfs ctfssrc rw"],
+    ["mountinfo", "116 30 {dev /m/f/objfs} / /m/f/objfs rw,relatime - objfs objfssrc rw"],
+    ["mountinfo", "117 30 {dev /m/f/sharefs} / /m/f/sharefs rw,relatime - sharefs sharefssrc rw"],
+    ["mountinfo", "118 30 {dev /m/f/binder} / /m/f/binder rw,relatime - binder binder rw"],
+]
+
+# One device under two sources and three mount points; one point under two
+# devices; one entry twice: when a later entry prints '-' and when its figures.
+[layout.fakedups]
+proc = "fake"
+ops = [
+    ["mount", "tmpfs", "tmpfs", "/m/a", "size=1m,nr_inodes=64"],
+    ["file", "/m/a/f", "4096"],
+    ["dir", "/m/s"],
+    ["bind", "/m/a", "/m/s"],
+    ["dir", "/m/zz/long"],
+    ["bind", "/m/a", "/m/zz/long"],
+    ["mount", "tmpfs", "tmpfs", "/m/o", "size=1m"],
+    ["mount", "tmpfs", "tmpfs", "/m/o", "size=2m"],
+    ["mount", "tmpfs", "tmpfs", "/m/b", "size=3m"],
+    ["mountinfo", "30 1 {dev /} / / rw,relatime - tmpfs tmpfs rw"],
+    ["mountinfo", "31 30 {dev /m/a} / /m/a rw,relatime - ext4 /dev/sda1 rw"],
+    ["mountinfo", "32 30 {dev /m/s} / /m/s rw,relatime - ext4 /dev/sdb1 rw"],
+    ["mountinfo", "33 30 {dev /m/zz/long} / /m/zz/long rw,relatime - ext4 /dev/sda1 rw"],
+    ["mountinfo", "34 30 0:250 / /m/o rw,relatime - ext4 /dev/sdc1 rw"],
+    ["mountinfo", "35 34 {dev /m/o} / /m/o rw,relatime - ext4 /dev/sdd1 rw"],
+    ["mountinfo", "36 30 {dev /m/b} / /m/b rw,relatime - xfs /dev/sde1 rw"],
+    ["mountinfo", "37 30 {dev /m/b} / /m/b rw,relatime - xfs /dev/sde1 rw"],
+]
+
+# The early root under the real one, as a kernel without an initramfs lists it.
+[layout.fakerootfs]
+proc = "fake"
+ops = [
+    ["mount", "tmpfs", "tmpfs", "/m/disk", "size=1m"],
+    ["mountinfo", "1 1 0:2 / / rw - rootfs rootfs rw"],
+    ["mountinfo", "30 1 {dev /} / / rw,relatime - tmpfs /dev/root rw"],
+    ["mountinfo", "31 30 {dev /m/disk} / /m/disk rw,relatime - ext2 /dev/vda2 rw"],
+]
+
+# The early root alone, as an initramfs boot lists it.
+[layout.fakerootonly]
+proc = "fake"
+ops = [
+    ["mount", "tmpfs", "tmpfs", "/m/disk", "size=1m"],
+    ["mountinfo", "1 1 {dev /} / / rw - rootfs rootfs rw,size=24576k"],
+    ["mountinfo", "31 1 {dev /m/disk} / /m/disk rw,relatime - tmpfs tmpfs rw"],
+]
+
+# Lines the format does not allow, escapes, and entries for paths that are not there.
+[layout.fakemalformed]
+proc = "fake"
+ops = [
+    ["mount", "tmpfs", "tmpfs", "/m/a", "size=1m"],
+    ["mount", "tmpfs", "tmpfs", "/m/b", "size=1m"],
+    ["dir", "/m/esc aped"],
+    ["mountinfo", "30 1 {dev /} / / rw,relatime - tmpfs tmpfs rw"],
+    ["mountinfo", "31 30 {dev /m/a} / /m/a rw,relatime tmpfs tmpfs rw"],
+    ["mountinfo", "garbage"],
+    ["mountinfo", ""],
+    ["mountinfo", "32 30 {dev /m/b} / /m/b rw,relatime shared:1 master:2 - tmpfs tmpfs rw"],
+    ["mountinfo", "33 30 {dev /m/b} / /m/esc\\040aped rw,relatime - tmpfs tmpfs rw"],
+    ["mountinfo", "34 30 {dev /m/b} / /m/bad\\0escape rw,relatime - tmpfs tmpfs rw"],
+    ["mountinfo", "35 30 {dev /m/b} / /m/missing rw,relatime - tmpfs tmpfs rw"],
+    ["mountinfo", "36 30 99:99 / /m/a rw,relatime - tmpfs other rw"],
+    ["mountinfo", "37 30 {dev /m/b} / /m/tab\\011x\\012y\\134z rw,relatime - tmp\\040fs so\\040urce rw"],
+]
+
+# A table that names nothing.
+[layout.fakeempty]
+proc = "fake"
+ops = [
+    ["mount", "tmpfs", "tmpfs", "/m/a", "size=1m"],
+    ["mountinfo", ""],
+]
+
+# A directory an ordinary user cannot search, and a mount point under one.
+[layout.perm]
+ops = [
+    ["mount", "tmpfs", "tmpfs", "/m/a", "size=1m,nr_inodes=64"],
+    ["dir", "/m/a/locked"],
+    ["file", "/m/a/locked/x", "10"],
+    ["mode", "/m/a/locked", "0700"],
+    ["dir", "/m/hid"],
+    ["mode", "/m/hid", "0700"],
+    ["mount", "tmpfs", "tmpfs", "/m/hid/inner", "size=1m"],
+    ["mode", "/", "0755"],
+    ["mode", "/m", "0755"],
+]
+
+# Operands of each kind: a pipe, links that resolve and one that does not.
+[layout.ops]
+ops = [
+    ["mount", "tmpfs", "tmpfs", "/m/a", "size=1m,nr_inodes=64"],
+    ["file", "/m/a/f", "4096"],
+    ["mount", "tmpfs", "tmpfs", "/m/b", "size=2m"],
+    ["fifo", "/m/a/fifo"],
+    ["link", "/m/b", "/m/a/ln"],
+    ["link", "/m/nowhere", "/m/a/dangle"],
+    ["link", "f", "/m/a/rel"],
+    ["dir", "/m/a/d"],
+]
+
+# One tmpfs for the block sizes.
+[layout.blocks]
+ops = [
+    ["mount", "tmpfs", "tmpfs", "/m/b", "size=10m,nr_inodes=64"],
+    ["file", "/m/b/x1", "1048576"],
+    ["file", "/m/b/x3", "3000"],
+]
+
+# macOS: read-only disk images of four kinds.
+[layout.images]
+images = [["hfs", "HFS+", "4m"], ["fat", "MS-DOS", "8m"], ["exfat", "ExFAT", "4m"], ["apfs", "APFS", "8m"]]
+files = { "a.txt" = 6, "big" = 102400, "d/x" = 3000 }
+
+[[case]]
+name = "default: the listing"
+layout = "plain"
+
+[[case]]
+name = "default: -a"
+layout = "plain"
+args = ["-a"]
+
+[[case]]
+name = "default: -h"
+layout = "plain"
+args = ["-h"]
+
+[[case]]
+name = "default: -H"
+layout = "plain"
+args = ["-H"]
+
+[[case]]
+name = "default: -k"
+layout = "plain"
+args = ["-k"]
+
+[[case]]
+name = "default: -P"
+layout = "plain"
+args = ["-P"]
+
+[[case]]
+name = "default: -T"
+layout = "plain"
+args = ["-T"]
+
+[[case]]
+name = "default: -i"
+layout = "plain"
+args = ["-i"]
+
+[[case]]
+name = "default: -i -h"
+layout = "plain"
+args = ["-i", "-h"]
+
+[[case]]
+name = "default: -i -H"
+layout = "plain"
+args = ["-i", "-H"]
+
+[[case]]
+name = "default: -h -i -T"
+layout = "plain"
+args = ["-h", "-i", "-T"]
+
+[[case]]
+name = "default: -v"
+layout = "plain"
+args = ["-v"]
+
+[[case]]
+name = "default: --sync"
+layout = "plain"
+args = ["--sync"]
+
+[[case]]
+name = "default: --no-sync"
+layout = "plain"
+args = ["--no-sync"]
+
+[[case]]
+name = "default: --total"
+layout = "plain"
+args = ["--total"]
+
+[[case]]
+name = "default: -h --total"
+layout = "plain"
+args = ["-h", "--total"]
+
+[[case]]
+name = "default: -i --total"
+layout = "plain"
+args = ["-i", "--total"]
+
+[[case]]
+name = "default: -T --total"
+layout = "plain"
+args = ["-T", "--total"]
+
+[[case]]
+name = "default: -P --total"
+layout = "plain"
+args = ["-P", "--total"]
+
+[[case]]
+name = "default: --output"
+layout = "plain"
+args = ["--output"]
+
+[[case]]
+name = "default: --output --total"
+layout = "plain"
+args = ["--output", "--total"]
+
+[[case]]
+name = "default: -h --output"
+layout = "plain"
+args = ["-h", "--output"]
+
+[[case]]
+name = "default: -H --output"
+layout = "plain"
+args = ["-H", "--output"]
+
+[[case]]
+name = "default: -P -T"
+layout = "plain"
+args = ["-P", "-T"]
+
+[[case]]
+name = "default: -P -i"
+layout = "plain"
+args = ["-P", "-i"]
+
+[[case]]
+name = "default: -P -h"
+layout = "plain"
+args = ["-P", "-h"]
+
+[[case]]
+name = "default: -P -H"
+layout = "plain"
+args = ["-P", "-H"]
+
+[[case]]
+name = "default: -P -k"
+layout = "plain"
+args = ["-P", "-k"]
+
+[[case]]
+name = "default: -P -B 1M"
+layout = "plain"
+args = ["-P", "-B", "1M"]
+
+[[case]]
+name = "default: -P -B 3000"
+layout = "plain"
+args = ["-P", "-B", "3000"]
+
+[[case]]
+name = "default: -h -P --total"
+layout = "plain"
+args = ["-h", "-P", "--total"]
+
+[[case]]
+name = "default: -h -H"
+layout = "plain"
+args = ["-h", "-H"]
+
+[[case]]
+name = "default: -H -h"
+layout = "plain"
+args = ["-H", "-h"]
+
+[[case]]
+name = "default: -k -h"
+layout = "plain"
+args = ["-k", "-h"]
+
+[[case]]
+name = "default: -h -k"
+layout = "plain"
+args = ["-h", "-k"]
+
+[[case]]
+name = "default: -B 1M -h"
+layout = "plain"
+args = ["-B", "1M", "-h"]
+
+[[case]]
+name = "default: -h -B 1M"
+layout = "plain"
+args = ["-h", "-B", "1M"]
+
+[[case]]
+name = "default: -l"
+layout = "plain"
+args = ["-l"]
+
+[[case]]
+name = "default: -a -l"
+layout = "plain"
+args = ["-a", "-l"]
+
+[[case]]
+name = "default: -ahHiklPTv"
+layout = "plain"
+args = ["-ahHiklPTv"]
+
+[[case]]
+name = "default: --tot"
+layout = "plain"
+args = ["--tot"]
+
+[[case]]
+name = "default: --si --sync"
+layout = "plain"
+args = ["--si", "--sync"]
+
+[[case]]
+name = "default: --print-type"
+layout = "plain"
+args = ["--print-type"]
+
+[[case]]
+name = "default: --inodes"
+layout = "plain"
+args = ["--inodes"]
+
+[[case]]
+name = "default: --human-readable"
+layout = "plain"
+args = ["--human-readable"]
+
+[[case]]
+name = "default: --portability"
+layout = "plain"
+args = ["--portability"]
+
+[[case]]
+name = "default: --local"
+layout = "plain"
+args = ["--local"]
+
+[[case]]
+name = "default: --all"
+layout = "plain"
+args = ["--all"]
+
+[[case]]
+name = "output: source alone"
+layout = "plain"
+args = ["--output=source"]
+
+[[case]]
+name = "output: fstype alone"
+layout = "plain"
+args = ["--output=fstype"]
+
+[[case]]
+name = "output: itotal alone"
+layout = "plain"
+args = ["--output=itotal"]
+
+[[case]]
+name = "output: iused alone"
+layout = "plain"
+args = ["--output=iused"]
+
+[[case]]
+name = "output: iavail alone"
+layout = "plain"
+args = ["--output=iavail"]
+
+[[case]]
+name = "output: ipcent alone"
+layout = "plain"
+args = ["--output=ipcent"]
+
+[[case]]
+name = "output: size alone"
+layout = "plain"
+args = ["--output=size"]
+
+[[case]]
+name = "output: used alone"
+layout = "plain"
+args = ["--output=used"]
+
+[[case]]
+name = "output: avail alone"
+layout = "plain"
+args = ["--output=avail"]
+
+[[case]]
+name = "output: pcent alone"
+layout = "plain"
+args = ["--output=pcent"]
+
+[[case]]
+name = "output: file alone"
+layout = "plain"
+args = ["--output=file"]
+
+[[case]]
+name = "output: target alone"
+layout = "plain"
+args = ["--output=target"]
+
+[[case]]
+name = "output: --output=target,pcent --output=ipcent"
+layout = "plain"
+args = ["--output=target,pcent", "--output=ipcent"]
+
+[[case]]
+name = "output: --out=target"
+layout = "plain"
+args = ["--out=target"]
+
+[[case]]
+name = "output: --o"
+layout = "plain"
+args = ["--o"]
+
+[[case]]
+name = "output: --output=pcent,size,source"
+layout = "plain"
+args = ["--output=pcent,size,source"]
+
+[[case]]
+name = "output: --output=file,source --total"
+layout = "plain"
+args = ["--output=file,source", "--total"]
+
+[[case]]
+name = "output: --output=size,used --total"
+layout = "plain"
+args = ["--output=size,used", "--total"]
+
+[[case]]
+name = "output: --output=target --total"
+layout = "plain"
+args = ["--output=target", "--total"]
+
+[[case]]
+name = "output: --output=fstype --total"
+layout = "plain"
+args = ["--output=fstype", "--total"]
+
+[[case]]
+name = "output: --output=source --output"
+layout = "plain"
+args = ["--output=source", "--output"]
+
+[[case]]
+name = "output: --output -B 3000"
+layout = "plain"
+args = ["--output", "-B", "3000"]
+
+[[case]]
+name = "output: --output=size -B K"
+layout = "plain"
+args = ["--output=size", "-B", "K"]
+
+[[case]]
+name = "output: --output=size,used,avail -H"
+layout = "plain"
+args = ["--output=size,used,avail", "-H"]
+
+[[case]]
+name = "select: -t tmpfs"
+layout = "plain"
+args = ["-t", "tmpfs"]
+
+[[case]]
+name = "select: -x tmpfs"
+layout = "plain"
+args = ["-x", "tmpfs"]
+
+[[case]]
+name = "select: -t proc"
+layout = "plain"
+args = ["-t", "proc"]
+
+[[case]]
+name = "select: -t proc -a"
+layout = "plain"
+args = ["-t", "proc", "-a"]
+
+[[case]]
+name = "select: -t tmpfs -t proc"
+layout = "plain"
+args = ["-t", "tmpfs", "-t", "proc"]
+
+[[case]]
+name = "select: -x tmpfs -x proc"
+layout = "plain"
+args = ["-x", "tmpfs", "-x", "proc"]
+
+[[case]]
+name = "select: -x nosuch"
+layout = "plain"
+args = ["-x", "nosuch"]
+
+[[case]]
+name = "select: -t tmpfs -t tmpfs"
+layout = "plain"
+args = ["-t", "tmpfs", "-t", "tmpfs"]
+
+[[case]]
+name = "select: --type=tmpfs"
+layout = "plain"
+args = ["--type=tmpfs"]
+
+[[case]]
+name = "select: --exclude-type=tmpfs"
+layout = "plain"
+args = ["--exclude-type=tmpfs"]
+
+[[case]]
+name = "select: -t tmpfs --total"
+layout = "plain"
+args = ["-t", "tmpfs", "--total"]
+
+[[case]]
+name = "operand: /m/a"
+layout = "plain"
+args = ["/m/a"]
+
+[[case]]
+name = "operand: /m/a/f"
+layout = "plain"
+args = ["/m/a/f"]
+
+[[case]]
+name = "operand: /m/a/d"
+layout = "plain"
+args = ["/m/a/d"]
+
+[[case]]
+name = "operand: /m/a /m/b /m/a"
+layout = "plain"
+args = ["/m/a", "/m/b", "/m/a"]
+
+[[case]]
+name = "operand: -h /m/c"
+layout = "plain"
+args = ["-h", "/m/c"]
+
+[[case]]
+name = "operand: /m/a/f /"
+layout = "plain"
+args = ["/m/a/f", "/"]
+
+[[case]]
+name = "operand: /nonexistent"
+layout = "plain"
+args = ["/nonexistent"]
+
+[[case]]
+name = "operand: /nonexistent /m/a"
+layout = "plain"
+args = ["/nonexistent", "/m/a"]
+
+[[case]]
+name = "operand: /m"
+layout = "plain"
+args = ["/m"]
+
+[[case]]
+name = "operand: /"
+layout = "plain"
+args = ["/"]
+
+[[case]]
+name = "operand: -T /m/b"
+layout = "plain"
+args = ["-T", "/m/b"]
+
+[[case]]
+name = "operand: --output=file /m/a/f"
+layout = "plain"
+args = ["--output=file", "/m/a/f"]
+
+[[case]]
+name = "operand: --output=file,target /m/a/f /m/b /"
+layout = "plain"
+args = ["--output=file,target", "/m/a/f", "/m/b", "/"]
+
+[[case]]
+name = "operand: --total /m/a /m/b"
+layout = "plain"
+args = ["--total", "/m/a", "/m/b"]
+
+[[case]]
+name = "operand: --total /m/a /m/a"
+layout = "plain"
+args = ["--total", "/m/a", "/m/a"]
+
+[[case]]
+name = "operand: -t tmpfs /m/a"
+layout = "plain"
+args = ["-t", "tmpfs", "/m/a"]
+
+[[case]]
+name = "operand: -x tmpfs /m/a"
+layout = "plain"
+args = ["-x", "tmpfs", "/m/a"]
+
+[[case]]
+name = "operand: -t proc /m/a"
+layout = "plain"
+args = ["-t", "proc", "/m/a"]
+
+[[case]]
+name = "operand: -l /m/a"
+layout = "plain"
+args = ["-l", "/m/a"]
+
+[[case]]
+name = "operand: -a /m/a"
+layout = "plain"
+args = ["-a", "/m/a"]
+
+[[case]]
+name = "operand: -a /m/a/f"
+layout = "plain"
+args = ["-a", "/m/a/f"]
+
+[[case]]
+name = "operand: -i /m/c"
+layout = "plain"
+args = ["-i", "/m/c"]
+
+[[case]]
+name = "operand: -h --total /m/a /nonexistent"
+layout = "plain"
+args = ["-h", "--total", "/m/a", "/nonexistent"]
+
+[[case]]
+name = "operand: /m/a/"
+layout = "plain"
+args = ["/m/a/"]
+
+[[case]]
+name = "operand: //m//a"
+layout = "plain"
+args = ["//m//a"]
+
+[[case]]
+name = "operand: /m/a/."
+layout = "plain"
+args = ["/m/a/."]
+
+[[case]]
+name = "operand: /m/a/.."
+layout = "plain"
+args = ["/m/a/.."]
+
+[[case]]
+name = "operand: /m/a/d/.."
+layout = "plain"
+args = ["/m/a/d/.."]
+
+[[case]]
+name = "operand: '' /m/a"
+layout = "plain"
+args = ["", "/m/a"]
+
+[[case]]
+name = "operand: /proc"
+layout = "plain"
+args = ["/proc"]
+
+[[case]]
+name = "operand: /proc/self"
+layout = "plain"
+args = ["/proc/self"]
+
+[[case]]
+name = "operand: -a /proc"
+layout = "plain"
+args = ["-a", "/proc"]
+
+[[case]]
+name = "operand: -x proc /proc"
+layout = "plain"
+args = ["-x", "proc", "/proc"]
+
+[[case]]
+name = "operand: -t proc /proc"
+layout = "plain"
+args = ["-t", "proc", "/proc"]
+
+[[case]]
+name = "operand: the working directory"
+layout = "plain"
+args = ["."]
+cwd = "/m/b"
+
+[[case]]
+name = "operand: relative names"
+layout = "plain"
+args = ["--output=file,target", ".", "x1", "../a"]
+cwd = "/m/b"
+
+[[case]]
+name = "environment: POSIXLY_CORRECT=1 alone"
+layout = "plain"
+env = { POSIXLY_CORRECT = "1" }
+
+[[case]]
+name = "environment: POSIXLY_CORRECT=1 -P"
+layout = "plain"
+args = ["-P"]
+env = { POSIXLY_CORRECT = "1" }
+
+[[case]]
+name = "environment: POSIXLY_CORRECT=1 -k"
+layout = "plain"
+args = ["-k"]
+env = { POSIXLY_CORRECT = "1" }
+
+[[case]]
+name = "environment: POSIXLY_CORRECT=1 -P -k"
+layout = "plain"
+args = ["-P", "-k"]
+env = { POSIXLY_CORRECT = "1" }
+
+[[case]]
+name = "environment: POSIXLY_CORRECT=1 -h"
+layout = "plain"
+args = ["-h"]
+env = { POSIXLY_CORRECT = "1" }
+
+[[case]]
+name = "environment: POSIXLY_CORRECT=1 -i"
+layout = "plain"
+args = ["-i"]
+env = { POSIXLY_CORRECT = "1" }
+
+[[case]]
+name = "environment: POSIXLY_CORRECT=1 --output"
+layout = "plain"
+args = ["--output"]
+env = { POSIXLY_CORRECT = "1" }
+
+[[case]]
+name = "environment: DF_BLOCK_SIZE=1M -k"
+layout = "plain"
+args = ["-k"]
+env = { DF_BLOCK_SIZE = "1M" }
+
+[[case]]
+name = "environment: DF_BLOCK_SIZE=1M -h"
+layout = "plain"
+args = ["-h"]
+env = { DF_BLOCK_SIZE = "1M" }
+
+[[case]]
+name = "environment: DF_BLOCK_SIZE=1M -P"
+layout = "plain"
+args = ["-P"]
+env = { DF_BLOCK_SIZE = "1M" }
+
+[[case]]
+name = "environment: DF_BLOCK_SIZE=1M -B 2M"
+layout = "plain"
+args = ["-B", "2M"]
+env = { DF_BLOCK_SIZE = "1M" }
+
+[[case]]
+name = "environment: DF_BLOCK_SIZE=1M -i"
+layout = "plain"
+args = ["-i"]
+env = { DF_BLOCK_SIZE = "1M" }
+
+[[case]]
+name = "environment: DF_BLOCK_SIZE='1M'"
+layout = "plain"
+args = ["/m/b"]
+env = { DF_BLOCK_SIZE = "1M" }
+
+[[case]]
+name = "environment: DF_BLOCK_SIZE='1M' -P"
+layout = "plain"
+args = ["-P", "/m/b"]
+env = { DF_BLOCK_SIZE = "1M" }
+
+[[case]]
+name = "environment: DF_BLOCK_SIZE='M'"
+layout = "plain"
+args = ["/m/b"]
+env = { DF_BLOCK_SIZE = "M" }
+
+[[case]]
+name = "environment: DF_BLOCK_SIZE='M' -P"
+layout = "plain"
+args = ["-P", "/m/b"]
+env = { DF_BLOCK_SIZE = "M" }
+
+[[case]]
+name = "environment: DF_BLOCK_SIZE='MB'"
+layout = "plain"
+args = ["/m/b"]
+env = { DF_BLOCK_SIZE = "MB" }
+
+[[case]]
+name = "environment: DF_BLOCK_SIZE='MB' -P"
+layout = "plain"
+args = ["-P", "/m/b"]
+env = { DF_BLOCK_SIZE = "MB" }
+
+[[case]]
+name = "environment: DF_BLOCK_SIZE='human-readable'"
+layout = "plain"
+args = ["/m/b"]
+env = { DF_BLOCK_SIZE = "human-readable" }
+
+[[case]]
+name = "environment: DF_BLOCK_SIZE='human-readable' -P"
+layout = "plain"
+args = ["-P", "/m/b"]
+env = { DF_BLOCK_SIZE = "human-readable" }
+
+[[case]]
+name = "environment: DF_BLOCK_SIZE='si'"
+layout = "plain"
+args = ["/m/b"]
+env = { DF_BLOCK_SIZE = "si" }
+
+[[case]]
+name = "environment: DF_BLOCK_SIZE='si' -P"
+layout = "plain"
+args = ["-P", "/m/b"]
+env = { DF_BLOCK_SIZE = "si" }
+
+[[case]]
+name = "environment: DF_BLOCK_SIZE='junk'"
+layout = "plain"
+args = ["/m/b"]
+env = { DF_BLOCK_SIZE = "junk" }
+
+[[case]]
+name = "environment: DF_BLOCK_SIZE='junk' -P"
+layout = "plain"
+args = ["-P", "/m/b"]
+env = { DF_BLOCK_SIZE = "junk" }
+
+[[case]]
+name = "environment: DF_BLOCK_SIZE='0'"
+layout = "plain"
+args = ["/m/b"]
+env = { DF_BLOCK_SIZE = "0" }
+
+[[case]]
+name = "environment: DF_BLOCK_SIZE='0' -P"
+layout = "plain"
+args = ["-P", "/m/b"]
+env = { DF_BLOCK_SIZE = "0" }
+
+[[case]]
+name = "environment: DF_BLOCK_SIZE=\"'1K\""
+layout = "plain"
+args = ["/m/b"]
+env = { DF_BLOCK_SIZE = "'1K" }
+
+[[case]]
+name = "environment: DF_BLOCK_SIZE=\"'1K\" -P"
+layout = "plain"
+args = ["-P", "/m/b"]
+env = { DF_BLOCK_SIZE = "'1K" }
+
+[[case]]
+name = "environment: DF_BLOCK_SIZE=''"
+layout = "plain"
+args = ["/m/b"]
+env = { DF_BLOCK_SIZE = "" }
+
+[[case]]
+name = "environment: DF_BLOCK_SIZE='' -P"
+layout = "plain"
+args = ["-P", "/m/b"]
+env = { DF_BLOCK_SIZE = "" }
+
+[[case]]
+name = "environment: DF_BLOCK_SIZE='3000'"
+layout = "plain"
+args = ["/m/b"]
+env = { DF_BLOCK_SIZE = "3000" }
+
+[[case]]
+name = "environment: DF_BLOCK_SIZE='3000' -P"
+layout = "plain"
+args = ["-P", "/m/b"]
+env = { DF_BLOCK_SIZE = "3000" }
+
+[[case]]
+name = "environment: BLOCK_SIZE='1M'"
+layout = "plain"
+args = ["/m/b"]
+env = { BLOCK_SIZE = "1M" }
+
+[[case]]
+name = "environment: BLOCK_SIZE='1M' -P"
+layout = "plain"
+args = ["-P", "/m/b"]
+env = { BLOCK_SIZE = "1M" }
+
+[[case]]
+name = "environment: BLOCK_SIZE='M'"
+layout = "plain"
+args = ["/m/b"]
+env = { BLOCK_SIZE = "M" }
+
+[[case]]
+name = "environment: BLOCK_SIZE='M' -P"
+layout = "plain"
+args = ["-P", "/m/b"]
+env = { BLOCK_SIZE = "M" }
+
+[[case]]
+name = "environment: BLOCK_SIZE='MB'"
+layout = "plain"
+args = ["/m/b"]
+env = { BLOCK_SIZE = "MB" }
+
+[[case]]
+name = "environment: BLOCK_SIZE='MB' -P"
+layout = "plain"
+args = ["-P", "/m/b"]
+env = { BLOCK_SIZE = "MB" }
+
+[[case]]
+name = "environment: BLOCK_SIZE='human-readable'"
+layout = "plain"
+args = ["/m/b"]
+env = { BLOCK_SIZE = "human-readable" }
+
+[[case]]
+name = "environment: BLOCK_SIZE='human-readable' -P"
+layout = "plain"
+args = ["-P", "/m/b"]
+env = { BLOCK_SIZE = "human-readable" }
+
+[[case]]
+name = "environment: BLOCK_SIZE='si'"
+layout = "plain"
+args = ["/m/b"]
+env = { BLOCK_SIZE = "si" }
+
+[[case]]
+name = "environment: BLOCK_SIZE='si' -P"
+layout = "plain"
+args = ["-P", "/m/b"]
+env = { BLOCK_SIZE = "si" }
+
+[[case]]
+name = "environment: BLOCK_SIZE='junk'"
+layout = "plain"
+args = ["/m/b"]
+env = { BLOCK_SIZE = "junk" }
+
+[[case]]
+name = "environment: BLOCK_SIZE='junk' -P"
+layout = "plain"
+args = ["-P", "/m/b"]
+env = { BLOCK_SIZE = "junk" }
+
+[[case]]
+name = "environment: BLOCK_SIZE='0'"
+layout = "plain"
+args = ["/m/b"]
+env = { BLOCK_SIZE = "0" }
+
+[[case]]
+name = "environment: BLOCK_SIZE='0' -P"
+layout = "plain"
+args = ["-P", "/m/b"]
+env = { BLOCK_SIZE = "0" }
+
+[[case]]
+name = "environment: BLOCK_SIZE=\"'1K\""
+layout = "plain"
+args = ["/m/b"]
+env = { BLOCK_SIZE = "'1K" }
+
+[[case]]
+name = "environment: BLOCK_SIZE=\"'1K\" -P"
+layout = "plain"
+args = ["-P", "/m/b"]
+env = { BLOCK_SIZE = "'1K" }
+
+[[case]]
+name = "environment: BLOCK_SIZE=''"
+layout = "plain"
+args = ["/m/b"]
+env = { BLOCK_SIZE = "" }
+
+[[case]]
+name = "environment: BLOCK_SIZE='' -P"
+layout = "plain"
+args = ["-P", "/m/b"]
+env = { BLOCK_SIZE = "" }
+
+[[case]]
+name = "environment: BLOCK_SIZE='3000'"
+layout = "plain"
+args = ["/m/b"]
+env = { BLOCK_SIZE = "3000" }
+
+[[case]]
+name = "environment: BLOCK_SIZE='3000' -P"
+layout = "plain"
+args = ["-P", "/m/b"]
+env = { BLOCK_SIZE = "3000" }
+
+[[case]]
+name = "environment: BLOCKSIZE='1M'"
+layout = "plain"
+args = ["/m/b"]
+env = { BLOCKSIZE = "1M" }
+
+[[case]]
+name = "environment: BLOCKSIZE='1M' -P"
+layout = "plain"
+args = ["-P", "/m/b"]
+env = { BLOCKSIZE = "1M" }
+
+[[case]]
+name = "environment: BLOCKSIZE='M'"
+layout = "plain"
+args = ["/m/b"]
+env = { BLOCKSIZE = "M" }
+
+[[case]]
+name = "environment: BLOCKSIZE='M' -P"
+layout = "plain"
+args = ["-P", "/m/b"]
+env = { BLOCKSIZE = "M" }
+
+[[case]]
+name = "environment: BLOCKSIZE='MB'"
+layout = "plain"
+args = ["/m/b"]
+env = { BLOCKSIZE = "MB" }
+
+[[case]]
+name = "environment: BLOCKSIZE='MB' -P"
+layout = "plain"
+args = ["-P", "/m/b"]
+env = { BLOCKSIZE = "MB" }
+
+[[case]]
+name = "environment: BLOCKSIZE='human-readable'"
+layout = "plain"
+args = ["/m/b"]
+env = { BLOCKSIZE = "human-readable" }
+
+[[case]]
+name = "environment: BLOCKSIZE='human-readable' -P"
+layout = "plain"
+args = ["-P", "/m/b"]
+env = { BLOCKSIZE = "human-readable" }
+
+[[case]]
+name = "environment: BLOCKSIZE='si'"
+layout = "plain"
+args = ["/m/b"]
+env = { BLOCKSIZE = "si" }
+
+[[case]]
+name = "environment: BLOCKSIZE='si' -P"
+layout = "plain"
+args = ["-P", "/m/b"]
+env = { BLOCKSIZE = "si" }
+
+[[case]]
+name = "environment: BLOCKSIZE='junk'"
+layout = "plain"
+args = ["/m/b"]
+env = { BLOCKSIZE = "junk" }
+
+[[case]]
+name = "environment: BLOCKSIZE='junk' -P"
+layout = "plain"
+args = ["-P", "/m/b"]
+env = { BLOCKSIZE = "junk" }
+
+[[case]]
+name = "environment: BLOCKSIZE='0'"
+layout = "plain"
+args = ["/m/b"]
+env = { BLOCKSIZE = "0" }
+
+[[case]]
+name = "environment: BLOCKSIZE='0' -P"
+layout = "plain"
+args = ["-P", "/m/b"]
+env = { BLOCKSIZE = "0" }
+
+[[case]]
+name = "environment: BLOCKSIZE=\"'1K\""
+layout = "plain"
+args = ["/m/b"]
+env = { BLOCKSIZE = "'1K" }
+
+[[case]]
+name = "environment: BLOCKSIZE=\"'1K\" -P"
+layout = "plain"
+args = ["-P", "/m/b"]
+env = { BLOCKSIZE = "'1K" }
+
+[[case]]
+name = "environment: BLOCKSIZE=''"
+layout = "plain"
+args = ["/m/b"]
+env = { BLOCKSIZE = "" }
+
+[[case]]
+name = "environment: BLOCKSIZE='' -P"
+layout = "plain"
+args = ["-P", "/m/b"]
+env = { BLOCKSIZE = "" }
+
+[[case]]
+name = "environment: BLOCKSIZE='3000'"
+layout = "plain"
+args = ["/m/b"]
+env = { BLOCKSIZE = "3000" }
+
+[[case]]
+name = "environment: BLOCKSIZE='3000' -P"
+layout = "plain"
+args = ["-P", "/m/b"]
+env = { BLOCKSIZE = "3000" }
+
+[[case]]
+name = "environment: an invalid first one hides the next"
+layout = "plain"
+args = ["/m/b"]
+env = { DF_BLOCK_SIZE = "junk", BLOCK_SIZE = "1M" }
+
+[[case]]
+name = "environment: an empty first one hides the next"
+layout = "plain"
+args = ["/m/b"]
+env = { DF_BLOCK_SIZE = "", BLOCK_SIZE = "1M" }
+
+[[case]]
+name = "environment: all three"
+layout = "plain"
+args = ["/m/b"]
+env = { DF_BLOCK_SIZE = "1M", BLOCK_SIZE = "2M", BLOCKSIZE = "4M" }
+
+[[case]]
+name = "environment: POSIXLY_CORRECT with BLOCK_SIZE"
+layout = "plain"
+args = ["-P", "/m/b"]
+env = { POSIXLY_CORRECT = "1", BLOCK_SIZE = "1M" }
+
+[[case]]
+name = "environment: POSIXLY_CORRECT with an empty DF_BLOCK_SIZE"
+layout = "plain"
+args = ["/m/b"]
+env = { POSIXLY_CORRECT = "1", DF_BLOCK_SIZE = "" }
+
+[[case]]
+name = "figures: the listing"
+layout = "round"
+
+[[case]]
+name = "figures: -h"
+layout = "round"
+args = ["-h"]
+
+[[case]]
+name = "figures: -H"
+layout = "round"
+args = ["-H"]
+
+[[case]]
+name = "figures: -k"
+layout = "round"
+args = ["-k"]
+
+[[case]]
+name = "figures: -P"
+layout = "round"
+args = ["-P"]
+
+[[case]]
+name = "figures: -i"
+layout = "round"
+args = ["-i"]
+
+[[case]]
+name = "figures: -i -h"
+layout = "round"
+args = ["-i", "-h"]
+
+[[case]]
+name = "figures: -i -H"
+layout = "round"
+args = ["-i", "-H"]
+
+[[case]]
+name = "figures: --total"
+layout = "round"
+args = ["--total"]
+
+[[case]]
+name = "figures: -h --total"
+layout = "round"
+args = ["-h", "--total"]
+
+[[case]]
+name = "figures: -H --total"
+layout = "round"
+args = ["-H", "--total"]
+
+[[case]]
+name = "figures: -i --total"
+layout = "round"
+args = ["-i", "--total"]
+
+[[case]]
+name = "figures: -B 3000"
+layout = "round"
+args = ["-B", "3000"]
+
+[[case]]
+name = "figures: -B 1000"
+layout = "round"
+args = ["-B", "1000"]
+
+[[case]]
+name = "figures: -B 4097"
+layout = "round"
+args = ["-B", "4097"]
+
+[[case]]
+name = "figures: -B 1M"
+layout = "round"
+args = ["-B", "1M"]
+
+[[case]]
+name = "figures: -BM"
+layout = "round"
+args = ["-BM"]
+
+[[case]]
+name = "figures: -BMB"
+layout = "round"
+args = ["-BMB"]
+
+[[case]]
+name = "figures: -BG"
+layout = "round"
+args = ["-BG"]
+
+[[case]]
+name = "figures: -B 1G"
+layout = "round"
+args = ["-B", "1G"]
+
+[[case]]
+name = "figures: -B 1T"
+layout = "round"
+args = ["-B", "1T"]
+
+[[case]]
+name = "figures: -BT"
+layout = "round"
+args = ["-BT"]
+
+[[case]]
+name = "figures: -B 1"
+layout = "round"
+args = ["-B", "1"]
+
+[[case]]
+name = "figures: -B 512"
+layout = "round"
+args = ["-B", "512"]
+
+[[case]]
+name = "figures: -B K"
+layout = "round"
+args = ["-B", "K"]
+
+[[case]]
+name = "figures: -B KB"
+layout = "round"
+args = ["-B", "KB"]
+
+[[case]]
+name = "figures: -B 7"
+layout = "round"
+args = ["-B", "7"]
+
+[[case]]
+name = "figures: -B 3000 --total"
+layout = "round"
+args = ["-B", "3000", "--total"]
+
+[[case]]
+name = "figures: --output=pcent,ipcent,target"
+layout = "round"
+args = ["--output=pcent,ipcent,target"]
+
+[[case]]
+name = "figures: --output -h"
+layout = "round"
+args = ["--output", "-h"]
+
+[[case]]
+name = "figures: --output -B 3000"
+layout = "round"
+args = ["--output", "-B", "3000"]
+
+[[case]]
+name = "figures: -B 1000 -i"
+layout = "round"
+args = ["-B", "1000", "-i"]
+
+[[case]]
+name = "figures: -a"
+layout = "round"
+args = ["-a"]
+
+[[case]]
+name = "figures: -a -h"
+layout = "round"
+args = ["-a", "-h"]
+
+[[case]]
+name = "figures: -T -h"
+layout = "round"
+args = ["-T", "-h"]
+
+[[case]]
+name = "table: the listing"
+layout = "table"
+
+[[case]]
+name = "table: -a"
+layout = "table"
+args = ["-a"]
+
+[[case]]
+name = "table: -l"
+layout = "table"
+args = ["-l"]
+
+[[case]]
+name = "table: -a -l"
+layout = "table"
+args = ["-a", "-l"]
+
+[[case]]
+name = "table: -T"
+layout = "table"
+args = ["-T"]
+
+[[case]]
+name = "table: -a -T"
+layout = "table"
+args = ["-a", "-T"]
+
+[[case]]
+name = "table: -h -a"
+layout = "table"
+args = ["-h", "-a"]
+
+[[case]]
+name = "table: --total"
+layout = "table"
+args = ["--total"]
+
+[[case]]
+name = "table: -a --total"
+layout = "table"
+args = ["-a", "--total"]
+
+[[case]]
+name = "table: -l --total"
+layout = "table"
+args = ["-l", "--total"]
+
+[[case]]
+name = "table: -a --output=source,fstype,target"
+layout = "table"
+args = ["-a", "--output=source,fstype,target"]
+
+[[case]]
+name = "table: -a --output=source,fstype,target,file"
+layout = "table"
+args = ["-a", "--output=source,fstype,target,file"]
+
+[[case]]
+name = "table: -i"
+layout = "table"
+args = ["-i"]
+
+[[case]]
+name = "table: -a -i"
+layout = "table"
+args = ["-a", "-i"]
+
+[[case]]
+name = "table: -t sysfs"
+layout = "table"
+args = ["-t", "sysfs"]
+
+[[case]]
+name = "table: -t ramfs"
+layout = "table"
+args = ["-t", "ramfs"]
+
+[[case]]
+name = "table: -x tmpfs -a"
+layout = "table"
+args = ["-x", "tmpfs", "-a"]
+
+[[case]]
+name = "table: -t tmpfs"
+layout = "table"
+args = ["-t", "tmpfs"]
+
+[[case]]
+name = "table: -t proc"
+layout = "table"
+args = ["-t", "proc"]
+
+[[case]]
+name = "table: -t proc -a"
+layout = "table"
+args = ["-t", "proc", "-a"]
+
+[[case]]
+name = "table: -t cgroup2"
+layout = "table"
+args = ["-t", "cgroup2"]
+
+[[case]]
+name = "table: -t devpts"
+layout = "table"
+args = ["-t", "devpts"]
+
+[[case]]
+name = "table: -t mqueue"
+layout = "table"
+args = ["-t", "mqueue"]
+
+[[case]]
+name = "table: -a -P"
+layout = "table"
+args = ["-a", "-P"]
+
+[[case]]
+name = "table: /m/s"
+layout = "table"
+args = ["/m/s"]
+
+[[case]]
+name = "table: /m/z/longer/bind"
+layout = "table"
+args = ["/m/z/longer/bind"]
+
+[[case]]
+name = "table: /m/a"
+layout = "table"
+args = ["/m/a"]
+
+[[case]]
+name = "table: /m/a/f"
+layout = "table"
+args = ["/m/a/f"]
+
+[[case]]
+name = "table: /m/fb"
+layout = "table"
+args = ["/m/fb"]
+
+[[case]]
+name = "table: /m/over"
+layout = "table"
+args = ["/m/over"]
+
+[[case]]
+name = "table: -a /m/over"
+layout = "table"
+args = ["-a", "/m/over"]
+
+[[case]]
+name = "table: /m/over/under"
+layout = "table"
+args = ["/m/over/under"]
+
+[[case]]
+name = "table: /m/sys"
+layout = "table"
+args = ["/m/sys"]
+
+[[case]]
+name = "table: /m/ram"
+layout = "table"
+args = ["/m/ram"]
+
+[[case]]
+name = "table: /m/mq"
+layout = "table"
+args = ["/m/mq"]
+
+[[case]]
+name = "table: /m/unl"
+layout = "table"
+args = ["/m/unl"]
+
+[[case]]
+name = "table: /m/proc2"
+layout = "table"
+args = ["/m/proc2"]
+
+[[case]]
+name = "table: /proc"
+layout = "table"
+args = ["/proc"]
+
+[[case]]
+name = "table: /m/nfs"
+layout = "table"
+args = ["/m/nfs"]
+
+[[case]]
+name = "table: -l /m/nfs"
+layout = "table"
+args = ["-l", "/m/nfs"]
+
+[[case]]
+name = "table: -l /m/smb"
+layout = "table"
+args = ["-l", "/m/smb"]
+
+[[case]]
+name = "table: /m/pts"
+layout = "table"
+args = ["/m/pts"]
+
+[[case]]
+name = "table: -a /m/s"
+layout = "table"
+args = ["-a", "/m/s"]
+
+[[case]]
+name = "table: /m/s /m/a /m/z/longer/bind"
+layout = "table"
+args = ["/m/s", "/m/a", "/m/z/longer/bind"]
+
+[[case]]
+name = "table: --total /m/s /m/a"
+layout = "table"
+args = ["--total", "/m/s", "/m/a"]
+
+[[case]]
+name = "table: -T /m/sys /m/ram /m/cg"
+layout = "table"
+args = ["-T", "/m/sys", "/m/ram", "/m/cg"]
+
+[[case]]
+name = "names: the listing"
+layout = "names"
+
+[[case]]
+name = "names: -P"
+layout = "names"
+args = ["-P"]
+
+[[case]]
+name = "names: -T"
+layout = "names"
+args = ["-T"]
+
+[[case]]
+name = "names: --output=source,target"
+layout = "names"
+args = ["--output=source,target"]
+
+[[case]]
+name = "names: --output=target"
+layout = "names"
+args = ["--output=target"]
+
+[[case]]
+name = "names: -a"
+layout = "names"
+args = ["-a"]
+
+[[case]]
+name = "names: -h -T"
+layout = "names"
+args = ["-h", "-T"]
+
+[[case]]
+name = "names: /m/sp ace"
+layout = "names"
+args = ["/m/sp ace"]
+
+[[case]]
+name = "names: /m/tab\\there"
+layout = "names"
+args = ["/m/tab\there"]
+
+[[case]]
+name = "names: /m/nl\\nhere"
+layout = "names"
+args = ["/m/nl\nhere"]
+
+[[case]]
+name = "names: /m/back\\\\slash"
+layout = "names"
+args = ["/m/back\\slash"]
+
+[[case]]
+name = "names: /m/ctl\\x01a"
+layout = "names"
+args = ["/m/ctl\u0001a"]
+
+[[case]]
+name = "names: /m/srcspace"
+layout = "names"
+args = ["/m/srcspace"]
+
+[[case]]
+name = "names: /m/srctab"
+layout = "names"
+args = ["/m/srctab"]
+
+[[case]]
+name = "names: /m/nl"
+layout = "names"
+args = ["/m/nl"]
+
+[[case]]
+name = "names: --output=file,target /m/sp ace /m/nl\\nhere /m/ctl\\x01a"
+layout = "names"
+args = ["--output=file,target", "/m/sp ace", "/m/nl\nhere", "/m/ctl\u0001a"]
+
+[[case]]
+name = "names: /m/missing\\x01x"
+layout = "names"
+args = ["/m/missing\u0001x"]
+
+[[case]]
+name = "notable: the listing"
+layout = "noproc"
+
+[[case]]
+name = "notable: -a"
+layout = "noproc"
+args = ["-a"]
+
+[[case]]
+name = "notable: -h"
+layout = "noproc"
+args = ["-h"]
+
+[[case]]
+name = "notable: -T"
+layout = "noproc"
+args = ["-T"]
+
+[[case]]
+name = "notable: --output"
+layout = "noproc"
+args = ["--output"]
+
+[[case]]
+name = "notable: /m/a"
+layout = "noproc"
+args = ["/m/a"]
+
+[[case]]
+name = "notable: -T /m/a"
+layout = "noproc"
+args = ["-T", "/m/a"]
+
+[[case]]
+name = "notable: -t tmpfs /m/a"
+layout = "noproc"
+args = ["-t", "tmpfs", "/m/a"]
+
+[[case]]
+name = "notable: -x tmpfs /m/a"
+layout = "noproc"
+args = ["-x", "tmpfs", "/m/a"]
+
+[[case]]
+name = "notable: -l /m/a"
+layout = "noproc"
+args = ["-l", "/m/a"]
+
+[[case]]
+name = "notable: -a /m/a"
+layout = "noproc"
+args = ["-a", "/m/a"]
+
+[[case]]
+name = "notable: --output=source,fstype,target /m/a"
+layout = "noproc"
+args = ["--output=source,fstype,target", "/m/a"]
+
+[[case]]
+name = "notable: --output=file,size /m/a"
+layout = "noproc"
+args = ["--output=file,size", "/m/a"]
+
+[[case]]
+name = "notable: --total /m/a"
+layout = "noproc"
+args = ["--total", "/m/a"]
+
+[[case]]
+name = "notable: -i /m/a"
+layout = "noproc"
+args = ["-i", "/m/a"]
+
+[[case]]
+name = "notable: -h /m/a/f"
+layout = "noproc"
+args = ["-h", "/m/a/f"]
+
+[[case]]
+name = "notable: /nonexistent"
+layout = "noproc"
+args = ["/nonexistent"]
+
+[[case]]
+name = "notable: /m/a /nonexistent"
+layout = "noproc"
+args = ["/m/a", "/nonexistent"]
+
+[[case]]
+name = "notable: -P /m/a"
+layout = "noproc"
+args = ["-P", "/m/a"]
+
+[[case]]
+name = "notable: /"
+layout = "noproc"
+args = ["/"]
+
+[[case]]
+name = "types: the listing"
+layout = "faketypes"
+
+[[case]]
+name = "types: -a"
+layout = "faketypes"
+args = ["-a"]
+
+[[case]]
+name = "types: -l"
+layout = "faketypes"
+args = ["-l"]
+
+[[case]]
+name = "types: -a -l"
+layout = "faketypes"
+args = ["-a", "-l"]
+
+[[case]]
+name = "types: -a -T"
+layout = "faketypes"
+args = ["-a", "-T"]
+
+[[case]]
+name = "types: -a --output=source,fstype,target"
+layout = "faketypes"
+args = ["-a", "--output=source,fstype,target"]
+
+[[case]]
+name = "types: -l --output=source,fstype,target"
+layout = "faketypes"
+args = ["-l", "--output=source,fstype,target"]
+
+[[case]]
+name = "types: -a -l --output=source,fstype,target"
+layout = "faketypes"
+args = ["-a", "-l", "--output=source,fstype,target"]
+
+[[case]]
+name = "types: --total"
+layout = "faketypes"
+args = ["--total"]
+
+[[case]]
+name = "types: -a --total"
+layout = "faketypes"
+args = ["-a", "--total"]
+
+[[case]]
+name = "types: -t nfs4"
+layout = "faketypes"
+args = ["-t", "nfs4"]
+
+[[case]]
+name = "types: -t autofs"
+layout = "faketypes"
+args = ["-t", "autofs"]
+
+[[case]]
+name = "types: -t autofs -a"
+layout = "faketypes"
+args = ["-t", "autofs", "-a"]
+
+[[case]]
+name = "types: -x tmpfs"
+layout = "faketypes"
+args = ["-x", "tmpfs"]
+
+[[case]]
+name = "types: /m/f/nfs4"
+layout = "faketypes"
+args = ["/m/f/nfs4"]
+
+[[case]]
+name = "types: /m/f/autofs"
+layout = "faketypes"
+args = ["/m/f/autofs"]
+
+[[case]]
+name = "types: /m/f/proc"
+layout = "faketypes"
+args = ["/m/f/proc"]
+
+[[case]]
+name = "types: /m/f/sysfs"
+layout = "faketypes"
+args = ["/m/f/sysfs"]
+
+[[case]]
+name = "types: /m/f/ext4"
+layout = "faketypes"
+args = ["/m/f/ext4"]
+
+[[case]]
+name = "types: /m/f/nfsplain"
+layout = "faketypes"
+args = ["/m/f/nfsplain"]
+
+[[case]]
+name = "types: /m/f/ignore"
+layout = "faketypes"
+args = ["/m/f/ignore"]
+
+[[case]]
+name = "types: /m/f/nonetype"
+layout = "faketypes"
+args = ["/m/f/nonetype"]
+
+[[case]]
+name = "types: /m/f/rootfs"
+layout = "faketypes"
+args = ["/m/f/rootfs"]
+
+[[case]]
+name = "types: -l /m/f/nfs4"
+layout = "faketypes"
+args = ["-l", "/m/f/nfs4"]
+
+[[case]]
+name = "types: -l /m/f/extcolon"
+layout = "faketypes"
+args = ["-l", "/m/f/extcolon"]
+
+[[case]]
+name = "types: -l /m/f/extslash"
+layout = "faketypes"
+args = ["-l", "/m/f/extslash"]
+
+[[case]]
+name = "types: -l /m/f/cifsplain"
+layout = "faketypes"
+args = ["-l", "/m/f/cifsplain"]
+
+[[case]]
+name = "types: -l /m/f/smb3plain"
+layout = "faketypes"
+args = ["-l", "/m/f/smb3plain"]
+
+[[case]]
+name = "types: -l /m/f/nfsplain"
+layout = "faketypes"
+args = ["-l", "/m/f/nfsplain"]
+
+[[case]]
+name = "types: -l /m/f/afs"
+layout = "faketypes"
+args = ["-l", "/m/f/afs"]
+
+[[case]]
+name = "types: -l /m/f/ceph"
+layout = "faketypes"
+args = ["-l", "/m/f/ceph"]
+
+[[case]]
+name = "types: -l /m/f/lustre"
+layout = "faketypes"
+args = ["-l", "/m/f/lustre"]
+
+[[case]]
+name = "types: -l /m/f/coda"
+layout = "faketypes"
+args = ["-l", "/m/f/coda"]
+
+[[case]]
+name = "dups: the listing"
+layout = "fakedups"
+
+[[case]]
+name = "dups: -a"
+layout = "fakedups"
+args = ["-a"]
+
+[[case]]
+name = "dups: -a -T"
+layout = "fakedups"
+args = ["-a", "-T"]
+
+[[case]]
+name = "dups: -a --output=source,fstype,target"
+layout = "fakedups"
+args = ["-a", "--output=source,fstype,target"]
+
+[[case]]
+name = "dups: /m/a"
+layout = "fakedups"
+args = ["/m/a"]
+
+[[case]]
+name = "dups: /m/s"
+layout = "fakedups"
+args = ["/m/s"]
+
+[[case]]
+name = "dups: /m/zz/long"
+layout = "fakedups"
+args = ["/m/zz/long"]
+
+[[case]]
+name = "dups: /m/o"
+layout = "fakedups"
+args = ["/m/o"]
+
+[[case]]
+name = "dups: -a /m/o"
+layout = "fakedups"
+args = ["-a", "/m/o"]
+
+[[case]]
+name = "dups: /m/b"
+layout = "fakedups"
+args = ["/m/b"]
+
+[[case]]
+name = "dups: --total"
+layout = "fakedups"
+args = ["--total"]
+
+[[case]]
+name = "dups: -a --total"
+layout = "fakedups"
+args = ["-a", "--total"]
+
+[[case]]
+name = "rootfs: the listing"
+layout = "fakerootfs"
+
+[[case]]
+name = "rootfs: -a"
+layout = "fakerootfs"
+args = ["-a"]
+
+[[case]]
+name = "rootfs: -T"
+layout = "fakerootfs"
+args = ["-T"]
+
+[[case]]
+name = "rootfs: -a -T"
+layout = "fakerootfs"
+args = ["-a", "-T"]
+
+[[case]]
+name = "rootfs: -a --output=source,fstype,target"
+layout = "fakerootfs"
+args = ["-a", "--output=source,fstype,target"]
+
+[[case]]
+name = "rootfs: /"
+layout = "fakerootfs"
+args = ["/"]
+
+[[case]]
+name = "rootfs: -a /"
+layout = "fakerootfs"
+args = ["-a", "/"]
+
+[[case]]
+name = "rootfs: --total"
+layout = "fakerootfs"
+args = ["--total"]
+
+[[case]]
+name = "rootfs alone: the listing"
+layout = "fakerootonly"
+
+[[case]]
+name = "rootfs alone: -a"
+layout = "fakerootonly"
+args = ["-a"]
+
+[[case]]
+name = "rootfs alone: -T"
+layout = "fakerootonly"
+args = ["-T"]
+
+[[case]]
+name = "rootfs alone: /"
+layout = "fakerootonly"
+args = ["/"]
+
+[[case]]
+name = "rootfs alone: /m/disk"
+layout = "fakerootonly"
+args = ["/m/disk"]
+
+[[case]]
+name = "rootfs alone: --total"
+layout = "fakerootonly"
+args = ["--total"]
+
+[[case]]
+name = "malformed: the listing"
+layout = "fakemalformed"
+
+[[case]]
+name = "malformed: -a"
+layout = "fakemalformed"
+args = ["-a"]
+
+[[case]]
+name = "malformed: -a --output=source,fstype,target"
+layout = "fakemalformed"
+args = ["-a", "--output=source,fstype,target"]
+
+[[case]]
+name = "malformed: /m/a"
+layout = "fakemalformed"
+args = ["/m/a"]
+
+[[case]]
+name = "malformed: /m/b"
+layout = "fakemalformed"
+args = ["/m/b"]
+
+[[case]]
+name = "malformed: /m/esc aped"
+layout = "fakemalformed"
+args = ["/m/esc aped"]
+
+[[case]]
+name = "malformed: /m/missing"
+layout = "fakemalformed"
+args = ["/m/missing"]
+
+[[case]]
+name = "empty table: the listing"
+layout = "fakeempty"
+
+[[case]]
+name = "empty table: -a"
+layout = "fakeempty"
+args = ["-a"]
+
+[[case]]
+name = "empty table: /m/a"
+layout = "fakeempty"
+args = ["/m/a"]
+
+[[case]]
+name = "empty table: -T /m/a"
+layout = "fakeempty"
+args = ["-T", "/m/a"]
+
+[[case]]
+name = "empty table: -t tmpfs /m/a"
+layout = "fakeempty"
+args = ["-t", "tmpfs", "/m/a"]
+
+[[case]]
+name = "empty table: --total"
+layout = "fakeempty"
+args = ["--total"]
+
+[[case]]
+name = "user: the listing"
+layout = "perm"
+user = true
+
+[[case]]
+name = "user: -a"
+layout = "perm"
+args = ["-a"]
+user = true
+
+[[case]]
+name = "user: /m/a/locked/x"
+layout = "perm"
+args = ["/m/a/locked/x"]
+user = true
+
+[[case]]
+name = "user: /m/a/locked"
+layout = "perm"
+args = ["/m/a/locked"]
+user = true
+
+[[case]]
+name = "user: /m/hid/inner"
+layout = "perm"
+args = ["/m/hid/inner"]
+user = true
+
+[[case]]
+name = "user: -a /m/hid/inner"
+layout = "perm"
+args = ["-a", "/m/hid/inner"]
+user = true
+
+[[case]]
+name = "user: --total"
+layout = "perm"
+args = ["--total"]
+user = true
+
+[[case]]
+name = "user: /m/a /m/a/locked/x"
+layout = "perm"
+args = ["/m/a", "/m/a/locked/x"]
+user = true
+
+[[case]]
+name = "kinds: /m/a/fifo"
+layout = "ops"
+args = ["/m/a/fifo"]
+
+[[case]]
+name = "kinds: /m/a/ln"
+layout = "ops"
+args = ["/m/a/ln"]
+
+[[case]]
+name = "kinds: --output=file,target /m/a/ln"
+layout = "ops"
+args = ["--output=file,target", "/m/a/ln"]
+
+[[case]]
+name = "kinds: /m/a/dangle"
+layout = "ops"
+args = ["/m/a/dangle"]
+
+[[case]]
+name = "kinds: /m/a/ln/"
+layout = "ops"
+args = ["/m/a/ln/"]
+
+[[case]]
+name = "kinds: -T /m/a/fifo"
+layout = "ops"
+args = ["-T", "/m/a/fifo"]
+
+[[case]]
+name = "kinds: /m/a/rel"
+layout = "ops"
+args = ["/m/a/rel"]
+
+[[case]]
+name = "kinds: /m/a/f/x"
+layout = "ops"
+args = ["/m/a/f/x"]
+
+[[case]]
+name = "blocksize: -B '1'"
+layout = "blocks"
+args = ["-B", "1", "/m/b"]
+
+[[case]]
+name = "blocksize: -B '512'"
+layout = "blocks"
+args = ["-B", "512", "/m/b"]
+
+[[case]]
+name = "blocksize: -B '3000'"
+layout = "blocks"
+args = ["-B", "3000", "/m/b"]
+
+[[case]]
+name = "blocksize: -B '4097'"
+layout = "blocks"
+args = ["-B", "4097", "/m/b"]
+
+[[case]]
+name = "blocksize: -B '1K'"
+layout = "blocks"
+args = ["-B", "1K", "/m/b"]
+
+[[case]]
+name = "blocksize: -B 'K'"
+layout = "blocks"
+args = ["-B", "K", "/m/b"]
+
+[[case]]
+name = "blocksize: -B 'k'"
+layout = "blocks"
+args = ["-B", "k", "/m/b"]
+
+[[case]]
+name = "blocksize: -B 'KB'"
+layout = "blocks"
+args = ["-B", "KB", "/m/b"]
+
+[[case]]
+name = "blocksize: -B 'kB'"
+layout = "blocks"
+args = ["-B", "kB", "/m/b"]
+
+[[case]]
+name = "blocksize: -B 'KiB'"
+layout = "blocks"
+args = ["-B", "KiB", "/m/b"]
+
+[[case]]
+name = "blocksize: -B 'kiB'"
+layout = "blocks"
+args = ["-B", "kiB", "/m/b"]
+
+[[case]]
+name = "blocksize: -B '1Ki'"
+layout = "blocks"
+args = ["-B", "1Ki", "/m/b"]
+
+[[case]]
+name = "blocksize: -B 'M'"
+layout = "blocks"
+args = ["-B", "M", "/m/b"]
+
+[[case]]
+name = "blocksize: -B 'MB'"
+layout = "blocks"
+args = ["-B", "MB", "/m/b"]
+
+[[case]]
+name = "blocksize: -B 'MiB'"
+layout = "blocks"
+args = ["-B", "MiB", "/m/b"]
+
+[[case]]
+name = "blocksize: -B '1M'"
+layout = "blocks"
+args = ["-B", "1M", "/m/b"]
+
+[[case]]
+name = "blocksize: -B '1MB'"
+layout = "blocks"
+args = ["-B", "1MB", "/m/b"]
+
+[[case]]
+name = "blocksize: -B '1MiB'"
+layout = "blocks"
+args = ["-B", "1MiB", "/m/b"]
+
+[[case]]
+name = "blocksize: -B 'm'"
+layout = "blocks"
+args = ["-B", "m", "/m/b"]
+
+[[case]]
+name = "blocksize: -B 'g'"
+layout = "blocks"
+args = ["-B", "g", "/m/b"]
+
+[[case]]
+name = "blocksize: -B 't'"
+layout = "blocks"
+args = ["-B", "t", "/m/b"]
+
+[[case]]
+name = "blocksize: -B 'G'"
+layout = "blocks"
+args = ["-B", "G", "/m/b"]
+
+[[case]]
+name = "blocksize: -B 'GB'"
+layout = "blocks"
+args = ["-B", "GB", "/m/b"]
+
+[[case]]
+name = "blocksize: -B 'T'"
+layout = "blocks"
+args = ["-B", "T", "/m/b"]
+
+[[case]]
+name = "blocksize: -B 'P'"
+layout = "blocks"
+args = ["-B", "P", "/m/b"]
+
+[[case]]
+name = "blocksize: -B 'E'"
+layout = "blocks"
+args = ["-B", "E", "/m/b"]
+
+[[case]]
+name = "blocksize: -B 'Z'"
+layout = "blocks"
+args = ["-B", "Z", "/m/b"]
+
+[[case]]
+name = "blocksize: -B 'Y'"
+layout = "blocks"
+args = ["-B", "Y", "/m/b"]
+
+[[case]]
+name = "blocksize: -B '1E'"
+layout = "blocks"
+args = ["-B", "1E", "/m/b"]
+
+[[case]]
+name = "blocksize: -B '8E'"
+layout = "blocks"
+args = ["-B", "8E", "/m/b"]
+
+[[case]]
+name = "blocksize: -B '16E'"
+layout = "blocks"
+args = ["-B", "16E", "/m/b"]
+
+[[case]]
+name = "blocksize: -B '1KD'"
+layout = "blocks"
+args = ["-B", "1KD", "/m/b"]
+
+[[case]]
+name = "blocksize: -B 'KD'"
+layout = "blocks"
+args = ["-B", "KD", "/m/b"]
+
+[[case]]
+name = "blocksize: -B 'b'"
+layout = "blocks"
+args = ["-B", "b", "/m/b"]
+
+[[case]]
+name = "blocksize: -B '1b'"
+layout = "blocks"
+args = ["-B", "1b", "/m/b"]
+
+[[case]]
+name = "blocksize: -B 'B'"
+layout = "blocks"
+args = ["-B", "B", "/m/b"]
+
+[[case]]
+name = "blocksize: -B '1B'"
+layout = "blocks"
+args = ["-B", "1B", "/m/b"]
+
+[[case]]
+name = "blocksize: -B '0'"
+layout = "blocks"
+args = ["-B", "0", "/m/b"]
+
+[[case]]
+name = "blocksize: -B '00'"
+layout = "blocks"
+args = ["-B", "00", "/m/b"]
+
+[[case]]
+name = "blocksize: -B '-1'"
+layout = "blocks"
+args = ["-B", "-1", "/m/b"]
+
+[[case]]
+name = "blocksize: -B '+1'"
+layout = "blocks"
+args = ["-B", "+1", "/m/b"]
+
+[[case]]
+name = "blocksize: -B ' 1K'"
+layout = "blocks"
+args = ["-B", " 1K", "/m/b"]
+
+[[case]]
+name = "blocksize: -B '1K '"
+layout = "blocks"
+args = ["-B", "1K ", "/m/b"]
+
+[[case]]
+name = "blocksize: -B 'junk'"
+layout = "blocks"
+args = ["-B", "junk", "/m/b"]
+
+[[case]]
+name = "blocksize: -B '1KX'"
+layout = "blocks"
+args = ["-B", "1KX", "/m/b"]
+
+[[case]]
+name = "blocksize: -B \"'1K\""
+layout = "blocks"
+args = ["-B", "'1K", "/m/b"]
+
+[[case]]
+name = "blocksize: -B \"'K\""
+layout = "blocks"
+args = ["-B", "'K", "/m/b"]
+
+[[case]]
+name = "blocksize: -B \"'1\""
+layout = "blocks"
+args = ["-B", "'1", "/m/b"]
+
+[[case]]
+name = "blocksize: -B \"''1K\""
+layout = "blocks"
+args = ["-B", "''1K", "/m/b"]
+
+[[case]]
+name = "blocksize: -B 'human-readable'"
+layout = "blocks"
+args = ["-B", "human-readable", "/m/b"]
+
+[[case]]
+name = "blocksize: -B 'si'"
+layout = "blocks"
+args = ["-B", "si", "/m/b"]
+
+[[case]]
+name = "blocksize: -B \"'human-readable\""
+layout = "blocks"
+args = ["-B", "'human-readable", "/m/b"]
+
+[[case]]
+name = "blocksize: -B \"'si\""
+layout = "blocks"
+args = ["-B", "'si", "/m/b"]
+
+[[case]]
+name = "blocksize: -B 'human'"
+layout = "blocks"
+args = ["-B", "human", "/m/b"]
+
+[[case]]
+name = "blocksize: -B 'h'"
+layout = "blocks"
+args = ["-B", "h", "/m/b"]
+
+[[case]]
+name = "blocksize: -B 's'"
+layout = "blocks"
+args = ["-B", "s", "/m/b"]
+
+[[case]]
+name = "blocksize: -B 'Human-readable'"
+layout = "blocks"
+args = ["-B", "Human-readable", "/m/b"]
+
+[[case]]
+name = "blocksize: -B '1.5K'"
+layout = "blocks"
+args = ["-B", "1.5K", "/m/b"]
+
+[[case]]
+name = "blocksize: -B ''"
+layout = "blocks"
+args = ["-B", "", "/m/b"]
+
+[[case]]
+name = "blocksize: -B '99999999999999999999'"
+layout = "blocks"
+args = ["-B", "99999999999999999999", "/m/b"]
+
+[[case]]
+name = "blocksize: -B '18446744073709551615'"
+layout = "blocks"
+args = ["-B", "18446744073709551615", "/m/b"]
+
+[[case]]
+name = "blocksize: -B '18446744073709551616'"
+layout = "blocks"
+args = ["-B", "18446744073709551616", "/m/b"]
+
+[[case]]
+name = "blocksize: -B '9223372036854775807'"
+layout = "blocks"
+args = ["-B", "9223372036854775807", "/m/b"]
+
+[[case]]
+name = "blocksize: -B '9223372036854775808'"
+layout = "blocks"
+args = ["-B", "9223372036854775808", "/m/b"]
+
+[[case]]
+name = "blocksize: -B '0x10'"
+layout = "blocks"
+args = ["-B", "0x10", "/m/b"]
+
+[[case]]
+name = "blocksize: -B '010'"
+layout = "blocks"
+args = ["-B", "010", "/m/b"]
+
+[[case]]
+name = "blocksize: -B '08'"
+layout = "blocks"
+args = ["-B", "08", "/m/b"]
+
+[[case]]
+name = "blocksize: -B '0x'"
+layout = "blocks"
+args = ["-B", "0x", "/m/b"]
+
+[[case]]
+name = "blocksize: -B '1e3'"
+layout = "blocks"
+args = ["-B", "1e3", "/m/b"]
+
+[[case]]
+name = "blocksize: -B 'R'"
+layout = "blocks"
+args = ["-B", "R", "/m/b"]
+
+[[case]]
+name = "blocksize: -B '1R'"
+layout = "blocks"
+args = ["-B", "1R", "/m/b"]
+
+[[case]]
+name = "blocksize: -B 'p'"
+layout = "blocks"
+args = ["-B", "p", "/m/b"]
+
+[[case]]
+name = "blocksize: -B '1999'"
+layout = "blocks"
+args = ["-B", "1999", "/m/b"]
+
+[[case]]
+name = "blocksize: -B '1572864'"
+layout = "blocks"
+args = ["-B", "1572864", "/m/b"]
+
+[[case]]
+name = "blocksize: -B '1024000'"
+layout = "blocks"
+args = ["-B", "1024000", "/m/b"]
+
+[[case]]
+name = "blocksize: -B '1049600'"
+layout = "blocks"
+args = ["-B", "1049600", "/m/b"]
+
+[[case]]
+name = "blocksize: --block-size='junk'"
+layout = "blocks"
+args = ["--block-size=junk", "/m/b"]
+
+[[case]]
+name = "blocksize: --block-size='Ki'"
+layout = "blocks"
+args = ["--block-size=Ki", "/m/b"]
+
+[[case]]
+name = "blocksize: --block-size='Z'"
+layout = "blocks"
+args = ["--block-size=Z", "/m/b"]
+
+[[case]]
+name = "blocksize: --block-size='0'"
+layout = "blocks"
+args = ["--block-size=0", "/m/b"]
+
+[[case]]
+name = "blocksize: --block-size=''"
+layout = "blocks"
+args = ["--block-size=", "/m/b"]
+
+[[case]]
+name = "blocksize: -P -B 1000"
+layout = "blocks"
+args = ["-P", "-B", "1000", "/m/b"]
+
+[[case]]
+name = "blocksize: -P -B 1023"
+layout = "blocks"
+args = ["-P", "-B", "1023", "/m/b"]
+
+[[case]]
+name = "blocksize: -P -B 1024"
+layout = "blocks"
+args = ["-P", "-B", "1024", "/m/b"]
+
+[[case]]
+name = "blocksize: -P -B 1025"
+layout = "blocks"
+args = ["-P", "-B", "1025", "/m/b"]
+
+[[case]]
+name = "blocksize: -P -B 1536"
+layout = "blocks"
+args = ["-P", "-B", "1536", "/m/b"]
+
+[[case]]
+name = "blocksize: -P -B 1999"
+layout = "blocks"
+args = ["-P", "-B", "1999", "/m/b"]
+
+[[case]]
+name = "blocksize: -P -B 2000"
+layout = "blocks"
+args = ["-P", "-B", "2000", "/m/b"]
+
+[[case]]
+name = "blocksize: -P -B 2048"
+layout = "blocks"
+args = ["-P", "-B", "2048", "/m/b"]
+
+[[case]]
+name = "blocksize: -P -B 10240"
+layout = "blocks"
+args = ["-P", "-B", "10240", "/m/b"]
+
+[[case]]
+name = "blocksize: -P -B 12345"
+layout = "blocks"
+args = ["-P", "-B", "12345", "/m/b"]
+
+[[case]]
+name = "blocksize: -P -B 100000"
+layout = "blocks"
+args = ["-P", "-B", "100000", "/m/b"]
+
+[[case]]
+name = "blocksize: -P -B 102400"
+layout = "blocks"
+args = ["-P", "-B", "102400", "/m/b"]
+
+[[case]]
+name = "blocksize: -P -B 999999"
+layout = "blocks"
+args = ["-P", "-B", "999999", "/m/b"]
+
+[[case]]
+name = "blocksize: -P -B 1000000"
+layout = "blocks"
+args = ["-P", "-B", "1000000", "/m/b"]
+
+[[case]]
+name = "blocksize: -P -B 1048575"
+layout = "blocks"
+args = ["-P", "-B", "1048575", "/m/b"]
+
+[[case]]
+name = "blocksize: -P -B 1048576"
+layout = "blocks"
+args = ["-P", "-B", "1048576", "/m/b"]
+
+[[case]]
+name = "blocksize: -P -B 1500000"
+layout = "blocks"
+args = ["-P", "-B", "1500000", "/m/b"]
+
+[[case]]
+name = "blocksize: -P -B 1073741824"
+layout = "blocks"
+args = ["-P", "-B", "1073741824", "/m/b"]
+
+[[case]]
+name = "blocksize: -P -B 1099511627776"
+layout = "blocks"
+args = ["-P", "-B", "1099511627776", "/m/b"]
+
+[[case]]
+name = "blocksize: -P -B 1125899906842624"
+layout = "blocks"
+args = ["-P", "-B", "1125899906842624", "/m/b"]
+
+[[case]]
+name = "blocksize: -P -B 1152921504606846976"
+layout = "blocks"
+args = ["-P", "-B", "1152921504606846976", "/m/b"]
+
+[[case]]
+name = "blocksize: -P -B 5000000000000000000"
+layout = "blocks"
+args = ["-P", "-B", "5000000000000000000", "/m/b"]
+
+[[case]]
+name = "image hfs: the operand"
+layout = "images"
+args = ["{img:hfs}"]
+
+[[case]]
+name = "image hfs: -h"
+layout = "images"
+args = ["-h", "{img:hfs}"]
+
+[[case]]
+name = "image hfs: -H"
+layout = "images"
+args = ["-H", "{img:hfs}"]
+
+[[case]]
+name = "image hfs: -k"
+layout = "images"
+args = ["-k", "{img:hfs}"]
+
+[[case]]
+name = "image hfs: -P"
+layout = "images"
+args = ["-P", "{img:hfs}"]
+
+[[case]]
+name = "image hfs: -T"
+layout = "images"
+args = ["-T", "{img:hfs}"]
+
+[[case]]
+name = "image hfs: -i"
+layout = "images"
+args = ["-i", "{img:hfs}"]
+
+[[case]]
+name = "image hfs: -i -h"
+layout = "images"
+args = ["-i", "-h", "{img:hfs}"]
+
+[[case]]
+name = "image hfs: -P -h"
+layout = "images"
+args = ["-P", "-h", "{img:hfs}"]
+
+[[case]]
+name = "image hfs: -P -T"
+layout = "images"
+args = ["-P", "-T", "{img:hfs}"]
+
+[[case]]
+name = "image hfs: --total"
+layout = "images"
+args = ["--total", "{img:hfs}"]
+
+[[case]]
+name = "image hfs: -h --total"
+layout = "images"
+args = ["-h", "--total", "{img:hfs}"]
+
+[[case]]
+name = "image hfs: -i --total"
+layout = "images"
+args = ["-i", "--total", "{img:hfs}"]
+
+[[case]]
+name = "image hfs: --output"
+layout = "images"
+args = ["--output", "{img:hfs}"]
+
+[[case]]
+name = "image hfs: --output --total"
+layout = "images"
+args = ["--output", "--total", "{img:hfs}"]
+
+[[case]]
+name = "image hfs: -h --output"
+layout = "images"
+args = ["-h", "--output", "{img:hfs}"]
+
+[[case]]
+name = "image hfs: -B 3000"
+layout = "images"
+args = ["-B", "3000", "{img:hfs}"]
+
+[[case]]
+name = "image hfs: -B K"
+layout = "images"
+args = ["-B", "K", "{img:hfs}"]
+
+[[case]]
+name = "image hfs: -P -B K"
+layout = "images"
+args = ["-P", "-B", "K", "{img:hfs}"]
+
+[[case]]
+name = "image hfs: -B 1M"
+layout = "images"
+args = ["-B", "1M", "{img:hfs}"]
+
+[[case]]
+name = "image hfs: -l"
+layout = "images"
+args = ["-l", "{img:hfs}"]
+
+[[case]]
+name = "image hfs: -a"
+layout = "images"
+args = ["-a", "{img:hfs}"]
+
+[[case]]
+name = "image hfs: a file on it"
+layout = "images"
+args = ["{img:hfs}/a.txt"]
+
+[[case]]
+name = "image hfs: its device"
+layout = "images"
+args = ["{dev:hfs}"]
+
+[[case]]
+name = "image hfs: its device, named"
+layout = "images"
+args = ["--output=source,target,file", "{dev:hfs}"]
+
+[[case]]
+name = "image fat: the operand"
+layout = "images"
+args = ["{img:fat}"]
+
+[[case]]
+name = "image fat: -h"
+layout = "images"
+args = ["-h", "{img:fat}"]
+
+[[case]]
+name = "image fat: -H"
+layout = "images"
+args = ["-H", "{img:fat}"]
+
+[[case]]
+name = "image fat: -k"
+layout = "images"
+args = ["-k", "{img:fat}"]
+
+[[case]]
+name = "image fat: -P"
+layout = "images"
+args = ["-P", "{img:fat}"]
+
+[[case]]
+name = "image fat: -T"
+layout = "images"
+args = ["-T", "{img:fat}"]
+
+[[case]]
+name = "image fat: -i"
+layout = "images"
+args = ["-i", "{img:fat}"]
+
+[[case]]
+name = "image fat: -i -h"
+layout = "images"
+args = ["-i", "-h", "{img:fat}"]
+
+[[case]]
+name = "image fat: -P -h"
+layout = "images"
+args = ["-P", "-h", "{img:fat}"]
+
+[[case]]
+name = "image fat: -P -T"
+layout = "images"
+args = ["-P", "-T", "{img:fat}"]
+
+[[case]]
+name = "image fat: --total"
+layout = "images"
+args = ["--total", "{img:fat}"]
+
+[[case]]
+name = "image fat: -h --total"
+layout = "images"
+args = ["-h", "--total", "{img:fat}"]
+
+[[case]]
+name = "image fat: -i --total"
+layout = "images"
+args = ["-i", "--total", "{img:fat}"]
+
+[[case]]
+name = "image fat: --output"
+layout = "images"
+args = ["--output", "{img:fat}"]
+
+[[case]]
+name = "image fat: --output --total"
+layout = "images"
+args = ["--output", "--total", "{img:fat}"]
+
+[[case]]
+name = "image fat: -h --output"
+layout = "images"
+args = ["-h", "--output", "{img:fat}"]
+
+[[case]]
+name = "image fat: -B 3000"
+layout = "images"
+args = ["-B", "3000", "{img:fat}"]
+
+[[case]]
+name = "image fat: -B K"
+layout = "images"
+args = ["-B", "K", "{img:fat}"]
+
+[[case]]
+name = "image fat: -P -B K"
+layout = "images"
+args = ["-P", "-B", "K", "{img:fat}"]
+
+[[case]]
+name = "image fat: -B 1M"
+layout = "images"
+args = ["-B", "1M", "{img:fat}"]
+
+[[case]]
+name = "image fat: -l"
+layout = "images"
+args = ["-l", "{img:fat}"]
+
+[[case]]
+name = "image fat: -a"
+layout = "images"
+args = ["-a", "{img:fat}"]
+
+[[case]]
+name = "image fat: a file on it"
+layout = "images"
+args = ["{img:fat}/a.txt"]
+
+[[case]]
+name = "image fat: its device"
+layout = "images"
+args = ["{dev:fat}"]
+
+[[case]]
+name = "image fat: its device, named"
+layout = "images"
+args = ["--output=source,target,file", "{dev:fat}"]
+
+[[case]]
+name = "image exfat: the operand"
+layout = "images"
+args = ["{img:exfat}"]
+
+[[case]]
+name = "image exfat: -h"
+layout = "images"
+args = ["-h", "{img:exfat}"]
+
+[[case]]
+name = "image exfat: -H"
+layout = "images"
+args = ["-H", "{img:exfat}"]
+
+[[case]]
+name = "image exfat: -k"
+layout = "images"
+args = ["-k", "{img:exfat}"]
+
+[[case]]
+name = "image exfat: -P"
+layout = "images"
+args = ["-P", "{img:exfat}"]
+
+[[case]]
+name = "image exfat: -T"
+layout = "images"
+args = ["-T", "{img:exfat}"]
+
+[[case]]
+name = "image exfat: -i"
+layout = "images"
+args = ["-i", "{img:exfat}"]
+
+[[case]]
+name = "image exfat: -i -h"
+layout = "images"
+args = ["-i", "-h", "{img:exfat}"]
+
+[[case]]
+name = "image exfat: -P -h"
+layout = "images"
+args = ["-P", "-h", "{img:exfat}"]
+
+[[case]]
+name = "image exfat: -P -T"
+layout = "images"
+args = ["-P", "-T", "{img:exfat}"]
+
+[[case]]
+name = "image exfat: --total"
+layout = "images"
+args = ["--total", "{img:exfat}"]
+
+[[case]]
+name = "image exfat: -h --total"
+layout = "images"
+args = ["-h", "--total", "{img:exfat}"]
+
+[[case]]
+name = "image exfat: -i --total"
+layout = "images"
+args = ["-i", "--total", "{img:exfat}"]
+
+[[case]]
+name = "image exfat: --output"
+layout = "images"
+args = ["--output", "{img:exfat}"]
+
+[[case]]
+name = "image exfat: --output --total"
+layout = "images"
+args = ["--output", "--total", "{img:exfat}"]
+
+[[case]]
+name = "image exfat: -h --output"
+layout = "images"
+args = ["-h", "--output", "{img:exfat}"]
+
+[[case]]
+name = "image exfat: -B 3000"
+layout = "images"
+args = ["-B", "3000", "{img:exfat}"]
+
+[[case]]
+name = "image exfat: -B K"
+layout = "images"
+args = ["-B", "K", "{img:exfat}"]
+
+[[case]]
+name = "image exfat: -P -B K"
+layout = "images"
+args = ["-P", "-B", "K", "{img:exfat}"]
+
+[[case]]
+name = "image exfat: -B 1M"
+layout = "images"
+args = ["-B", "1M", "{img:exfat}"]
+
+[[case]]
+name = "image exfat: -l"
+layout = "images"
+args = ["-l", "{img:exfat}"]
+
+[[case]]
+name = "image exfat: -a"
+layout = "images"
+args = ["-a", "{img:exfat}"]
+
+[[case]]
+name = "image exfat: a file on it"
+layout = "images"
+args = ["{img:exfat}/a.txt"]
+
+[[case]]
+name = "image exfat: its device"
+layout = "images"
+args = ["{dev:exfat}"]
+
+[[case]]
+name = "image exfat: its device, named"
+layout = "images"
+args = ["--output=source,target,file", "{dev:exfat}"]
+
+[[case]]
+name = "image apfs: the operand"
+layout = "images"
+args = ["{img:apfs}"]
+
+[[case]]
+name = "image apfs: -h"
+layout = "images"
+args = ["-h", "{img:apfs}"]
+
+[[case]]
+name = "image apfs: -H"
+layout = "images"
+args = ["-H", "{img:apfs}"]
+
+[[case]]
+name = "image apfs: -k"
+layout = "images"
+args = ["-k", "{img:apfs}"]
+
+[[case]]
+name = "image apfs: -P"
+layout = "images"
+args = ["-P", "{img:apfs}"]
+
+[[case]]
+name = "image apfs: -T"
+layout = "images"
+args = ["-T", "{img:apfs}"]
+
+[[case]]
+name = "image apfs: -i"
+layout = "images"
+args = ["-i", "{img:apfs}"]
+
+[[case]]
+name = "image apfs: -i -h"
+layout = "images"
+args = ["-i", "-h", "{img:apfs}"]
+
+[[case]]
+name = "image apfs: -P -h"
+layout = "images"
+args = ["-P", "-h", "{img:apfs}"]
+
+[[case]]
+name = "image apfs: -P -T"
+layout = "images"
+args = ["-P", "-T", "{img:apfs}"]
+
+[[case]]
+name = "image apfs: --total"
+layout = "images"
+args = ["--total", "{img:apfs}"]
+
+[[case]]
+name = "image apfs: -h --total"
+layout = "images"
+args = ["-h", "--total", "{img:apfs}"]
+
+[[case]]
+name = "image apfs: -i --total"
+layout = "images"
+args = ["-i", "--total", "{img:apfs}"]
+
+[[case]]
+name = "image apfs: --output"
+layout = "images"
+args = ["--output", "{img:apfs}"]
+
+[[case]]
+name = "image apfs: --output --total"
+layout = "images"
+args = ["--output", "--total", "{img:apfs}"]
+
+[[case]]
+name = "image apfs: -h --output"
+layout = "images"
+args = ["-h", "--output", "{img:apfs}"]
+
+[[case]]
+name = "image apfs: -B 3000"
+layout = "images"
+args = ["-B", "3000", "{img:apfs}"]
+
+[[case]]
+name = "image apfs: -B K"
+layout = "images"
+args = ["-B", "K", "{img:apfs}"]
+
+[[case]]
+name = "image apfs: -P -B K"
+layout = "images"
+args = ["-P", "-B", "K", "{img:apfs}"]
+
+[[case]]
+name = "image apfs: -B 1M"
+layout = "images"
+args = ["-B", "1M", "{img:apfs}"]
+
+[[case]]
+name = "image apfs: -l"
+layout = "images"
+args = ["-l", "{img:apfs}"]
+
+[[case]]
+name = "image apfs: -a"
+layout = "images"
+args = ["-a", "{img:apfs}"]
+
+[[case]]
+name = "image apfs: a file on it"
+layout = "images"
+args = ["{img:apfs}/a.txt"]
+
+[[case]]
+name = "image apfs: its device"
+layout = "images"
+args = ["{dev:apfs}"]
+
+[[case]]
+name = "image apfs: its device, named"
+layout = "images"
+args = ["--output=source,target,file", "{dev:apfs}"]
+
+[[case]]
+name = "images: -t hfs"
+layout = "images"
+args = ["-t", "hfs"]
+
+[[case]]
+name = "images: -t hfs -h"
+layout = "images"
+args = ["-t", "hfs", "-h"]
+
+[[case]]
+name = "images: -t hfs -T"
+layout = "images"
+args = ["-t", "hfs", "-T"]
+
+[[case]]
+name = "images: -t hfs --total"
+layout = "images"
+args = ["-t", "hfs", "--total"]
+
+[[case]]
+name = "images: -t hfs -t msdos -t exfat"
+layout = "images"
+args = ["-t", "hfs", "-t", "msdos", "-t", "exfat"]
+
+[[case]]
+name = "images: -t msdos"
+layout = "images"
+args = ["-t", "msdos"]
+
+[[case]]
+name = "images: -t exfat"
+layout = "images"
+args = ["-t", "exfat"]
+
+[[case]]
+name = "images: -x nosuch -t hfs"
+layout = "images"
+args = ["-x", "nosuch", "-t", "hfs"]
+
+[[case]]
+name = "images: --output=source,fstype,target {img:hfs} {img:fat} {img:exfat} {img:apfs}"
+layout = "images"
+args = ["--output=source,fstype,target", "{img:hfs}", "{img:fat}", "{img:exfat}", "{img:apfs}"]
+
+[[case]]
+name = "images: --output=file,target {img:hfs}/a.txt {img:hfs}/d {img:apfs}/d/x"
+layout = "images"
+args = ["--output=file,target", "{img:hfs}/a.txt", "{img:hfs}/d", "{img:apfs}/d/x"]
+
+[[case]]
+name = "images: {img:hfs} {img:fat} {img:exfat} {img:apfs}"
+layout = "images"
+args = ["{img:hfs}", "{img:fat}", "{img:exfat}", "{img:apfs}"]
+
+[[case]]
+name = "images: --total {img:hfs} {img:fat}"
+layout = "images"
+args = ["--total", "{img:hfs}", "{img:fat}"]
