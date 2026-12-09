@@ -7,11 +7,11 @@
 //!
 //! The mount table is /proc/self/mountinfo on Linux and PAX, and the lines
 //! macOS's /sbin/mount prints on macOS. wolf has no call that lists the
-//! mounts, and those lines are read strictly: one that does not read
-//! refuses the table rather than be guessed at. The figures are wolf-std's
-//! `fs.statfs`. The table's parsing and the rules that need no host call
-//! (dummies, remote sources, Use%, the columns) are `dfcore`'s, each a
-//! unit row in src/df_test.lu.
+//! mounts (wolf-lang#1331), and those lines are read strictly: one that
+//! does not read refuses the table rather than be guessed at. The figures
+//! are wolf-std's `fs.statfs`. The table's parsing and the rules that need
+//! no host call (dummies, remote sources, Use%, the columns) are
+//! `dfcore`'s, each a unit row in src/df_test.lu.
 
 use bore
 use dfcore
@@ -351,7 +351,8 @@ fn read_table() -> Table {
     Table { ok: true, mounts: mounts, why: "" }
 }
 
-/// macOS's table: what /sbin/mount prints, read strictly.
+/// macOS's table: what /sbin/mount prints, read strictly, until wolf can
+/// list the mounts itself (wolf-lang#1331).
 fn mac_table() -> Table {
     let (r, w) = os_pipe() else |_| {
         return no_table(bore.io_error())
