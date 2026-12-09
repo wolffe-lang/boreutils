@@ -56,7 +56,20 @@ struct Sums {
 }
 
 fn every_field() -> List[str] {
-    ["source", "fstype", "itotal", "iused", "iavail", "ipcent", "size", "used", "avail", "pcent", "file", "target"]
+    [
+        "source",
+        "fstype",
+        "itotal",
+        "iused",
+        "iavail",
+        "ipcent",
+        "size",
+        "used",
+        "avail",
+        "pcent",
+        "file",
+        "target",
+    ]
 }
 
 fn holds(list: List[str], name: str) -> bool {
@@ -131,13 +144,18 @@ pub fn main(args: List[str]) -> int {
         if k == "exclude-type" { (mut c.excludes).push(copy v) }
         if k == "block-size" {
             b = bore.block_size(v) else |_| {
-                bore.warn("df", bore.block_size_complaint(v, if p.short[i] then "-B" else "--block-size"))
+                bore.warn(
+                    "df",
+                    bore.block_size_complaint(v, if p.short[i] then "-B" else "--block-size"),
+                )
                 return 1
             }
             chosen = true
         }
         if k == "human-readable" || k == "si" {
-            b = bore.block_size(if k == "si" then "si" else "human-readable") else bore.block_bytes(1024)
+            b = bore.block_size(if k == "si" then "si" else "human-readable") else bore.block_bytes(
+                1024,
+            )
             chosen = true
         }
         if k == "k" {
@@ -147,7 +165,10 @@ pub fn main(args: List[str]) -> int {
         if k == "inodes" || k == "print-type" || k == "portability" {
             if c.output {
                 let letter = if k == "inodes" then "i" else if k == "print-type" then "T" else "P"
-                return bore.usage_error("df", "options -{letter} and --output are mutually exclusive")
+                return bore.usage_error(
+                    "df",
+                    "options -{letter} and --output are mutually exclusive",
+                )
             }
             if k == "inodes" { c.inodes = true }
             if k == "print-type" { c.print_type = true }
@@ -156,16 +177,25 @@ pub fn main(args: List[str]) -> int {
         if k == "output" {
             if c.inodes || c.print_type || c.posix {
                 let letter = if c.inodes then "i" else if c.print_type then "T" else "P"
-                return bore.usage_error("df", "options -{letter} and --output are mutually exclusive")
+                return bore.usage_error(
+                    "df",
+                    "options -{letter} and --output are mutually exclusive",
+                )
             }
             c.output = true
             let names = if p.given[i] then v.split(",") else every_field()
             for name in names {
                 if !holds(every_field(), name) {
-                    return bore.usage_error("df", "option --output: field {bore.quote(name)} unknown")
+                    return bore.usage_error(
+                        "df",
+                        "option --output: field {bore.quote(name)} unknown",
+                    )
                 }
                 if holds(c.fields, name) {
-                    return bore.usage_error("df", "option --output: field {bore.quote(name)} used more than once")
+                    return bore.usage_error(
+                        "df",
+                        "option --output: field {bore.quote(name)} used more than once",
+                    )
                 }
                 (mut c.fields).push(copy name)
             }
@@ -314,7 +344,9 @@ fn read_table() -> Table {
         return no_table(bore.io_error())
     }
     let mounts = dfcore.mountinfo(raw) else |_| {
-        return no_table("a name in /proc/self/mountinfo is not UTF-8, which df cannot hold yet (wolf-lang#687)")
+        return no_table(
+            "a name in /proc/self/mountinfo is not UTF-8, which df cannot hold yet (wolf-lang#687)",
+        )
     }
     Table { ok: true, mounts: mounts, why: "" }
 }
@@ -363,7 +395,9 @@ fn mac_table() -> Table {
         return no_table("/sbin/mount exited {status}")
     }
     let text = str_from_utf8(data) else |_| {
-        return no_table("/sbin/mount printed a name that is not UTF-8, which df cannot hold yet (wolf-lang#687)")
+        return no_table(
+            "/sbin/mount printed a name that is not UTF-8, which df cannot hold yet (wolf-lang#687)",
+        )
     }
     let mounts = dfcore.mount_lines(text) else |_| {
         return no_table(
@@ -418,7 +452,13 @@ fn devices(c: Config, mounts: List[dfcore.Mount]) -> Seen {
     Seen { devs: devs, kept: kept, keeper: keeper }
 }
 
-fn listing(c: Config, b: bore.BlockSize, mounts: List[dfcore.Mount], mut rows: List[List[str]], mut sums: Sums) {
+fn listing(
+    c: Config,
+    b: bore.BlockSize,
+    mounts: List[dfcore.Mount],
+    mut rows: List[List[str]],
+    mut sums: Sums,
+) {
     let seen = devices(c, mounts)
     var i = 0
     while i < mounts.len {
@@ -590,7 +630,14 @@ fn total_row(c: Config, b: bore.BlockSize, s: Sums) -> List[str] {
 /// (measured: `/Users/x` is `/`'s on macOS); the figures are those of the
 /// file system that holds the operand. Without a table the entry is `-`
 /// on the highest directory still on the operand's device.
-fn operand(c: Config, b: bore.BlockSize, t: Table, op: str, mut rows: List[List[str]], mut sums: Sums) -> bool {
+fn operand(
+    c: Config,
+    b: bore.BlockSize,
+    t: Table,
+    op: str,
+    mut rows: List[List[str]],
+    mut sums: Sums,
+) -> bool {
     let r = fs_stat(op) else |_| {
         bore.input_error("df", op, bore.io_error())
         return false
