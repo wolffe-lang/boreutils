@@ -34,20 +34,34 @@ fn lines(rows: List[List[str]], right: List[bool], minimum: List[int]) -> str {
 
 fn main() {
     // mountinfo: the man page's own example line.
-    let one = info("36 35 98:0 /mnt1 /mnt/parent rw,noatime master:1 - ext3 /dev/root rw,errors=continue\n")
+    let one = info(
+        "36 35 98:0 /mnt1 /mnt/parent rw,noatime master:1 - ext3 /dev/root rw,errors=continue\n",
+    )
     assert(one.len == 1, "mountinfo: one line, one entry")
-    assert(one[0].source == "/dev/root" && one[0].fstype == "ext3", "mountinfo: source and type after the dash")
-    assert(one[0].target == "/mnt/parent" && one[0].root == "/mnt1", "mountinfo: mount point and root")
+    assert(
+        one[0].source == "/dev/root" && one[0].fstype == "ext3",
+        "mountinfo: source and type after the dash",
+    )
+    assert(
+        one[0].target == "/mnt/parent" && one[0].root == "/mnt1",
+        "mountinfo: mount point and root",
+    )
     assert(one[0].dev == "98:0", "mountinfo: the device")
     let plain = info("30 1 0:55 / / rw,relatime - tmpfs tmpfs rw,size=24576k\n")
-    assert(plain.len == 1 && plain[0].target == "/" && plain[0].source == "tmpfs", "mountinfo: no optional fields")
+    assert(
+        plain.len == 1 && plain[0].target == "/" && plain[0].source == "tmpfs",
+        "mountinfo: no optional fields",
+    )
     let many = info("32 30 0:60 / /m/b rw,relatime shared:1 master:2 - tmpfs none rw\n")
-    assert(many.len == 1 && many[0].source == "none" && many[0].target == "/m/b", "mountinfo: two optional fields")
+    assert(
+        many.len == 1 && many[0].source == "none" && many[0].target == "/m/b",
+        "mountinfo: two optional fields",
+    )
     // The four escapes the kernel writes decode; any other backslash stays.
     let esc = info(
-        "40 30 0:61 / /m/sp\\040ace rw - tmpfs tmpfs rw\n41 30 0:62 / /m/tab\\011x rw - tmpfs tmpfs rw\n"
-            + "42 30 0:63 / /m/nl\\012y rw - tmpfs tmpfs rw\n43 30 0:64 / /m/back\\134z rw - tmpfs tmpfs rw\n"
-            + "44 30 0:65 / /m/bad\\0escape rw - tmpfs tmpfs rw\n45 30 0:66 / /m/oct\\101 rw - tmpfs tmpfs rw\n",
+        "40 30 0:61 / /m/sp\\040ace rw - tmpfs tmpfs rw\n41 30 0:62 / /m/tab\\011x rw - tmpfs tmpfs rw\n" +
+            "42 30 0:63 / /m/nl\\012y rw - tmpfs tmpfs rw\n43 30 0:64 / /m/back\\134z rw - tmpfs tmpfs rw\n" +
+            "44 30 0:65 / /m/bad\\0escape rw - tmpfs tmpfs rw\n45 30 0:66 / /m/oct\\101 rw - tmpfs tmpfs rw\n",
     )
     assert(esc.len == 6, "mountinfo: six escaped lines")
     assert(esc[0].target == "/m/sp ace", "mountinfo: \\040 is a space")
@@ -58,13 +72,21 @@ fn main() {
     assert(esc[5].target == "/m/oct\\101", "mountinfo: another octal escape stays")
     // Lines the format does not allow are skipped, the rest kept in order.
     let mixed = info(
-        "30 1 0:55 / / rw - tmpfs tmpfs rw\n31 30 0:56 / /m/a rw,relatime tmpfs tmpfs rw\ngarbage\n\n"
-            + "32 30 0:57 / /m/b rw - tmpfs tmpfs rw",
+        "30 1 0:55 / / rw - tmpfs tmpfs rw\n31 30 0:56 / /m/a rw,relatime tmpfs tmpfs rw\ngarbage\n\n" +
+            "32 30 0:57 / /m/b rw - tmpfs tmpfs rw",
     )
-    assert(mixed.len == 2 && mixed[0].target == "/" && mixed[1].target == "/m/b", "mountinfo: skips lines without a dash")
+    assert(
+        mixed.len == 2 && mixed[0].target == "/" && mixed[1].target == "/m/b",
+        "mountinfo: skips lines without a dash",
+    )
     assert(info("").len == 0, "mountinfo: an empty table")
+    var raw = "30 1 0:55 / /m/".bytes()
+    (mut raw).push(255 as byte)
+    for b in " rw - tmpfs tmpfs rw\n".bytes() {
+        (mut raw).push(b)
+    }
     var bad = false
-    let _ = dfcore.mountinfo([51 as byte, 32 as byte, 255 as byte]) else |_| {
+    let _ = dfcore.mountinfo(raw) else |_| {
         bad = true
         List[dfcore.Mount]()
     }
@@ -72,32 +94,65 @@ fn main() {
 
     // macOS's mount lines: SOURCE on TARGET (TYPE, FLAG, ...).
     let root = mac("/dev/disk3s1s1 on / (apfs, sealed, local, read-only, journaled)\n")
-    assert(root.len == 1 && root[0].source == "/dev/disk3s1s1" && root[0].target == "/", "mount: source and target")
+    assert(
+        root.len == 1 && root[0].source == "/dev/disk3s1s1" && root[0].target == "/",
+        "mount: source and target",
+    )
     assert(root[0].fstype == "apfs", "mount: the type is the first word in the parentheses")
-    assert(root[0].options.len == 4 && root[0].options[1] == "local", "mount: the flags after the type")
+    assert(
+        root[0].options.len == 4 && root[0].options[1] == "local",
+        "mount: the flags after the type",
+    )
     let auto = mac("map auto_home on /System/Volumes/Data/home (autofs, automounted, nobrowse)\n")
     assert(auto.len == 1 && auto[0].source == "map auto_home", "mount: a source with a space")
-    let spaced = mac("/dev/disk5s1 on /Users/x/m/sp ace (hfs, local, nodev, read-only, mounted by someone)\n")
-    assert(spaced.len == 1 && spaced[0].target == "/Users/x/m/sp ace", "mount: a mount point with a space")
+    let spaced = mac(
+        "/dev/disk5s1 on /Users/x/m/sp ace (hfs, local, nodev, read-only, mounted by someone)\n",
+    )
+    assert(
+        spaced.len == 1 && spaced[0].target == "/Users/x/m/sp ace",
+        "mount: a mount point with a space",
+    )
     assert(spaced[0].options[3] == "mounted by someone", "mount: a flag with spaces")
     let two = mac("/dev/disk3s1s1 on / (apfs, local)\ndevfs on /dev (devfs, local, nobrowse)\n")
-    assert(two.len == 2 && two[1].fstype == "devfs" && two[1].target == "/dev", "mount: two lines in order")
+    assert(
+        two.len == 2 && two[1].fstype == "devfs" && two[1].target == "/dev",
+        "mount: two lines in order",
+    )
     assert(mac("").len == 0, "mount: no output, no entries")
     assert(refused("garbage\n"), "mount: refuses a line without ' on '")
     assert(refused("a on b on /c (hfs, local)\n"), "mount: refuses two ' on '")
     assert(refused("/dev/x on /y (hfs, local\n"), "mount: refuses a line without its ')'")
     assert(refused("/dev/x on /y ()\n"), "mount: refuses an empty type")
     let paren = mac("/dev/disk4s1 on /Volumes/Untitled (1) (msdos, local, nodev)\n")
-    assert(paren.len == 1 && paren[0].target == "/Volumes/Untitled (1)", "mount: the flags are the last parentheses")
+    assert(
+        paren.len == 1 && paren[0].target == "/Volumes/Untitled (1)",
+        "mount: the flags are the last parentheses",
+    )
     assert(paren[0].fstype == "msdos", "mount: the type after a mount point holding ' ('")
     assert(refused("/dev/x on /y (hfs, (local))\n"), "mount: refuses a parenthesis among the flags")
-    assert(refused("/dev/x on /y (hfs, local)\n\n/dev/z on /w (hfs, local)\n"), "mount: refuses an empty line")
+    assert(
+        refused("/dev/x on /y (hfs, local)\n\n/dev/z on /w (hfs, local)\n"),
+        "mount: refuses an empty line",
+    )
     assert(refused(" on /y (hfs)\n"), "mount: refuses an empty source")
-    assert(dfcore.first_unreadable("/dev/x on /y (hfs)\nbad\n") == 2, "mount: names the unreadable line")
+    assert(
+        dfcore.first_unreadable("/dev/x on /y (hfs)\nbad\n") == 2,
+        "mount: names the unreadable line",
+    )
     assert(dfcore.first_unreadable("/dev/x on /y (hfs)\n") == 0, "mount: no unreadable line")
 
     // Dummies are hidden without -a; ramfs and cgroup2 only for having no blocks.
-    for t in ["proc", "sysfs", "devpts", "mqueue", "autofs", "debugfs", "fusectl", "rpc_pipefs", "devfs"] {
+    for t in [
+        "proc",
+        "sysfs",
+        "devpts",
+        "mqueue",
+        "autofs",
+        "debugfs",
+        "fusectl",
+        "rpc_pipefs",
+        "devfs",
+    ] {
         assert(dfcore.is_dummy(t), "dummy: {t}")
     }
     for t in ["tmpfs", "ext4", "ramfs", "cgroup2", "apfs", "hfs", "msdos", "overlay"] {
@@ -137,14 +192,23 @@ fn main() {
     assert(dfcore.pcent(1, 999999) == "1%", "pcent: a millionth")
     assert(dfcore.pcent(9223372036854775806, 1) == "100%", "pcent: one short of the largest")
     assert(dfcore.pcent(1, 9223372036854775806) == "1%", "pcent: one of the largest")
-    assert(dfcore.pcent(4611686018427387903, 4611686018427387904) == "50%", "pcent: half of the largest")
-    assert(dfcore.pcent(4611686018427387904, 4611686018427387904) == "50%", "pcent: past the largest sum")
+    assert(
+        dfcore.pcent(4611686018427387903, 4611686018427387904) == "50%",
+        "pcent: half of the largest",
+    )
+    assert(
+        dfcore.pcent(4611686018427387904, 4611686018427387904) == "50%",
+        "pcent: past the largest sum",
+    )
 
     // Names print raw but for control bytes, which print '?'.
     assert(dfcore.printable("/m/tab\there") == "/m/tab?here", "printable: a tab")
     assert(dfcore.printable("/m/nl\nhere") == "/m/nl?here", "printable: a newline")
     assert(dfcore.printable("/m/ctl\u{1}a\u{7f}") == "/m/ctl?a?", "printable: other control bytes")
-    assert(dfcore.printable("/m/sp ace\\x-\u{e9}") == "/m/sp ace\\x-\u{e9}", "printable: the rest as it is")
+    assert(
+        dfcore.printable("/m/sp ace\\x-\u{e9}") == "/m/sp ace\\x-\u{e9}",
+        "printable: the rest as it is",
+    )
 
     // Columns: one space between, minimum widths, numbers right, names
     // left, and the last column never padded.
@@ -152,14 +216,18 @@ fn main() {
     let right = [false, true, true, true, true, false]
     let least = [14, 0, 5, 5, 4, 0]
     assert(
-        lines([header, ["/dev/disk5s1", "4056", "248", "3808", "7%", "/x"]], right, least)
-            == "Filesystem     1K-blocks  Used Available Use% Mounted on\n"
-            + "/dev/disk5s1        4056   248      3808   7% /x",
+        lines([header, ["/dev/disk5s1", "4056", "248", "3808", "7%", "/x"]], right, least) ==
+            "Filesystem     1K-blocks  Used Available Use% Mounted on\n" +
+                "/dev/disk5s1        4056   248      3808   7% /x",
         "columns: the default listing",
     )
     assert(
-        lines([["Filesystem", "Type", "Mounted on"], ["/dev/disk5s1", "hfs", "/x"]], [false, false, false], [14, 0, 0])
-            == "Filesystem     Type Mounted on\n/dev/disk5s1   hfs  /x",
+        lines(
+            [["Filesystem", "Type", "Mounted on"], ["/dev/disk5s1", "hfs", "/x"]],
+            [false, false, false],
+            [14, 0, 0],
+        ) ==
+            "Filesystem     Type Mounted on\n/dev/disk5s1   hfs  /x",
         "columns: a name column pads on the right",
     )
     assert(
@@ -167,8 +235,8 @@ fn main() {
         "columns: a number column alone",
     )
     assert(
-        lines([["Filesystem"], ["a-forty-byte-long-source-name-for-widths"]], [false], [14])
-            == "Filesystem\na-forty-byte-long-source-name-for-widths",
+        lines([["Filesystem"], ["a-forty-byte-long-source-name-for-widths"]], [false], [14]) ==
+            "Filesystem\na-forty-byte-long-source-name-for-widths",
         "columns: a wide source, the last column",
     )
     assert(dfcore.minimum_width("source") == 14, "width: source 14")
