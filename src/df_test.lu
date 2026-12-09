@@ -1,0 +1,188 @@
+//! df's table and its figures (`dfcore`), with no host call: the
+//! mountinfo lines proc_pid_mountinfo(5) describes, the strict reading of
+//! macOS's `mount` lines, which file systems are dummies and which remote,
+//! the operand's longest mount-point prefix, Use% at the 64-bit edges, and
+//! the columns. Every expectation is a measured GNU coreutils 9.11 answer
+//! or the format's own words.
+
+use dfcore
+
+fn info(text: str) -> List[dfcore.Mount] {
+    dfcore.mountinfo(text.bytes()) else |_| {
+        return List[dfcore.Mount]()
+    }
+}
+
+fn mac(text: str) -> List[dfcore.Mount] {
+    dfcore.mount_lines(text) else |_| {
+        return List[dfcore.Mount]()
+    }
+}
+
+fn refused(text: str) -> bool {
+    var no = false
+    let _ = dfcore.mount_lines(text) else |_| {
+        no = true
+        List[dfcore.Mount]()
+    }
+    no
+}
+
+fn lines(rows: List[List[str]], right: List[bool], minimum: List[int]) -> str {
+    "\n".join(dfcore.columns(rows, right, minimum))
+}
+
+fn main() {
+    // mountinfo: the man page's own example line.
+    let one = info("36 35 98:0 /mnt1 /mnt/parent rw,noatime master:1 - ext3 /dev/root rw,errors=continue\n")
+    assert(one.len == 1, "mountinfo: one line, one entry")
+    assert(one[0].source == "/dev/root" && one[0].fstype == "ext3", "mountinfo: source and type after the dash")
+    assert(one[0].target == "/mnt/parent" && one[0].root == "/mnt1", "mountinfo: mount point and root")
+    assert(one[0].dev == "98:0", "mountinfo: the device")
+    let plain = info("30 1 0:55 / / rw,relatime - tmpfs tmpfs rw,size=24576k\n")
+    assert(plain.len == 1 && plain[0].target == "/" && plain[0].source == "tmpfs", "mountinfo: no optional fields")
+    let many = info("32 30 0:60 / /m/b rw,relatime shared:1 master:2 - tmpfs none rw\n")
+    assert(many.len == 1 && many[0].source == "none" && many[0].target == "/m/b", "mountinfo: two optional fields")
+    // The four escapes the kernel writes decode; any other backslash stays.
+    let esc = info(
+        "40 30 0:61 / /m/sp\\040ace rw - tmpfs tmpfs rw\n41 30 0:62 / /m/tab\\011x rw - tmpfs tmpfs rw\n"
+            + "42 30 0:63 / /m/nl\\012y rw - tmpfs tmpfs rw\n43 30 0:64 / /m/back\\134z rw - tmpfs tmpfs rw\n"
+            + "44 30 0:65 / /m/bad\\0escape rw - tmpfs tmpfs rw\n45 30 0:66 / /m/oct\\101 rw - tmpfs tmpfs rw\n",
+    )
+    assert(esc.len == 6, "mountinfo: six escaped lines")
+    assert(esc[0].target == "/m/sp ace", "mountinfo: \\040 is a space")
+    assert(esc[1].target == "/m/tab\tx", "mountinfo: \\011 is a tab")
+    assert(esc[2].target == "/m/nl\ny", "mountinfo: \\012 is a newline")
+    assert(esc[3].target == "/m/back\\z", "mountinfo: \\134 is a backslash")
+    assert(esc[4].target == "/m/bad\\0escape", "mountinfo: a short escape stays")
+    assert(esc[5].target == "/m/oct\\101", "mountinfo: another octal escape stays")
+    // Lines the format does not allow are skipped, the rest kept in order.
+    let mixed = info(
+        "30 1 0:55 / / rw - tmpfs tmpfs rw\n31 30 0:56 / /m/a rw,relatime tmpfs tmpfs rw\ngarbage\n\n"
+            + "32 30 0:57 / /m/b rw - tmpfs tmpfs rw",
+    )
+    assert(mixed.len == 2 && mixed[0].target == "/" && mixed[1].target == "/m/b", "mountinfo: skips lines without a dash")
+    assert(info("").len == 0, "mountinfo: an empty table")
+    var bad = false
+    let _ = dfcore.mountinfo([51 as byte, 32 as byte, 255 as byte]) else |_| {
+        bad = true
+        List[dfcore.Mount]()
+    }
+    assert(bad, "mountinfo: a name that is not UTF-8 is refused")
+
+    // macOS's mount lines: SOURCE on TARGET (TYPE, FLAG, ...).
+    let root = mac("/dev/disk3s1s1 on / (apfs, sealed, local, read-only, journaled)\n")
+    assert(root.len == 1 && root[0].source == "/dev/disk3s1s1" && root[0].target == "/", "mount: source and target")
+    assert(root[0].fstype == "apfs", "mount: the type is the first word in the parentheses")
+    assert(root[0].options.len == 4 && root[0].options[1] == "local", "mount: the flags after the type")
+    let auto = mac("map auto_home on /System/Volumes/Data/home (autofs, automounted, nobrowse)\n")
+    assert(auto.len == 1 && auto[0].source == "map auto_home", "mount: a source with a space")
+    let spaced = mac("/dev/disk5s1 on /Users/x/m/sp ace (hfs, local, nodev, read-only, mounted by someone)\n")
+    assert(spaced.len == 1 && spaced[0].target == "/Users/x/m/sp ace", "mount: a mount point with a space")
+    assert(spaced[0].options[3] == "mounted by someone", "mount: a flag with spaces")
+    let two = mac("/dev/disk3s1s1 on / (apfs, local)\ndevfs on /dev (devfs, local, nobrowse)\n")
+    assert(two.len == 2 && two[1].fstype == "devfs" && two[1].target == "/dev", "mount: two lines in order")
+    assert(mac("").len == 0, "mount: no output, no entries")
+    assert(refused("garbage\n"), "mount: refuses a line without ' on '")
+    assert(refused("a on b on /c (hfs, local)\n"), "mount: refuses two ' on '")
+    assert(refused("/dev/x on /y (hfs, local\n"), "mount: refuses a line without its ')'")
+    assert(refused("/dev/x on /y ()\n"), "mount: refuses an empty type")
+    let paren = mac("/dev/disk4s1 on /Volumes/Untitled (1) (msdos, local, nodev)\n")
+    assert(paren.len == 1 && paren[0].target == "/Volumes/Untitled (1)", "mount: the flags are the last parentheses")
+    assert(paren[0].fstype == "msdos", "mount: the type after a mount point holding ' ('")
+    assert(refused("/dev/x on /y (hfs, (local))\n"), "mount: refuses a parenthesis among the flags")
+    assert(refused("/dev/x on /y (hfs, local)\n\n/dev/z on /w (hfs, local)\n"), "mount: refuses an empty line")
+    assert(refused(" on /y (hfs)\n"), "mount: refuses an empty source")
+    assert(dfcore.first_unreadable("/dev/x on /y (hfs)\nbad\n") == 2, "mount: names the unreadable line")
+    assert(dfcore.first_unreadable("/dev/x on /y (hfs)\n") == 0, "mount: no unreadable line")
+
+    // Dummies are hidden without -a; ramfs and cgroup2 only for having no blocks.
+    for t in ["proc", "sysfs", "devpts", "mqueue", "autofs", "debugfs", "fusectl", "rpc_pipefs", "devfs"] {
+        assert(dfcore.is_dummy(t), "dummy: {t}")
+    }
+    for t in ["tmpfs", "ext4", "ramfs", "cgroup2", "apfs", "hfs", "msdos", "overlay"] {
+        assert(!dfcore.is_dummy(t), "not a dummy: {t}")
+    }
+    // Remote for -l.
+    assert(dfcore.is_remote("srv:/x", "nfs4"), "remote: a source with a colon")
+    assert(dfcore.is_remote("host:/weird", "ext4"), "remote: a colon whatever the type")
+    assert(dfcore.is_remote("//srv/share", "cifs"), "remote: a // source on cifs")
+    assert(dfcore.is_remote("//srv/share", "smb3"), "remote: a // source on smb3")
+    assert(dfcore.is_remote("//srv/share", "smbfs"), "remote: a // source on smbfs")
+    assert(!dfcore.is_remote("//srv/share", "tmpfs"), "local: a // source on tmpfs")
+    for t in ["afs", "ncpfs", "gfs2", "ocfs2"] {
+        assert(dfcore.is_remote("src", t), "remote: the type {t}")
+    }
+    assert(!dfcore.is_remote("/dev/sda1", "ext4"), "local: a device")
+    assert(!dfcore.is_remote("tmpfs", "tmpfs"), "local: tmpfs")
+
+    // An operand's entry: the longest mount point that is a prefix of it
+    // by whole names, the last of equals (the mount on top).
+    let at = ["/", "/m/a", "/m/ab", "/m/a/b", "/m/o", "/m/o"]
+    assert(dfcore.longest_prefix(at, "/m/a/f") == 1, "prefix: inside a mount")
+    assert(dfcore.longest_prefix(at, "/m/ab/x") == 2, "prefix: by whole names")
+    assert(dfcore.longest_prefix(at, "/m/a/b") == 3, "prefix: the mount point itself")
+    assert(dfcore.longest_prefix(at, "/m") == 0, "prefix: the root")
+    assert(dfcore.longest_prefix(at, "/") == 0, "prefix: the root itself")
+    assert(dfcore.longest_prefix(at, "/m/o/x") == 5, "prefix: the last of an over-mount")
+    assert(dfcore.longest_prefix(["/m"], "/x") == -1, "prefix: none")
+
+    // Use%: the ceiling of 100 used / (used + available), `-` with neither.
+    assert(dfcore.pcent(0, 0) == "-", "pcent: nothing")
+    assert(dfcore.pcent(4, 8) == "34%", "pcent: 4 of 12 rounds up")
+    assert(dfcore.pcent(4, 1024) == "1%", "pcent: 4 of 1028 rounds up to 1")
+    assert(dfcore.pcent(0, 10) == "0%", "pcent: none used")
+    assert(dfcore.pcent(10, 0) == "100%", "pcent: full")
+    assert(dfcore.pcent(1, 3) == "25%", "pcent: exact")
+    assert(dfcore.pcent(1, 999999) == "1%", "pcent: a millionth")
+    assert(dfcore.pcent(9223372036854775806, 1) == "100%", "pcent: one short of the largest")
+    assert(dfcore.pcent(1, 9223372036854775806) == "1%", "pcent: one of the largest")
+    assert(dfcore.pcent(4611686018427387903, 4611686018427387904) == "50%", "pcent: half of the largest")
+    assert(dfcore.pcent(4611686018427387904, 4611686018427387904) == "50%", "pcent: past the largest sum")
+
+    // Names print raw but for control bytes, which print '?'.
+    assert(dfcore.printable("/m/tab\there") == "/m/tab?here", "printable: a tab")
+    assert(dfcore.printable("/m/nl\nhere") == "/m/nl?here", "printable: a newline")
+    assert(dfcore.printable("/m/ctl\u{1}a\u{7f}") == "/m/ctl?a?", "printable: other control bytes")
+    assert(dfcore.printable("/m/sp ace\\x-\u{e9}") == "/m/sp ace\\x-\u{e9}", "printable: the rest as it is")
+
+    // Columns: one space between, minimum widths, numbers right, names
+    // left, and the last column never padded.
+    let header = ["Filesystem", "1K-blocks", "Used", "Available", "Use%", "Mounted on"]
+    let right = [false, true, true, true, true, false]
+    let least = [14, 0, 5, 5, 4, 0]
+    assert(
+        lines([header, ["/dev/disk5s1", "4056", "248", "3808", "7%", "/x"]], right, least)
+            == "Filesystem     1K-blocks  Used Available Use% Mounted on\n"
+            + "/dev/disk5s1        4056   248      3808   7% /x",
+        "columns: the default listing",
+    )
+    assert(
+        lines([["Filesystem", "Type", "Mounted on"], ["/dev/disk5s1", "hfs", "/x"]], [false, false, false], [14, 0, 0])
+            == "Filesystem     Type Mounted on\n/dev/disk5s1   hfs  /x",
+        "columns: a name column pads on the right",
+    )
+    assert(
+        lines([["Size"], ["4.0M"], ["12K"]], [true], [0]) == "Size\n4.0M\n 12K",
+        "columns: a number column alone",
+    )
+    assert(
+        lines([["Filesystem"], ["a-forty-byte-long-source-name-for-widths"]], [false], [14])
+            == "Filesystem\na-forty-byte-long-source-name-for-widths",
+        "columns: a wide source, the last column",
+    )
+    assert(dfcore.minimum_width("source") == 14, "width: source 14")
+    for f in ["used", "avail", "iused", "iavail", "ipcent"] {
+        assert(dfcore.minimum_width(f) == 5, "width: {f} 5")
+    }
+    assert(dfcore.minimum_width("pcent") == 4, "width: pcent 4")
+    for f in ["fstype", "itotal", "size", "file", "target"] {
+        assert(dfcore.minimum_width(f) == 0, "width: {f} none")
+    }
+    for f in ["source", "fstype", "file", "target"] {
+        assert(!dfcore.right_aligned(f), "left: {f}")
+    }
+    for f in ["itotal", "iused", "iavail", "ipcent", "size", "used", "avail", "pcent"] {
+        assert(dfcore.right_aligned(f), "right: {f}")
+    }
+}
