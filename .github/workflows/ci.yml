@@ -277,6 +277,20 @@ jobs:
       - name: the differential suite against the oracle of record
         run: tools/difftest
 
+      # df's figures move under every writer on a live host, so its rows
+      # that print figures run where nothing else writes: on linux each
+      # layout's mount table is one a privileged container made (docker,
+      # ubuntu:24.04, no network), and on macOS the cases run on read-only
+      # disk images in a scratch directory. The selftest goes first: GNU's
+      # df on every side, with planted differences it must see.
+      - name: df where its figures cannot move (dftest)
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "$RUNNER_OS" = macOS ]; then engine=none; else engine=docker; fi
+          tools/dftest-selftest --engine "$engine"
+          tools/dftest --engine "$engine"
+
       # bu35. Only this container's ptys and login database are changed;
       # complete termios state is compared, not merely successful exits.
       - name: Identity and terminal state in a disposable container (bu35)
