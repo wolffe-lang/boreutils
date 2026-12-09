@@ -52,12 +52,15 @@ Case file (tests/df/cases.toml):
   ours_args = ["-h"]              # selftest only: given to ours alone
 
 usage: tools/dftest [--engine docker|podman|none] [--image IMAGE]
-                    [--gnu DIR] [--bin DIR] [--cases FILE]
+                    [--gnu DIR] [--bin DIR] [--cases FILE] [--run-arg ARG]...
                     [--gnu-as-ours] [NAME-SUBSTRING...]
 
 --bin DIR holds DIR/release/df and DIR/dev/df (static on Linux); without
-it both tiers are built. --gnu-as-ours runs GNU's df as ours too: the
-selftest's way to prove the harness, whatever ours does.
+it both tiers are built. --run-arg gives the engine's `run` one more
+argument for each layout's container (a memory limit, say). On Linux
+GNU's df is checked for the oracle's version inside the image it runs
+in. --gnu-as-ours runs GNU's df as ours too: the selftest's way to prove
+the harness, whatever ours does.
 
 Exit status: 0 every case passed, 1 a case failed, 2 the harness could
 not run (no engine, no program, a malformed case file, a layout that did
@@ -167,7 +170,7 @@ cd / || fail cd
 if [ "$PROC" != real ]; then
     /usr/bin/umount /proc || fail "umount proc"
 fi
-echo BU40-READY
+echo DFTEST-READY
 exec /bin/sleep infinity
 '''
 
@@ -203,7 +206,7 @@ def setup_script(name, layout):
     return "\n".join(lines) + "\n"
 
 
-def run_linux(engine, image, layouts, cases, paths, only):
+def run_linux(engine, image, layouts, cases, paths, only, oracle, run_args):
     scratch = tempfile.mkdtemp(prefix="bore-dftest.")
     tag = f"bore-dftest:{os.getpid()}"
     failed = passed = skipped = 0
@@ -218,9 +221,15 @@ def run_linux(engine, image, layouts, cases, paths, only):
                 fh.write(setup_script(name, layout))
         with open(os.path.join(ctx, "Dockerfile"), "w") as fh:
             fh.write(f"FROM {image}\nCOPY t /t\nRUN chmod -R a+rX /t && chmod a+x /t/bin/*/df\n")
-        built = subprocess.run([engine, "build", "-q", "-t", tag, ctx], capture_output=True, text=True)
+        built = subprocess.run([engine, "build", "-q", "--network", "none", "-t", tag, ctx],
+                               capture_output=True, text=True)
         if built.returncode != 0:
             die(f"{engine} build failed: {built.stderr.strip()[-800:]}")
+        said = subprocess.run([engine, "run", "--rm", "--network", "none", tag, "/t/bin/gnu/df", "--version"],
+                              capture_output=True, text=True)
+        first = (said.stdout.splitlines() or [""])[0]
+        if first != f"df (GNU coreutils) {oracle}":
+            die(f"the df given as GNU's is not coreutils {oracle}'s in the image: {first!r} {said.stderr.strip()[-300:]!r}")
         print(f"dftest: {engine}, image {image}, one privileged container a layout, no network")
         order = []
         for c in cases:
@@ -231,8 +240,8 @@ def run_linux(engine, image, layouts, cases, paths, only):
             if not mine:
                 continue
             box = f"bore-dftest-{os.getpid()}-{lname}"
-            started = subprocess.run([engine, "run", "-d", "--rm", "--privileged", "--network", "none",
-                                      "--name", box, tag, "bash", f"/t/layout/{lname}.sh"],
+            started = subprocess.run([engine, "run", "-d", "--privileged", "--network", "none"] + run_args +
+                                     ["--name", box, tag, "bash", f"/t/layout/{lname}.sh"],
                                      capture_output=True, text=True)
             if started.returncode != 0:
                 die(f"layout {lname}: {engine} run failed: {started.stderr.strip()[-400:]}")
@@ -240,8 +249,8 @@ def run_linux(engine, image, layouts, cases, paths, only):
                 ready, logs = False, ""
                 for _ in range(300):
                     logs = subprocess.run([engine, "logs", box], capture_output=True, text=True).stdout
-                    if "BU40-READY" in logs or "SETUP-FAILED" in logs:
-                        ready = "BU40-READY" in logs
+                    if "DFTEST-READY" in logs or "SETUP-FAILED" in logs:
+                        ready = "DFTEST-READY" in logs
                         break
                     time.sleep(0.2)
                 if not ready:
@@ -324,7 +333,7 @@ def run_darwin(layouts, cases, paths, only):
                         fh.write(b"\0" * int(size_bytes))
                 dmg = os.path.join(scratch, lname, img, "image.dmg")
                 made = subprocess.run(["hdiutil", "create", "-quiet", "-size", size, "-fs", fs,
-                                       "-volname", f"bu40{img}", "-srcfolder", src, "-ov", dmg],
+                                       "-volname", f"dftest{img}", "-srcfolder", src, "-ov", dmg],
                                       capture_output=True, text=True)
                 if made.returncode != 0:
                     die(f"layout {lname}: hdiutil create {img}: {made.stderr.strip()}")
@@ -377,9 +386,10 @@ def main(argv):
     cases_path = os.path.join(ROOT, "tests", "df", "cases.toml")
     gnu_as_ours = False
     only = []
+    run_args = []
     while argv:
         a = argv.pop(0)
-        if a in ("--engine", "--image", "--bin", "--gnu", "--cases"):
+        if a in ("--engine", "--image", "--bin", "--gnu", "--cases", "--run-arg"):
             if not argv:
                 die(f"{a} needs a value")
             v = argv.pop(0)
@@ -391,6 +401,8 @@ def main(argv):
                 bindir = os.path.abspath(v)
             elif a == "--gnu":
                 gnudir = os.path.abspath(v)
+            elif a == "--run-arg":
+                run_args.append(v)
             else:
                 cases_path = v
         elif a == "--gnu-as-ours":
@@ -414,10 +426,13 @@ def main(argv):
     gnu = os.path.join(gnudir, "df")
     with open(os.path.join(ROOT, "gnu-oracle.toml"), "rb") as fh:
         oracle = str(tomllib.load(fh)["oracle"]["version"])
-    said = subprocess.run([gnu, "--version"], capture_output=True, text=True) if os.access(gnu, os.X_OK) else None
-    first = (said.stdout.splitlines() or [""])[0] if said else ""
-    if first != f"df (GNU coreutils) {oracle}":
-        die(f"the df given as GNU's is not coreutils {oracle}'s: {gnu}: {first!r}")
+    if not os.access(gnu, os.X_OK):
+        die(f"no GNU df at {gnu} (run tools/fetch-oracle)")
+    if not boxed:
+        said = subprocess.run([gnu, "--version"], capture_output=True, text=True)
+        first = (said.stdout.splitlines() or [""])[0]
+        if first != f"df (GNU coreutils) {oracle}":
+            die(f"the df given as GNU's is not coreutils {oracle}'s: {gnu}: {first!r}")
     with open(cases_path, "rb") as fh:
         doc = tomllib.load(fh)
     layouts = doc.get("layout", {})
@@ -455,7 +470,7 @@ def main(argv):
                 die(f"no program at {paths[tier]}")
     try:
         if boxed:
-            passed, failed, skipped = run_linux(engine, image, layouts, mine, paths, only)
+            passed, failed, skipped = run_linux(engine, image, layouts, mine, paths, only, oracle, run_args)
         else:
             passed, failed, skipped = run_darwin(layouts, mine, paths, only)
     finally:
