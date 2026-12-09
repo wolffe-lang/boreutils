@@ -1,0 +1,49 @@
+# tools/dftest-selftest's plants. Run with --gnu-as-ours, every side is
+# GNU's df, so a case can differ only where `ours_args` makes it: each
+# plant gives ours an option GNU's side was not given, and the control
+# gives none. On Linux the cases run in a container layout of their own;
+# on macOS on one read-only image.
+
+[layout.self]
+ops = [
+    ["mount", "tmpfs", "tmpfs", "/m/a", "size=1m,nr_inodes=64"],
+    ["file", "/m/a/f", "4096"],
+]
+
+[layout.selfimage]
+images = [["hfs", "HFS+", "4m"]]
+files = { "a.txt" = 6 }
+
+[[case]]
+name = "control: the same df on both sides"
+layout = "self"
+args = ["/m/a"]
+
+[[case]]
+name = "plant: ours prints a different unit"
+layout = "self"
+args = ["/m/a"]
+ours_args = ["-h"]
+
+[[case]]
+name = "plant: ours refuses an option"
+layout = "self"
+args = ["/m/a"]
+ours_args = ["--no-such-option"]
+
+[[case]]
+name = "control: the image on both sides"
+layout = "selfimage"
+args = ["{img:hfs}"]
+
+[[case]]
+name = "plant: ours prints the image in another unit"
+layout = "selfimage"
+args = ["{img:hfs}"]
+ours_args = ["-h"]
+
+[[case]]
+name = "plant: ours refuses an option on the image"
+layout = "selfimage"
+args = ["{img:hfs}"]
+ours_args = ["--no-such-option"]
