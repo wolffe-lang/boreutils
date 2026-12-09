@@ -148,7 +148,7 @@ descriptor 0 and writes descriptor 1 directly, bu19.)
 
 ## `bore`, the utilities in one program (experimental)
 
-`tools/build` also builds `bore`, one program that carries 101 of the 107
+`tools/build` also builds `bore`, one program that carries 102 of the 108
 utilities and runs each by the name it is run under. A link named after a
 utility is that utility, given the arguments its own program would be
 given; `bore NAME ARG...` runs NAME on the ARGs:
@@ -426,12 +426,18 @@ read failures, short records, EBCDIC compositions, overwrite pass shapes,
 random sources and dynamic/static/wolf buffering witnesses. Run it only in a
 throwaway Ubuntu container, with both tiers built.
 
-`df` is **blocked**, not shipped: wolf 0.2.36 has no `statfs`/`statvfs`
-record (wolf-lang#686), despite PAX implementing those Linux calls. The
-compiler witness is `tests/gaps/bu34/statvfs/main.lu`; a blocked PAX row for
-its ext2 `/dev/vda2` root and tmpfs `/tmp` is drafted in
-`tests/gaps/bu34/pax-df.toml`, not run here. `chroot` likewise refuses its
-central operation, because `os_chroot` does not exist. `nice` reads Linux
+`df` reads its figures through wolf-std's `fs.statfs` (wolf 0.2.43). wolf has
+no call that lists the mounted file systems, so the table is
+`/proc/self/mountinfo` on Linux and PAX, and on macOS the lines
+`/sbin/mount` prints, read strictly: a line that does not read as `SOURCE on
+TARGET (TYPE, ...)` refuses the whole table, by name and line, rather than
+be guessed at. A name in the table that is not UTF-8 refuses it too
+(wolf-lang#687). `--sync` is accepted and reads the figures as they stand:
+wolf has no `sync(2)`. `tools/dftest` holds it to GNU 9.11 where the
+figures cannot move: on Linux each case's mount table is one a privileged
+container made, and on macOS the cases run on read-only disk images.
+`chroot` refuses its central operation, because `os_chroot` does not exist.
+`nice` reads Linux
 niceness from `/proc/self/stat` and can execute an explicit `-n 0`; other
 adjustments refuse rather than silently executing unchanged. `stdbuf`
 requires an explicit `BORE_STDBUF_AWARE=1` opt-in from children honoring
@@ -1518,7 +1524,7 @@ new security-sensitive designs.
 | `factor` | every unsigned 64-bit input, sorted factors and exponents; larger integers refused (wolf-std#100) | not benched |
 | `basenc` | eight encodings, decoding, garbage handling and wrapping; `--base58` refused | not benched |
 | `uname` | raw Linux kernel fields via procfs, canonical field order; raw macOS fields refused (#907) | not benched |
-| `df` | blocked by wolf-lang#686; compiler witness and proposed PAX row retained | — |
+| `df` | the listing and FILE operands, every option of the manual, the four environment variables; the mount table from mountinfo or macOS's `mount` output, read strictly; `--sync` reads without a sync | not benched |
 | `du` | allocation/apparent/inode traversal; named files0/time-format limits | not benched |
 | `dd` | bounded block copies, conversions, EIO recovery and signal reports; named open limits | not benched |
 | `install` | modes, owners, parents, compare and backups; strip/SELinux/debug refused | not benched |
@@ -1793,8 +1799,7 @@ evidence, with an upstream issue where one is already filed.
 **How much of GNU coreutils this is.** The full GNU coreutils 9.11 Linux
 program set, including optional and SELinux commands, is **104 utility
 units** when the four SHA-2 sums count as one and `[` folds into `test`.
-boreutils has **107 command binaries, representing 103 of 104 units**;
-**`df` is the exact remainder**, blocked on wolf-lang#686 (boreutils#52).
+boreutils has **108 command binaries, representing all 104 units**.
 `chcon` and `runcon` are counted as reached only as the explicitly
 SELinux-disabled, field-only paths described above, never as GNU 9.11
 parity. A current label can still exist under AppArmor: runcon reads the
@@ -1803,9 +1808,9 @@ a failed read produces the current-context error. `chroot`, priority-changing `n
 still lack their central operation; source coverage does not imply full
 behavior coverage.
 
-Erratum: the earlier 103-unit denominator was off by one; 107 source
-binaries minus three SHA-2 duplicates and one bracket give 103 reached
-units, and the missing `df` makes the denominator 104.
+Erratum: an earlier 103-unit denominator was off by one; the full set is
+104 units, and 108 source binaries minus three SHA-2 duplicates and one
+bracket give all 104.
 
 Existing issues carry witnesses; newly measured gaps below are listed for
 upstream. The seek/standard-descriptor surfaces (wolf-lang#426/#424)
@@ -1882,7 +1887,8 @@ shipped in 0.2.22 and are used by `tail`, `head` and `wc`.
   `IO Block:`, and `shred`'s default block rounding.
 - **#685**, no extended attribute: the `+` and `.` `ls -l` prints after
   a mode, `ls -Z`, `stat %C`; `getfacl`, `cp -a`'s attributes beyond.
-- **#686**, no file-system record: `stat -f`, `df`.
+- **#686** (closed, wolf 0.2.43): the file-system record. `df` reads it;
+  `stat -f` does not yet.
 - **#687**, a name that is not UTF-8 is listable and nothing else: `ls`
   reports and skips it, and so do `rm -r` and `cp -r` (bu21) — its
   directory then stays, and the status is 1. As an OPERAND it never
