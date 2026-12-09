@@ -1,8 +1,17 @@
 //! df's table and its figures, with no host call, so that each rule is a
-//! unit row (src/df_test.lu). Not written yet: every function answers
-//! nothing, so that each row is seen red by its own name first.
+//! unit row (src/df_test.lu): the mount table's two spellings, which file
+//! systems are dummies and which remote, the operand's mount point, Use%,
+//! the names as printed, and the columns.
+//!
+//! References consulted: proc_pid_mountinfo(5) for /proc/self/mountinfo;
+//! macOS mount(8) for the lines `mount` prints; GNU coreutils 9.11's
+//! manual ("df invocation") and black-box runs of GNU 9.11's df on Linux
+//! and macOS for every rule here. Never GNU source.
 
-/// One mounted file system as the table lists it.
+/// One mounted file system as the table lists it. `root` and `dev`
+/// (`MAJOR:MINOR`) are mountinfo's; macOS's lines have neither, so they
+/// are `/` and empty there. `options` are mountinfo's per-mount options,
+/// or the flags after the type in a macOS line (`local`, `read-only`).
 pub struct Mount {
     source: str,
     target: str,
@@ -12,61 +21,383 @@ pub struct Mount {
     options: List[str],
 }
 
-/// The entries of /proc/self/mountinfo's TEXT.
-pub fn mountinfo(text: List[byte]) -> List[Mount] ! {utf8} {
-    if text.len < 0 { return utf8 }
-    List[Mount]()
-}
-
-/// The entries of macOS's `mount` output TEXT.
-pub fn mount_lines(text: str) -> List[Mount] ! {unreadable} {
-    if text.len < 0 { return unreadable }
-    List[Mount]()
-}
-
-/// The first line of TEXT that `mount_lines` cannot read, from 1; 0 for none.
-pub fn first_unreadable(text: str) -> int {
-    text.len * 0 - 1
-}
-
-/// Whether FSTYPE is a dummy.
-pub fn is_dummy(fstype: str) -> bool {
-    fstype == "\n"
-}
-
-/// Whether SOURCE on FSTYPE is remote.
-pub fn is_remote(source: str, fstype: str) -> bool {
-    source == fstype && source == "\n"
-}
-
-/// The index of the entry whose mount point holds PATH.
-pub fn longest_prefix(targets: List[str], path: str) -> int {
-    targets.len * 0 - path.len - 2
-}
-
-/// Use%.
-pub fn pcent(used: int, avail: int) -> str {
-    "{used + avail}?"
-}
-
-/// NAME as df prints it.
-pub fn printable(name: str) -> str {
-    name + "?"
-}
-
-/// ROWS as lines.
-pub fn columns(rows: List[List[str]], right: List[bool], minimum: List[int]) -> List[str] {
-    var out = List[str]()
-    if rows.len + right.len + minimum.len < 0 { (mut out).push("") }
+fn split_bytes(text: List[byte], sep: int) -> List[List[byte]] {
+    var out = List[List[byte]]()
+    var cur = List[byte]()
+    for b in text {
+        if b as int == sep {
+            (mut out).push(copy cur)
+            cur = List[byte]()
+        } else {
+            (mut cur).push(b)
+        }
+    }
+    (mut out).push(copy cur)
     out
 }
 
-/// A field's least width.
-pub fn minimum_width(field: str) -> int {
-    field.len * 0 - 1
+/// A mountinfo field with the kernel's four escapes decoded: `\040`
+/// space, `\011` tab, `\012` newline, `\134` backslash. Any other
+/// backslash stays as it is (measured: `\0escape` and `\101` print so).
+fn unescape(field: List[byte]) -> List[byte] {
+    var out = List[byte]()
+    var i = 0
+    while i < field.len {
+        var code = -1
+        if field[i] as int == 92 && i + 3 < field.len {
+            let a = field[i + 1] as int
+            let b = field[i + 2] as int
+            let c = field[i + 3] as int
+            if a == 48 && b == 52 && c == 48 {
+                code = 32
+            } else if a == 48 && b == 49 && c == 49 {
+                code = 9
+            } else if a == 48 && b == 49 && c == 50 {
+                code = 10
+            } else if a == 49 && b == 51 && c == 52 {
+                code = 92
+            }
+        }
+        if code >= 0 {
+            (mut out).push(code as byte)
+            i += 4
+        } else {
+            (mut out).push(field[i])
+            i += 1
+        }
+    }
+    out
 }
 
-/// Whether a field's cells align right.
+fn empty_mount() -> Mount {
+    Mount { source: "", target: "", fstype: "", root: "", dev: "", options: List[str]() }
+}
+
+/// One mountinfo line: `malformed` when it has no lone `-` field after
+/// its sixth, or no type and source after that.
+fn info_entry(line: List[byte]) -> Mount ! {malformed, utf8} {
+    let f = split_bytes(line, 32)
+    var dash = -1
+    var i = 6
+    while i < f.len {
+        if f[i].len == 1 && f[i][0] as int == 45 {
+            dash = i
+            break
+        }
+        i += 1
+    }
+    if dash < 0 || dash + 2 >= f.len {
+        return malformed
+    }
+    let dev = str_from_utf8(f[2]) else |_| {
+        return utf8
+    }
+    let root = str_from_utf8(unescape(f[3])) else |_| {
+        return utf8
+    }
+    let target = str_from_utf8(unescape(f[4])) else |_| {
+        return utf8
+    }
+    let opts = str_from_utf8(f[5]) else |_| {
+        return utf8
+    }
+    let fstype = str_from_utf8(unescape(f[dash + 1])) else |_| {
+        return utf8
+    }
+    let source = str_from_utf8(unescape(f[dash + 2])) else |_| {
+        return utf8
+    }
+    Mount { source: source, target: target, fstype: fstype, root: root, dev: dev, options: opts.split(",") }
+}
+
+/// The entries of `text`, /proc/self/mountinfo's bytes, in the table's
+/// order. A line is `ID PARENT MAJOR:MINOR ROOT TARGET OPTIONS
+/// [OPTIONAL...] - TYPE SOURCE SUPER-OPTIONS`; one without its lone `-`,
+/// or without a type and source after it, is skipped, as GNU's df skips
+/// it. `utf8` when a kept entry holds a name that is not UTF-8, which a
+/// `str` cannot (wolf-lang#687).
+pub fn mountinfo(text: List[byte]) -> List[Mount] ! {utf8} {
+    var out = List[Mount]()
+    for line in split_bytes(text, 10) {
+        var skipped = false
+        let m = info_entry(line) else |e| {
+            let refused = match e {
+                malformed => false,
+                utf8 => true,
+            }
+            if refused {
+                return utf8
+            }
+            skipped = true
+            empty_mount()
+        }
+        if !skipped {
+            (mut out).push(m)
+        }
+    }
+    out
+}
+
+/// One line of macOS's `mount`: `SOURCE on TARGET (TYPE, FLAG, ...)`.
+/// The flags are the last parentheses, which hold no parenthesis
+/// themselves, so a mount point may hold ` (`. ` on ` must appear once:
+/// a source or mount point holding it could be split two ways, and the
+/// line is refused rather than guessed.
+fn mac_entry(line: str) -> Mount ! {unreadable} {
+    if !line.ends_with(")") {
+        return unreadable
+    }
+    let open = line.rfind(" (") else |_| {
+        return unreadable
+    }
+    let inner = line[open + 2..line.len - 1]
+    if inner.contains("(") || inner.contains(")") {
+        return unreadable
+    }
+    let head = line[..open]
+    if head.count(" on ") != 1 {
+        return unreadable
+    }
+    let at = head.find(" on ") else |_| {
+        return unreadable
+    }
+    let source = head[..at]
+    let target = head[at + 4..]
+    if source.len == 0 || target.len == 0 {
+        return unreadable
+    }
+    let words = inner.split(", ")
+    if words.len == 0 || words[0].len == 0 {
+        return unreadable
+    }
+    var flags = List[str]()
+    var k = 1
+    while k < words.len {
+        if words[k].len == 0 {
+            return unreadable
+        }
+        (mut flags).push(copy words[k])
+        k += 1
+    }
+    Mount { source: copy source, target: copy target, fstype: copy words[0], root: "/", dev: "", options: flags }
+}
+
+/// The lines of `text` that hold entries: a final newline ends the last
+/// one, and an empty text holds none.
+fn mount_text_lines(text: str) -> List[str] {
+    let ls = text.split("\n")
+    var n = ls.len
+    if n > 0 && ls[n - 1] == "" {
+        n -= 1
+    }
+    var out = List[str]()
+    var i = 0
+    while i < n {
+        (mut out).push(copy ls[i])
+        i += 1
+    }
+    out
+}
+
+/// The entries of `text`, macOS's `mount` output, in its order (which is
+/// getmntinfo's, as GNU's df lists them). Any line that does not read as
+/// one entry refuses the whole table: `unreadable` (`first_unreadable`
+/// names it).
+pub fn mount_lines(text: str) -> List[Mount] ! {unreadable} {
+    var out = List[Mount]()
+    for line in mount_text_lines(text) {
+        let m = mac_entry(line) else |_| {
+            return unreadable
+        }
+        (mut out).push(m)
+    }
+    out
+}
+
+/// The first line of `text` that `mount_lines` cannot read, counted from
+/// 1; 0 when it reads them all.
+pub fn first_unreadable(text: str) -> int {
+    var n = 0
+    for line in mount_text_lines(text) {
+        n += 1
+        var bad = false
+        let _ = mac_entry(line) else |_| {
+            bad = true
+            empty_mount()
+        }
+        if bad {
+            return n
+        }
+    }
+    0
+}
+
+/// Whether a file system of type `fstype` is a dummy, hidden without
+/// `-a` whatever its figures (measured on Linux and macOS). A file system
+/// with no blocks is hidden as well, by its figures (ramfs, cgroup2).
+pub fn is_dummy(fstype: str) -> bool {
+    for t in ["autofs", "debugfs", "devfs", "devpts", "fusectl", "mqueue", "proc", "rpc_pipefs", "sysfs"] {
+        if fstype == t {
+            return true
+        }
+    }
+    false
+}
+
+/// Whether `source` on `fstype` is remote, dropped by `-l` (measured on
+/// Linux): a source holding `:`, a `//` source on cifs, smb3 or smbfs,
+/// and the types afs, ncpfs, gfs2 and ocfs2. macOS's `-l` reads the
+/// `local` flag instead.
+pub fn is_remote(source: str, fstype: str) -> bool {
+    if source.contains(":") {
+        return true
+    }
+    if source.starts_with("//") && (fstype == "cifs" || fstype == "smb3" || fstype == "smbfs") {
+        return true
+    }
+    fstype == "afs" || fstype == "ncpfs" || fstype == "gfs2" || fstype == "ocfs2"
+}
+
+fn covers(target: str, path: str) -> bool {
+    if target == "/" {
+        return path.starts_with("/")
+    }
+    path == target || path.starts_with(target + "/")
+}
+
+/// The index of the entry whose mount point is the longest one holding
+/// `path` (an absolute, resolved name), by whole names; the last of
+/// equals, which is the mount on top. -1 when none holds it.
+pub fn longest_prefix(targets: List[str], path: str) -> int {
+    var best = -1
+    var best_len = -1
+    var i = 0
+    while i < targets.len {
+        let t = targets[i]
+        if covers(t, path) && t.len >= best_len {
+            best = i
+            best_len = t.len
+        }
+        i += 1
+    }
+    best
+}
+
+struct Digit {
+    d: int,
+    rem: int,
+}
+
+/// The next decimal digit of `r / t` for 0 <= r < t: the quotient and
+/// remainder of 10 r by t, with no intermediate past t.
+fn tenfold(r: int, t: int) -> Digit {
+    var d = 0
+    var m = 0
+    for _ in 0..10 {
+        if m >= t - r {
+            m = m - (t - r)
+            d += 1
+        } else {
+            m = m + r
+        }
+    }
+    Digit { d: d, rem: m }
+}
+
+/// Use%: the ceiling of 100 used / (used + avail), computed on the counts
+/// themselves; `-` when both are 0 (measured: 4 of 12 is 34%, 4 of 1028
+/// is 1%). Exact for any counts whose sum fits; past that, both halve.
+pub fn pcent(used: int, avail: int) -> str {
+    if used >= 0 && avail > 9223372036854775807 - used {
+        return pcent(used / 2, avail / 2)
+    }
+    let t = used + avail
+    if t == 0 {
+        return "-"
+    }
+    if used >= t {
+        return "100%"
+    }
+    let a = tenfold(used, t)
+    let b = tenfold(a.rem, t)
+    let floor = a.d * 10 + b.d
+    "{floor + if b.rem > 0 then 1 else 0}%"
+}
+
+/// `name` as df prints it: each control byte (below 32, and 127) as `?`,
+/// everything else as it is (measured: a tab prints `?`; spaces,
+/// backslashes and UTF-8 print raw).
+pub fn printable(name: str) -> str {
+    var out = List[byte]()
+    for b in name.bytes() {
+        let c = b as int
+        if c < 32 || c == 127 {
+            (mut out).push(63 as byte)
+        } else {
+            (mut out).push(b)
+        }
+    }
+    str_from_utf8(out) else "?"
+}
+
+/// `rows` (the header first) as lines: one space between columns, each
+/// as wide as its widest cell and at least `minimum`; `right` columns
+/// pad on the left, the others on the right, except the last, which is
+/// never padded after.
+pub fn columns(rows: List[List[str]], right: List[bool], minimum: List[int]) -> List[str] {
+    var widths = List[int]()
+    let n = if rows.len > 0 then rows[0].len else 0
+    var c = 0
+    while c < n {
+        var w = if c < minimum.len then minimum[c] else 0
+        for r in rows {
+            if c < r.len && r[c].len > w {
+                w = r[c].len
+            }
+        }
+        (mut widths).push(w)
+        c += 1
+    }
+    var out = List[str]()
+    for r in rows {
+        var line = ""
+        var k = 0
+        while k < r.len {
+            if k > 0 {
+                line += " "
+            }
+            let cell = r[k]
+            let pad = if k < widths.len && widths[k] > cell.len then widths[k] - cell.len else 0
+            if k < right.len && right[k] {
+                line += " ".repeat(pad) + cell
+            } else if k == r.len - 1 {
+                line += cell
+            } else {
+                line += cell + " ".repeat(pad)
+            }
+            k += 1
+        }
+        (mut out).push(line)
+    }
+    out
+}
+
+/// A field's least width (measured): source 14; used, avail, iused,
+/// iavail and ipcent 5; pcent 4; none for the rest.
+pub fn minimum_width(field: str) -> int {
+    if field == "source" {
+        return 14
+    }
+    if field == "used" || field == "avail" || field == "iused" || field == "iavail" || field == "ipcent" {
+        return 5
+    }
+    if field == "pcent" {
+        return 4
+    }
+    0
+}
+
+/// Whether a field's cells align right: every number and percentage.
 pub fn right_aligned(field: str) -> bool {
-    field == "\n"
+    !(field == "source" || field == "fstype" || field == "file" || field == "target")
 }
