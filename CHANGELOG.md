@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- `du` and `ls` read a block size with GNU's whole grammar, through one parser they share. A leading `'` groups thousands; `human-readable` and `si` may be abbreviated; a unit alone (`K`, `MB`, `KiB`) is shown after each figure; a count may be octal (`010`) or hexadecimal (`0x10`); a size may be as large as 2^64 − 1. Spellings GNU refuses are now refused: `b`, `1b`, `R` and a size past the largest are no longer taken. A refusal names its kind as GNU's does: an invalid argument, an invalid suffix, or an argument too large. `du` takes its block size from the first of `DU_BLOCK_SIZE`, `BLOCK_SIZE` and `BLOCKSIZE` that is set, and an invalid one leaves the default.
+
 ## 0.1.1 — 2026-12-04
 
 - Correct the release gate so a planned skipped job cannot prevent the final verification from passing its tested commit to the release workflow.
