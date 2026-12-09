@@ -107,7 +107,14 @@ fn info_entry(line: List[byte]) -> Mount ! {malformed, utf8} {
     let source = str_from_utf8(unescape(f[dash + 2])) else |_| {
         return utf8
     }
-    Mount { source: source, target: target, fstype: fstype, root: root, dev: dev, options: opts.split(",") }
+    Mount {
+        source: source,
+        target: target,
+        fstype: fstype,
+        root: root,
+        dev: dev,
+        options: opts.split(","),
+    }
 }
 
 /// The entries of `text`, /proc/self/mountinfo's bytes, in the table's
@@ -179,7 +186,14 @@ fn mac_entry(line: str) -> Mount ! {unreadable} {
         (mut flags).push(copy words[k])
         k += 1
     }
-    Mount { source: copy source, target: copy target, fstype: copy words[0], root: "/", dev: "", options: flags }
+    Mount {
+        source: copy source,
+        target: copy target,
+        fstype: copy words[0],
+        root: "/",
+        dev: "",
+        options: flags,
+    }
 }
 
 /// The lines of `text` that hold entries: a final newline ends the last
@@ -236,7 +250,17 @@ pub fn first_unreadable(text: str) -> int {
 /// `-a` whatever its figures (measured on Linux and macOS). A file system
 /// with no blocks is hidden as well, by its figures (ramfs, cgroup2).
 pub fn is_dummy(fstype: str) -> bool {
-    for t in ["autofs", "debugfs", "devfs", "devpts", "fusectl", "mqueue", "proc", "rpc_pipefs", "sysfs"] {
+    for t in [
+        "autofs",
+        "debugfs",
+        "devfs",
+        "devpts",
+        "fusectl",
+        "mqueue",
+        "proc",
+        "rpc_pipefs",
+        "sysfs",
+    ] {
         if fstype == t {
             return true
         }
@@ -388,7 +412,11 @@ pub fn minimum_width(field: str) -> int {
     if field == "source" {
         return 14
     }
-    if field == "used" || field == "avail" || field == "iused" || field == "iavail" || field == "ipcent" {
+    if field == "used" ||
+        field == "avail" ||
+        field == "iused" ||
+        field == "iavail" ||
+        field == "ipcent" {
         return 5
     }
     if field == "pcent" {
