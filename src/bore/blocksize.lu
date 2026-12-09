@@ -79,7 +79,7 @@ fn halves_mul(hi: int, lo: int, m: int) -> Halves {
     Halves { hi: hi * m + l / half(), lo: l % half(), rem: 0 }
 }
 
-fn is_blank(c: int) -> bool {
+fn size_blank(c: int) -> bool {
     c == 32 || c >= 9 && c <= 13
 }
 
@@ -130,8 +130,17 @@ fn unit_letter(power: int, base: int) -> str {
     "KMGTPEZY"[power - 1..power]
 }
 
+/// Why a block size was refused: not a size at all, a size with a suffix
+/// GNU does not take, or one past the largest it holds. Each has its own
+/// message.
+pub error BlockSizeRefused = {invalid, bad_suffix, large}
+
+/// Why the environment named no block size: none of the variables is
+/// set, or the first that is set does not parse.
+pub error BlockSizeUnset = {unset, invalid}
+
 /// `text` as a block size, or why GNU refuses it.
-pub fn block_size(text: str) -> BlockSize ! {invalid, bad_suffix, large} {
+pub fn block_size(text: str) -> BlockSize ! BlockSizeRefused {
     var t = text
     var grouping = false
     if t.starts_with("'") {
@@ -146,7 +155,7 @@ pub fn block_size(text: str) -> BlockSize ! {invalid, bad_suffix, large} {
     }
     let bs = t.bytes()
     var i = 0
-    while i < bs.len && is_blank(bs[i] as int) {
+    while i < bs.len && size_blank(bs[i] as int) {
         i += 1
     }
     if i < bs.len && bs[i] as int == 45 {
@@ -260,7 +269,7 @@ pub fn block_size_complaint(text: str, opt: str) -> str {
 /// set decides. `unset` when none is; `invalid` when the first set one
 /// does not parse, which leaves the caller's default (measured: an
 /// invalid `DF_BLOCK_SIZE` hides a valid `BLOCK_SIZE`).
-pub fn block_size_env(names: List[str]) -> BlockSize ! {unset, invalid} {
+pub fn block_size_env(names: List[str]) -> BlockSize ! BlockSizeUnset {
     for n in names {
         if !env.has(n) {
             continue
