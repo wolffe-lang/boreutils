@@ -140,6 +140,14 @@ fn sized(text: str) -> int ! {invalid} {
     v
 }
 
+/// A block size from `-B` or the environment: its unit, its human scale,
+/// and the unit shown after each figure when it was named alone.
+fn take_block(mut c: Config, b: bore.BlockSize) {
+    c.block = if b.human != 0 then 1024 else b.unit
+    c.human = b.human
+    c.unit = b.suffix
+}
+
 fn time_text(c: Config, secs: int, nanos: int) -> str {
     let civil = bore.civil_in(bore.zone(), secs)
     let date = bore.date_text(civil)
@@ -333,12 +341,16 @@ pub fn main(args: List[str]) -> int {
         style: env_get("TIME_STYLE") else "long-iso",
         excludes: List[str](),
     }
-    let blockenv = env_get("DU_BLOCK_SIZE") else (
-        env_get("BLOCK_SIZE") else (env_get("BLOCKSIZE") else "")
-    )
-    if blockenv.len > 0 {
-        c.block = sized(blockenv) else 1024
-    } else if (env_get("POSIXLY_CORRECT") else "").len > 0 {
+    var none_set = false
+    let fromenv = bore.block_size_env(["DU_BLOCK_SIZE", "BLOCK_SIZE", "BLOCKSIZE"]) else |e| {
+        none_set = match e {
+            unset => true,
+            invalid => false,
+        }
+        bore.block_bytes(1024)
+    }
+    take_block(mut c, fromenv)
+    if none_set && (env_get("POSIXLY_CORRECT") else "").len > 0 {
         c.block = 512
     }
     var total = false, summary = false
@@ -393,22 +405,17 @@ pub fn main(args: List[str]) -> int {
                 return 1
             }
         }
-        if k == "block-size" || k == "threshold" {
-            let n = sized(v) else |_| {
-                bore.warn(
-                    "du",
-                    "invalid {if k == "threshold" then "threshold" else "--block-size argument"} {bore.quote_always(v)}",
-                )
+        if k == "block-size" {
+            let b = bore.block_size(v) else |_| {
+                bore.warn("du", bore.block_size_complaint(v, if p.short[i] then "-B" else "--block-size"))
                 return 1
             }
-            if k == "threshold" {
-                c.threshold = n
-            } else {
-                if n <= 0 { bore.warn("du", "invalid block size"); return 1 }
-                c.block = n
-                c.human = 0
-                c.unit = ""
-                if v.len > 0 && v.bytes()[0] as int >= 65 { c.unit = if v == "KB" then "kB" else v }
+            take_block(mut c, b)
+        }
+        if k == "threshold" {
+            c.threshold = sized(v) else |_| {
+                bore.warn("du", "invalid threshold {bore.quote_always(v)}")
+                return 1
             }
         }
         if k == "exclude" { (mut c.excludes).push(v) }
