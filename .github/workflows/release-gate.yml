@@ -143,6 +143,14 @@ jobs:
       - name: the differential suite against the oracle of record
         run: tools/difftest
 
+      - name: df where its figures cannot move (dftest)
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "$RUNNER_OS" = macOS ]; then engine=none; else engine=docker; fi
+          tools/dftest-selftest --engine "$engine"
+          tools/dftest --engine "$engine"
+
       - name: Identity and terminal state in a disposable container (bu35)
         if: runner.os == 'Linux'
         shell: bash
