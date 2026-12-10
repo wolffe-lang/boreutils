@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- `du` and `ls` read a block size with GNU's whole grammar, through one parser they share. A leading `'` groups thousands; `human-readable` and `si` may be abbreviated; a unit alone (`K`, `MB`, `KiB`) is shown after each figure; a count may be octal (`010`) or hexadecimal (`0x10`); a size may be as large as 2^64 − 1. Spellings GNU refuses are now refused: `b`, `1b`, `R` and a size past the largest are no longer taken. A refusal names its kind as GNU's does: an invalid argument, an invalid suffix, or an argument too large. `du` takes its block size from the first of `DU_BLOCK_SIZE`, `BLOCK_SIZE` and `BLOCKSIZE` that is set, and an invalid one leaves the default.
+- `du` and `ls` read a block size with GNU's whole grammar, through one parser they share. A leading `'` groups thousands; `human-readable` and `si` may be abbreviated; a unit alone (`K`, `MB`, `KiB`) is shown after each figure; a count may be octal (`010`) or hexadecimal (`0x10`); a size may be as large as 2^64 − 1. Spellings GNU refuses are now refused: `b`, `1b`, `R` and a size past the largest are no longer taken. A refusal names its kind as GNU's does: an invalid argument, an invalid suffix, or an argument too large. `du` takes its block size from the first of `DU_BLOCK_SIZE`, `BLOCK_SIZE` and `BLOCKSIZE` that is set, read as GNU reads one: bytes `-B` would refuse as a suffix are dropped (`2x` is 2), a size past the largest is the largest, and a value with no number and no unit leaves the default, which is 512 when `POSIXLY_CORRECT` is set at all.
 
 ## 0.1.1 — 2026-12-04
 
