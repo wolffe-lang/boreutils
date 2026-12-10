@@ -227,4 +227,67 @@ fn main() {
     assert(figure(0, "M") == "0M", "zero with a shown unit")
     assert(figure(5, "8E") == "1", "a huge unit")
     assert(figure(0, "8E") == "0", "zero, a huge unit")
+    variables()
+}
+
+fn variable(text: str) -> str {
+    let b = bore.block_size_variable(text) else |_| {
+        return "invalid"
+    }
+    "{bore.block_unit_text(b)}{b.suffix}"
+}
+
+fn variables() {
+    // As GNU 9.11's du and df read DU_BLOCK_SIZE, DF_BLOCK_SIZE,
+    // BLOCK_SIZE and BLOCKSIZE: bytes -B refuses as a suffix are dropped,
+    // keeping the number and the unit letter before them; a value past
+    // 2^64 - 1 is the largest; no number and no unit, or zero, is invalid.
+    for pair in [
+        "2x=2",
+        "4kx=4096",
+        "1Ki=1024",
+        "1KiX=1024",
+        "1KiBx=1024",
+        "1KBx=1000",
+        "1KDx=1000",
+        "1KBB=1000",
+        "3000x=3000",
+        "010x=8",
+        "1 k=1",
+        "4k =4096",
+        "1b=1",
+        "1e3=1",
+        "1p=1",
+        "p=1",
+        "Kx=1024",
+        "kBx=1000",
+        "MBx=1000000",
+        "'2x=2",
+        "1Z=18446744073709551615",
+        "1Zx=18446744073709551615",
+        "16E=18446744073709551615",
+        "18446744073709551616=18446744073709551615",
+        "18446744073709551615=18446744073709551615",
+        "K=1024K",
+        "kB=1000kB",
+        "2KB=2000",
+        "0x10=16",
+        "junk=invalid",
+        "=invalid",
+        "0=invalid",
+        "0k=invalid",
+        "-1=invalid",
+        "+x=invalid",
+        " k=invalid",
+        "b=invalid",
+        "'=invalid",
+        "humanx=invalid",
+    ] {
+        let at = pair.find("=") else 0
+        let got = variable(pair[0..at])
+        assert(got == pair[at + 1..], "variable {pair}: {got}")
+    }
+    // -B keeps its refusals.
+    assert(kind("2x") == "suffix", "-B 2x")
+    assert(kind("1Z") == "large", "-B 1Z")
 }
