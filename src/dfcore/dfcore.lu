@@ -283,13 +283,17 @@ pub fn is_dummy(fstype: str) -> bool {
 
 /// Whether `source` on `fstype` is remote, dropped by `-l` (measured on
 /// Linux): a source holding `:`, a `//` source on cifs, smb3 or smbfs,
-/// and the types afs, ncpfs, gfs2 and ocfs2. macOS's `-l` reads the
-/// `local` flag instead.
+/// and the types afs, ncpfs, gfs2, ocfs2 and autofs (an automount point
+/// goes under `-l`, systemd's `systemd-1` among them). macOS's `-l` reads
+/// the `local` flag instead.
 pub fn is_remote(source: str, fstype: str) -> bool {
     if source.contains(":") {
         return true
     }
     if source.starts_with("//") && (fstype == "cifs" || fstype == "smb3" || fstype == "smbfs") {
+        return true
+    }
+    if fstype == "autofs" {
         return true
     }
     fstype == "afs" || fstype == "ncpfs" || fstype == "gfs2" || fstype == "ocfs2"
