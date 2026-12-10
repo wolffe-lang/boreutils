@@ -8,14 +8,23 @@ rows that print figures run where nothing else writes:
     Its entrypoint, in the container's own mount namespace, makes a tmpfs
     of a stated size the root (pivot_root), copies the three sides in
     (GNU's df with its libraries, ours on both tiers, static), lays out
-    the layout's own mounts, files and links, mounts /proc (or leaves a
-    mount table the layout wrote in a plain /proc directory: `proc =
-    "fake"`), detaches the old root and sleeps. So the table every side
-    reads lists only what the layout made, and nothing writes while a
-    case runs: each side is run by `ENGINE exec`, which joins that
-    namespace, and its standard output, standard error and status are
-    read here. `--privileged` stays inside the container's own user
-    namespace under a rootless engine; nothing is mounted on the host.
+    the layout's own mounts, files and links, mounts /proc, detaches the
+    old root and sleeps. So the table every side reads lists only what
+    the layout made, and nothing writes while a case runs: each side is
+    run by `ENGINE exec`, which joins that namespace, and its standard
+    output, standard error and status are read here. `--privileged`
+    stays inside the container's own user namespace under a rootless
+    engine; nothing is mounted on the host.
+    A layout's own table (`proc = "fake"`: the mount table its ops write)
+    or none (`proc = "none"`) is kept in /dftest-table beside the real
+    /proc, which stays mounted: with /proc unmounted in the container no
+    side ran at all, each answered alike, and every such row passed
+    whatever df did. Each side of such a layout runs as `unshare
+    --mount` then /bin/sh, which binds /dftest-table over /proc in that
+    namespace alone and execs the side. Before its cases, every layout
+    is probed through the same path: GNU's df must name the oracle
+    there, and a side whose table could not be put in place is a
+    harness fault, never a row.
   - MACOS (`--engine none`): each layout's read-only disk images, made
     with hdiutil from a small tree and attached with `-readonly -nobrowse`
     at a scratch mount point, detached again however the run ends. A
@@ -35,7 +44,7 @@ Case file (tests/df/cases.toml):
     ["mount", TYPE, SOURCE, DIR, OPTIONS],   # OPTIONS may be ""
     ["bind", FROM, TO],      ["file", PATH, BYTES],  ["dir", PATH],
     ["fifo", PATH],          ["link", TARGET, PATH], ["mode", PATH, OCTAL],
-    ["mountinfo", LINE],     # a line of the fake /proc/self/mountinfo;
+    ["mountinfo", LINE],     # proc = "fake": a line of its /proc/self/mountinfo;
                              #   `{dev DIR}` is DIR's device (maj:min)
   ]
   [layout.NAME]              macOS: images = [[NAME, FS, SIZE], ...]
@@ -173,6 +182,8 @@ copy_prog /t/bin/dev/df /d/df
 copy_prog /bin/sleep /bin/sleep
 copy_prog /usr/bin/mount /usr/bin/mount
 copy_prog /usr/bin/umount /usr/bin/umount
+copy_prog /usr/bin/unshare /usr/bin/unshare
+copy_prog /bin/sh /bin/sh
 [ -f /etc/ld.so.cache ] && mkdir -p "$R/etc" && cp /etc/ld.so.cache "$R/etc/ld.so.cache"
 '''
 
@@ -181,17 +192,16 @@ pivot_root . old || fail pivot_root
 cd / || fail cd
 /usr/bin/mount -t proc proc /proc || fail "mount proc"
 /usr/bin/umount -l /old || fail "umount old"
-if [ "$PROC" != real ]; then
-    /usr/bin/umount /proc || fail "umount proc"
-fi
 echo DFTEST-READY
 exec /bin/sleep infinity
 '''
 
 
 def setup_script(name, layout):
-    lines = [f"ROOTOPTS={shlex.quote(layout.get('root', DEFAULT_ROOT))}",
-             f"PROC={shlex.quote(layout.get('proc', 'real'))}", SETUP_HEAD]
+    lines = [f"ROOTOPTS={shlex.quote(layout.get('root', DEFAULT_ROOT))}", SETUP_HEAD]
+    if layout.get("proc", "real") != "real":
+        # The layout's own table, or none: bound over /proc for each side alone (WRAP).
+        lines.append('mkdir -p "$R/dftest-table" || fail "dir /dftest-table"')
     fake = False
     for op in layout.get("ops", []):
         kind, a = op[0], op[1:]
@@ -213,11 +223,35 @@ def setup_script(name, layout):
             lines.append(f'chmod {q[1]} "$R"{q[0]} || fail mode {q[0]}')
         elif kind == "mountinfo":
             if not fake:
-                lines.append('mkdir -p "$R/proc/self" && : > "$R/proc/self/mountinfo"')
+                lines.append('mkdir -p "$R/dftest-table/self" && : > "$R/dftest-table/self/mountinfo"')
                 fake = True
-            lines.append(f'printf "%s\\n" {bash_line(a[0])} >> "$R/proc/self/mountinfo"')
+            lines.append(f'printf "%s\\n" {bash_line(a[0])} >> "$R/dftest-table/self/mountinfo"')
     lines.append(SETUP_TAIL)
     return "\n".join(lines) + "\n"
+
+
+# How a side of a layout with its own table (or none) runs: a mount
+# namespace of its own, the table bound over /proc there, then the side.
+# A bind that fails says TABLE_FAILED and exits 125: a harness fault.
+TABLE_FAILED = "DFTEST-TABLE-FAILED"
+WRAP = ["/usr/bin/unshare", "--mount", "--propagation", "private", "/bin/sh", "-c",
+        f'/usr/bin/mount --bind /dftest-table /proc || {{ echo "{TABLE_FAILED} $?" >&2; exit 125; }}; '
+        'exec "$0" "$@"']
+
+
+def side_cmd(engine, box, layout, c, side, args):
+    """The engine's command that runs SIDE of case C (or of a probe) in BOX."""
+    cmd = [engine, "exec", "-e", "LC_ALL=C"]
+    if c.get("user"):
+        cmd += ["--user", "1000:1000"]
+    if c.get("cwd"):
+        cmd += ["--workdir", c["cwd"]]
+    for k, v in sorted(c.get("env", {}).items()):
+        cmd += ["-e", f"{k}={v}"]
+    cmd.append(box)
+    if layout.get("proc", "real") != "real":
+        cmd += WRAP
+    return cmd + [SIDE_PATH[side]] + args
 
 
 def root_bytes(opts):
@@ -283,6 +317,19 @@ def run_linux(engine, image, layouts, cases, paths, only, oracle, run_args):
                     time.sleep(0.2)
                 if not ready:
                     die(f"layout {lname} did not come up: {logs.strip()[-600:]!r}")
+                # Every side must run here, by the path the cases take: GNU's
+                # df names the oracle, and no side's table fails to bind.
+                layout = layouts[lname]
+                for side in ("gnu", "release", "dev"):
+                    said = subprocess.run(side_cmd(engine, box, layout, {}, side, ["--version"]),
+                                          capture_output=True, timeout=60)
+                    first = (said.stdout.decode("utf-8", "replace").splitlines() or [""])[0]
+                    if side == "gnu" and first != f"df (GNU coreutils) {oracle}":
+                        die(f"layout {lname}: GNU's df does not run there: status {said.returncode}, "
+                            f"{first!r}, {said.stderr.decode('utf-8', 'replace').strip()[-400:]!r}")
+                    if TABLE_FAILED.encode() in said.stderr:
+                        die(f"layout {lname}: the {side} side's table was not put in place: "
+                            f"{said.stderr.decode('utf-8', 'replace').strip()[-400:]!r}")
                 for c in mine:
                     label = c["name"]
                     if c.get("skip"):
@@ -291,18 +338,14 @@ def run_linux(engine, image, layouts, cases, paths, only, oracle, run_args):
                         continue
                     got = {}
                     for side in ("gnu", "release", "dev"):
-                        cmd = [engine, "exec", "-e", "LC_ALL=C"]
-                        if c.get("user"):
-                            cmd += ["--user", "1000:1000"]
-                        if c.get("cwd"):
-                            cmd += ["--workdir", c["cwd"]]
-                        for k, v in sorted(c.get("env", {}).items()):
-                            cmd += ["-e", f"{k}={v}"]
                         args = list(c.get("args", []))
                         if side != "gnu":
                             args = list(c.get("ours_args", [])) + args
-                        cmd += [box, SIDE_PATH[side]] + args
-                        done = subprocess.run(cmd, capture_output=True, timeout=60)
+                        done = subprocess.run(side_cmd(engine, box, layouts[lname], c, side, args),
+                                              capture_output=True, timeout=60)
+                        if TABLE_FAILED.encode() in done.stderr:
+                            die(f"layout {lname}: {label}: the {side} side's table was not put in place: "
+                                f"{done.stderr.decode('utf-8', 'replace').strip()[-400:]!r}")
                         got[side] = (done.returncode, normalize(done.stdout, SIDE_PATH[side]),
                                      normalize(done.stderr, SIDE_PATH[side]))
                     failed_here = report(label, got)
@@ -497,6 +540,10 @@ def main(argv):
         for op in layout.get("ops", []):
             if not op or op[0] not in OPS or len(op) != OPS[op[0]] + 1:
                 die(f"layout {name!r}: a malformed op {op!r}")
+            if op[0] == "mountinfo" and layout.get("proc") != "fake":
+                die(f"layout {name!r}: a mountinfo op needs proc = \"fake\"")
+        if layout.get("proc", "real") not in ("real", "fake", "none"):
+            die(f"layout {name!r}: proc is real, fake or none, not {layout['proc']!r}")
     for c in cases:
         extra = set(c) - CASE_KEYS
         if "name" not in c or "layout" not in c or extra:
@@ -505,6 +552,8 @@ def main(argv):
             die(f"case {c['name']!r} names no layout {c['layout']!r}")
         if c["name"] in seen:
             die(f"duplicate case name {c['name']!r}")
+        if layouts[c["layout"]].get("proc", "real") != "real" and (c.get("user") or c.get("cwd")):
+            die(f"case {c['name']!r}: user and cwd need a layout on the real /proc")
         seen.add(c["name"])
     mine = [c for c in cases if ("images" in layouts[c["layout"]]) == (not boxed)]
     print(f"dftest: gnu = GNU coreutils {oracle} ({gnudir}); {len(mine)} cases for {host}")
