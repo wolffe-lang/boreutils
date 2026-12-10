@@ -84,6 +84,11 @@ import tomllib
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TIERS = (("release", ["--release"]), ("dev", []))
+# Under --gnu-as-ours on Linux, each of our two sides is GNU's df with this
+# many bytes after it (an ELF runs the same with bytes past its segments), so
+# a layout's root must hold programs the size of our static builds (about 17
+# MiB each on linux x86-64 at wolf 0.2.43) as it must for a real run.
+STATIC_SIDE_BYTES = 20 * 1024 * 1024
 CASE_KEYS = {"name", "layout", "args", "env", "user", "cwd", "skip", "ours_args"}
 LAYOUT_KEYS = {"root", "proc", "ops", "images", "files"}
 OPS = {"mount": 4, "bind": 2, "file": 2, "dir": 1, "fifo": 1, "link": 2, "mode": 2, "mountinfo": 1}
@@ -488,6 +493,15 @@ def main(argv):
     scratch_bin = None
     if gnu_as_ours:
         paths["release"] = paths["dev"] = gnu
+        if boxed:
+            scratch_bin = tempfile.mkdtemp(prefix="bore-dftest-bin.")
+            for tier, _ in TIERS:
+                side = os.path.join(scratch_bin, tier, "df")
+                os.makedirs(os.path.dirname(side))
+                shutil.copy(gnu, side)
+                with open(side, "ab") as fh:  # dense bytes: a copy may keep a hole sparse
+                    fh.write(b"\xa5" * STATIC_SIDE_BYTES)
+                paths[tier] = side
     else:
         if bindir is None:
             scratch_bin = tempfile.mkdtemp(prefix="bore-dftest-bin.")
