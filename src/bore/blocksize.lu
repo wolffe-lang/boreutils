@@ -139,8 +139,36 @@ pub error BlockSizeRefused = {invalid, bad_suffix, large}
 /// set, or the first that is set does not parse.
 pub error BlockSizeUnset = {unset, invalid}
 
+/// A fixed unit from its two halves, with the unit shown after each
+/// figure (empty for none).
+fn fixed(hi: int, lo: int, shown: str, grouping: bool) -> BlockSize {
+    let unit = if hi >= 2147483648 then 9223372036854775807 else hi * half() + lo
+    BlockSize { unit: unit, hi: hi, lo: lo, human: 0, suffix: shown, grouping: grouping }
+}
+
+/// The largest size, 2^64 - 1: what a variable past it names.
+fn largest(grouping: bool) -> BlockSize {
+    fixed(half() - 1, half() - 1, "", grouping)
+}
+
 /// `text` as a block size, or why GNU refuses it.
 pub fn block_size(text: str) -> BlockSize ! BlockSizeRefused {
+    read_size(text, false)
+}
+
+/// `text` as GNU reads a block-size variable's value (`read_size`,
+/// leniently): only `invalid` is ever refused.
+pub fn block_size_variable(text: str) -> BlockSize ! BlockSizeRefused {
+    read_size(text, true)
+}
+
+/// `text` as `block_size` reads it; `lenient` reads it as GNU reads a
+/// variable (measured): a value past 2^64 - 1 is the largest size, and
+/// bytes after the number that `-B` refuses as a suffix are dropped,
+/// keeping the number and the unit letter before them (`2x` is 2, `1KBx`
+/// 1000, `kBx` 1000 with no unit shown, `1Ki` 1024). What has no number
+/// and no unit, and zero, are invalid either way.
+fn read_size(text: str, lenient: bool) -> BlockSize ! BlockSizeRefused {
     var t = text
     var grouping = false
     if t.starts_with("'") {
@@ -205,6 +233,9 @@ pub fn block_size(text: str) -> BlockSize ! BlockSizeRefused {
         lo = 1
     } else {
         if big {
+            if lenient {
+                return largest(grouping)
+            }
             return large
         }
         if hi == 0 && lo == 0 {
@@ -216,36 +247,48 @@ pub fn block_size(text: str) -> BlockSize ! BlockSizeRefused {
     if rest.len > 0 {
         let power = unit_power(rest.bytes()[0] as int)
         if power <= 0 {
+            if lenient {
+                return fixed(hi, lo, "", grouping)
+            }
             return bad_suffix
         }
         let after = rest[1..]
         var unit_base = 1024
         var shape = ""
+        var dropped = false
         if after == "B" || after == "D" {
             unit_base = 1000
             shape = "B"
         } else if after == "iB" {
             shape = "iB"
         } else if after.len != 0 {
-            return bad_suffix
+            if !lenient {
+                return bad_suffix
+            }
+            dropped = true
+            if after.starts_with("B") || after.starts_with("D") {
+                unit_base = 1000
+            }
         }
         var k = 0
         while k < power {
             let m = halves_mul(hi, lo, unit_base)
             if m.hi >= half() {
+                if lenient {
+                    return largest(grouping)
+                }
                 return large
             }
             hi = m.hi
             lo = m.lo
             k += 1
         }
-        if shown {
+        if shown && !dropped {
             let letter = if shape == "B" then unit_letter(power, 1000) else unit_letter(power, 1024)
             unit_shown = letter + shape
         }
     }
-    let unit = if hi >= 2147483648 then 9223372036854775807 else hi * half() + lo
-    BlockSize { unit: unit, hi: hi, lo: lo, human: 0, suffix: unit_shown, grouping: grouping }
+    fixed(hi, lo, unit_shown, grouping)
 }
 
 /// GNU's message for a block size `block_size` refuses; `opt` is the
@@ -266,21 +309,28 @@ pub fn block_size_complaint(text: str, opt: str) -> str {
 }
 
 /// The block size the environment names: the first of `names` that is
-/// set decides. `unset` when none is; `invalid` when the first set one
-/// does not parse, which leaves the caller's default (measured: an
-/// invalid `DF_BLOCK_SIZE` hides a valid `BLOCK_SIZE`).
+/// set decides, read leniently (`read_size`). `unset` when none is;
+/// `invalid` when the first set one has no number and no unit, or is
+/// zero, which leaves the caller's default (measured: an invalid
+/// `DF_BLOCK_SIZE` hides a valid `BLOCK_SIZE`).
 pub fn block_size_env(names: List[str]) -> BlockSize ! BlockSizeUnset {
     for n in names {
         if !env.has(n) {
             continue
         }
         let v = env_get(n) else ""
-        let b = block_size(v) else |_| {
+        let b = block_size_variable(v) else |_| {
             return invalid
         }
         return b
     }
     unset
+}
+
+/// Whether `POSIXLY_CORRECT` is set, to anything or to nothing (measured:
+/// an empty value makes the default 512, as any value does).
+pub fn posixly_correct() -> bool {
+    env.has("POSIXLY_CORRECT")
 }
 
 /// `n` bytes as a figure in `b`: rounded up to the unit, with the unit
