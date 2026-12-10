@@ -341,16 +341,15 @@ pub fn main(args: List[str]) -> int {
         style: env_get("TIME_STYLE") else "long-iso",
         excludes: List[str](),
     }
-    var none_set = false
-    let fromenv = bore.block_size_env(["DU_BLOCK_SIZE", "BLOCK_SIZE", "BLOCKSIZE"]) else |e| {
-        none_set = match e {
-            unset => true,
-            invalid => false,
-        }
+    // No variable set, or the first set one invalid, leaves the default:
+    // 512 when POSIXLY_CORRECT is set at all, else 1024 (measured).
+    var defaulted = false
+    let fromenv = bore.block_size_env(["DU_BLOCK_SIZE", "BLOCK_SIZE", "BLOCKSIZE"]) else |_| {
+        defaulted = true
         bore.block_bytes(1024)
     }
     take_block(mut c, fromenv)
-    if none_set && (env_get("POSIXLY_CORRECT") else "").len > 0 {
+    if defaulted && bore.posixly_correct() {
         c.block = 512
     }
     var total = false, summary = false
