@@ -1,7 +1,8 @@
 # tools/dftest-selftest's plants. Run with --gnu-as-ours, every side is
 # GNU's df, so a case can differ only where `ours_args` makes it: each
 # plant gives ours an option GNU's side was not given, and the control
-# gives none. On Linux the cases run in a container layout of their own;
+# gives none. On Linux the cases run in a container layout of their own,
+# on a real /proc, on a table the layout writes and with no table at all;
 # on macOS on one read-only image.
 
 [layout.self]
@@ -46,4 +47,34 @@ ours_args = ["-h"]
 name = "plant: ours refuses an option on the image"
 layout = "selfimage"
 args = ["{img:hfs}"]
+ours_args = ["--no-such-option"]
+
+# A table the layout writes (Linux): one tmpfs, listed under a source no
+# real table holds, so GNU's side shows which table it read.
+[layout.selfwritten]
+proc = "fake"
+ops = [
+    ["mount", "tmpfs", "tmpfs", "/m/a", "size=1m,nr_inodes=64"],
+    ["file", "/m/a/f", "4096"],
+    ["mountinfo", "30 1 {dev /} / / rw,relatime - tmpfs tmpfs rw"],
+    ["mountinfo", "31 30 {dev /m/a} / /m/a rw,relatime - tmpfs selftest-written rw"],
+]
+
+# No table at all (Linux): GNU's side warns that it cannot read one.
+[layout.selfnotable]
+proc = "none"
+ops = [
+    ["mount", "tmpfs", "tmpfs", "/m/a", "size=1m,nr_inodes=64"],
+]
+
+[[case]]
+name = "plant: ours prints a different unit, on a written table"
+layout = "selfwritten"
+args = ["/m/a"]
+ours_args = ["-h"]
+
+[[case]]
+name = "plant: ours refuses an option, with no table"
+layout = "selfnotable"
+args = ["/m/a"]
 ours_args = ["--no-such-option"]

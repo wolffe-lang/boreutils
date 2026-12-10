@@ -6,21 +6,30 @@
 # our side an option GNU's was not given, and passes only when dftest
 # exits 1, each plant is a FAIL line of its own that names the field it
 # changed and prints GNU's side, and the control passes. On Linux the
-# layout is a container's; on macOS a read-only image.
+# layouts are containers': one on a real /proc, one on a table the layout
+# writes and one with no table, and the plants on the last two must show
+# that GNU's side read that table (its written source) or none (its
+# warning); on macOS a read-only image.
 #
 # usage: tools/dftest-selftest [dftest's options]
 set -eu
 BORE_ROOT=$(cd "$(dirname "$0")/.." && pwd)
 cd "$BORE_ROOT"
 
+written=""
+notable=""
 if [ "$(uname -s)" = Darwin ]; then
     image=" on the image"
     control="control: the image on both sides"
     unit="plant: ours prints the image in another unit"
+    count="dftest: 1 passed, 2 failed, 0 skipped"
 else
     image=""
     control="control: the same df on both sides"
     unit="plant: ours prints a different unit"
+    written="plant: ours prints a different unit, on a written table"
+    notable="plant: ours refuses an option, with no table"
+    count="dftest: 1 passed, 4 failed, 0 skipped"
 fi
 refuse="plant: ours refuses an option$image"
 
@@ -31,8 +40,8 @@ if [ "$status" -ne 1 ]; then
     printf '%s\n' "$out"
     exit 1
 fi
-for planted in "$unit" "$refuse"; do
-    if ! printf '%s\n' "$out" | grep -qF "FAIL $planted"; then
+for planted in "$unit" "$refuse" ${written:+"$written"} ${notable:+"$notable"}; do
+    if ! printf '%s\n' "$out" | grep -qxF "FAIL $planted"; then
         echo "dftest-selftest: REFUSED — the plant '$planted' did not fail:"
         printf '%s\n' "$out"
         exit 1
@@ -46,13 +55,30 @@ for said in "release stdout:" "dev stdout:" "release exit: 1, gnu 0" "release st
         exit 1
     fi
 done
+# A plant's own lines: its FAIL line and the indented lines under it.
+block() {
+    printf '%s\n' "$out" | awk -v want="FAIL $1" '
+        $0 == want { on = 1; next }
+        on && /^  / { print; next }
+        { on = 0 }'
+}
+if [ -n "$written" ] && ! block "$written" | grep -q "^  gnu stdout: '.*selftest-written"; then
+    echo "dftest-selftest: REFUSED — GNU's side of '$written' did not list the written table:"
+    printf '%s\n' "$out"
+    exit 1
+fi
+if [ -n "$notable" ] && ! block "$notable" | grep -q "^  gnu stderr: '.*cannot read table of mounted file systems"; then
+    echo "dftest-selftest: REFUSED — GNU's side of '$notable' did not say it had no table:"
+    printf '%s\n' "$out"
+    exit 1
+fi
 if ! printf '%s\n' "$out" | grep -qF "ok   $control"; then
     echo "dftest-selftest: REFUSED — the control did not pass:"
     printf '%s\n' "$out"
     exit 1
 fi
-if ! printf '%s\n' "$out" | grep -qF "dftest: 1 passed, 2 failed, 0 skipped"; then
-    echo "dftest-selftest: REFUSED — the count is not one control and two plants:"
+if ! printf '%s\n' "$out" | grep -qF "$count"; then
+    echo "dftest-selftest: REFUSED — the count is not one control and the plants ($count):"
     printf '%s\n' "$out"
     exit 1
 fi
