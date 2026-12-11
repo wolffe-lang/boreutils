@@ -226,6 +226,32 @@ class KeptTreeAtimes(unittest.TestCase):
             self.assertEqual(H["lay_kept"](case, top, 0, root, "stat: a kept case", prepare=holds),
                              [("t", "dir", b""), ("t/a", "file", b"AAA")])
 
+    def test_a_directory_read_and_not_searched(self):
+        # ls's `unsearchable` tree: a walk lists the names inside `t/locked`,
+        # and nothing may ask about them (EACCES). The settle passes them by:
+        # no side can print their access times either.
+        case = {"scratch_dirs": ["t", "t/locked", "t/locked/d"],
+                "scratch": {"t/locked/in": "x", "t/f": ""},
+                "scratch_links": {"t/locked/l": "in"},
+                "scratch_modes": {"t/locked": 0o600},
+                "scratch_keep": True}
+        inside = ["t/locked/d", "t/locked/in", "t/locked/l"]
+        with tempfile.TemporaryDirectory(prefix="bore-small.") as root:
+            top = os.path.join(root, "s")
+            try:
+                H["populate"](case, top, 0)
+                if os.access(os.path.join(top, "t/locked/in"), os.F_OK):
+                    print("SKIP smalltest: this user searches a directory without x (root)", flush=True)
+                    self.skipTest("this user searches a directory without x")
+                laid, moved = H["prepare_kept"](top)
+                times = H["atimes"]([os.path.join(top, n) for n in inside])
+            finally:
+                H["unlock"](top)
+            self.assertEqual([os.path.relpath(m, top) for m in moved
+                              if os.path.relpath(m, top) in inside], [])
+            self.assertEqual(set(times.values()), {None})
+            self.assertLessEqual(set(inside) | {"t/f"}, {row[0] for row in laid})
+
     def test_a_real_tree_in_the_tick_equal_state(self):
         # A real file system, in the state the issue needs: a read has left an
         # atime not later than ctime (set the times, read, again until so).
