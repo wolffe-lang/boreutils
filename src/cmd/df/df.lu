@@ -183,7 +183,10 @@ pub fn main(args: List[str]) -> int {
                 )
             }
             c.output = true
-            let names = if p.given[i] then v.split(",") else every_field()
+            // A bare --output names every field only when no list is given
+            // anywhere (measured: with a list before or after it, it adds
+            // nothing): it is read after the loop.
+            let names = if p.given[i] then v.split(",") else List[str]()
             for name in names {
                 if !holds(every_field(), name) {
                     return bore.usage_error(
@@ -204,6 +207,9 @@ pub fn main(args: List[str]) -> int {
     }
     if !bore.ok(p) {
         return bore.usage_error("df", p.error)
+    }
+    if c.output && c.fields.len == 0 {
+        c.fields = every_field()
     }
     for t in c.types {
         if holds(c.excludes, t) {
