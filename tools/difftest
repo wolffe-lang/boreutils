@@ -158,7 +158,7 @@ Case file (TOML, one file per utility, any number of [[case]] tables):
                                  #   time between the sides, and refuses
                                  #   the scratch root by name where a
                                  #   third read still moves one (#120).
-  umask = 0o077                 # optional (bu21): the mask each side runs
+  umask = 0o077                  # optional (bu21): the mask each side runs
                                  #   under. The harness itself runs at
                                  #   022, whatever its caller's was, so a
                                  #   mode a case sees is the same on
@@ -988,7 +988,7 @@ def snapshot(top):
 # A kept tree (`scratch_keep`) is laid out once and both sides run in it, so
 # what each side prints of it must be the same tree: boreutils#120. Under
 # relatime a read moves an access time while it is not later than mtime or
-# ctime (the kernel compares with >=), and populate's utime and chmod put
+# ctime (mount(8): "earlier than or equal to"), and populate's utime and chmod put
 # ctime at the tick they run in: a first read in that tick leaves the atime
 # equal to ctime, and the next read, the harness's own after the first side,
 # moved it once more, so the two sides printed different `Access:` lines. A
@@ -1025,10 +1025,9 @@ def prepare_kept(top, read=snapshot, paths_of=tree_paths, atimes_of=atimes,
     read(top)
     sleep(wait)
     before = atimes_of(paths)
-    read(top)
+    laid = read(top)
     after = atimes_of(paths)
-    moved = sorted(p for p in before if after.get(p) != before[p])
-    return read(top), moved
+    return laid, sorted(p for p in before if after.get(p) != before[p])
 
 
 def lay_kept(case, top, now, root, label, prepare=prepare_kept):
