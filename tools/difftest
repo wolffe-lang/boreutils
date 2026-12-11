@@ -1007,8 +1007,17 @@ def tree_paths(top):
 
 
 def atimes(paths):
-    """Each path's access time, by lstat alone: no read, so none moves."""
-    return {p: os.lstat(p).st_atime_ns for p in paths}
+    """Each path's access time, by lstat alone: no read, so none moves.
+    None for a name listed by a directory that may be read and not
+    searched (ls's `unsearchable` tree): nothing may ask about it, so no
+    side can print its access time either."""
+    seen = {}
+    for p in paths:
+        try:
+            seen[p] = os.lstat(p).st_atime_ns
+        except PermissionError:
+            seen[p] = None
+    return seen
 
 
 def prepare_kept(top, read=snapshot, paths_of=tree_paths, atimes_of=atimes,
