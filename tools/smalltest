@@ -226,6 +226,11 @@ class KeptTreeAtimes(unittest.TestCase):
                 print("SKIP smalltest: a read moves no access time here, or never to ctime's tick", flush=True)
                 self.skipTest("a read moves no access time here")
             laid, moved = H["prepare_kept"](top)
+            if moved:
+                # strictatime: difftest refuses a kept tree on such a root,
+                # as the model row shows; none can hold an atime here
+                print("SKIP smalltest: every read moves an access time here", flush=True)
+                self.skipTest("every read moves an access time here")
             first = H["atimes"](H["tree_paths"](top))
             time.sleep(0.02)
             H["snapshot"](top)
