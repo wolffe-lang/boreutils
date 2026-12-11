@@ -41,7 +41,7 @@ struct Table {
 /// or a filter drops it), whether it is the entry kept for that device,
 /// and which entry is when it is not.
 struct Seen {
-    devs: List[int],
+    devs: List[str],
     kept: List[bool],
     keeper: List[int],
 }
@@ -439,30 +439,40 @@ fn mac_table() -> Table {
 /// on one device a shorter mount point wins, and of two on one mount
 /// point the later wins, being the one on top (measured: a bind mount and
 /// the lower of an over-mount are the duplicates, and rootfs under the
-/// root).
+/// root). A device is `major:minor`, or empty for none. Under -a an entry
+/// whose point cannot be stat'ed keeps the table's device, and one under
+/// another source takes the device from the earlier entry (measured: GNU
+/// then prints that one `-`); without -a it takes no part.
 fn devices(c: Config, mounts: List[dfcore.Mount]) -> Seen {
-    var devs = List[int]()
+    let linux = os_name() != "macos"
+    var devs = List[str]()
     var kept = List[bool]()
     var keeper = List[int]()
     var i = 0
     while i < mounts.len {
         let m = copy mounts[i]
-        var dev = -1
+        var dev = ""
+        var absent = false
         if selected(c, m.fstype) && !(c.local && remote(m)) {
             let r = fs_stat(m.target) else |_| {
                 List[int]()
             }
             if r.len > 10 {
-                dev = bore.rec_dev(r)
+                let d = bore.rec_dev(r)
+                dev = "{bore.dev_major(d, linux)}:{bore.dev_minor(d, linux)}"
+            } else if c.all && m.dev.len > 0 {
+                dev = m.dev
+                absent = true
             }
         }
-        var mine = dev != -1
+        var mine = dev.len > 0
         var by = i
         var j = 0
-        while j < i && dev != -1 {
+        while j < i && dev.len > 0 {
             if devs[j] == dev && kept[j] {
-                let earlier = mounts[j].target
-                if m.target.len < earlier.len || m.target == earlier {
+                let earlier = copy mounts[j]
+                let takes = absent && m.source != earlier.source
+                if takes || m.target.len < earlier.target.len || m.target == earlier.target {
                     kept[j] = false
                     keeper[j] = i
                 } else {
@@ -496,7 +506,7 @@ fn listing(
         if !selected(c, m.fstype) || c.local && remote(m) {
             continue
         }
-        if seen.devs[at] == -1 {
+        if seen.devs[at].len == 0 {
             if c.all {
                 (mut rows).push(dash_row(c, m))
             }
