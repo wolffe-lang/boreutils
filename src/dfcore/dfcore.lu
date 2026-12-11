@@ -288,15 +288,12 @@ pub fn is_dummy(fstype: str) -> bool {
 }
 
 /// Whether `source` on `fstype` is remote, dropped by `-l` (measured on
-/// Linux, most on written tables): a source holding `:`, a `//` source on
-/// smbfs, and the types in `remote_types`, whatever their source (an
-/// automount point goes under `-l`, systemd's `systemd-1` among them).
-/// macOS's `-l` reads the `local` flag instead.
+/// Linux, most on written tables): a source holding `:`, and the types in
+/// `remote_types` whatever their source (an automount point goes under
+/// `-l`, systemd's `systemd-1` among them). macOS's `-l` reads the `local`
+/// flag instead.
 pub fn is_remote(source: str, fstype: str) -> bool {
     if source.contains(":") {
-        return true
-    }
-    if source.starts_with("//") && fstype == "smbfs" {
         return true
     }
     for t in remote_types() {
@@ -307,8 +304,8 @@ pub fn is_remote(source: str, fstype: str) -> bool {
     false
 }
 
-/// The types `-l` drops whatever their source. nfs4 is here by nfs's
-/// measure; every other one was measured under a plain source.
+/// The types `-l` drops whatever their source, each measured under a
+/// plain source.
 fn remote_types() -> List[str] {
     [
         "afs",
@@ -326,6 +323,7 @@ fn remote_types() -> List[str] {
         "ocfs2",
         "panfs",
         "smb3",
+        "smbfs",
         "snfs",
     ]
 }
