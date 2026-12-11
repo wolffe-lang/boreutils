@@ -216,9 +216,13 @@ jobs:
     # 45028308303, which added the multicall step (1.4m of it). Trunk run
     # 45039004473 was cut at 66m: its release build alone took 45.8m
     # (32.8 to 39.4m in the runs before). That build with the rest of the
-    # 61.0m run (25.2m) is 71.0m; 87m leaves 22% headroom. Keep all
-    # per-case bounds.
-    timeout-minutes: ${{ matrix.os == 'macos-latest' && 87 || 90 }}
+    # 61.0m run (25.2m) is 71.0m; 87m left 22% headroom. By 2026-12-10
+    # trunk's macOS leg took 83.8 to 84.6m (its release build 55.1m), and
+    # run 48649921246 was cut at 87.3m in the identity step with every step
+    # before it passed (its build 60.5m). The macOS limit follows
+    # ci/job-limits.json's rule (T10): that cut run plus a third, rounded up
+    # to 5, is 120. Keep all per-case bounds.
+    timeout-minutes: ${{ matrix.os == 'macos-latest' && 120 || 90 }}
     steps:
       - uses: actions/checkout@v4
 
