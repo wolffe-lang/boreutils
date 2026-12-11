@@ -123,6 +123,28 @@ class SurfaceRefusals(unittest.TestCase):
                     self.assertFalse(list(Path(top).iterdir()))
 
 
+def mount_of(path):
+    """The mount a path is on, from /proc/self/mountinfo: its point, type,
+    and mount and superblock options (information for a row a file system
+    decides). None where there is no such file (macOS)."""
+    try:
+        with open("/proc/self/mountinfo") as fh:
+            rows = [line.split() for line in fh]
+    except OSError:
+        return None
+    path = os.path.realpath(path)
+    best = None
+    for f in rows:
+        point = f[4].replace("\\040", " ")
+        if (path == point or path.startswith(point.rstrip("/") + "/")) and (
+                best is None or len(f[4]) >= len(best[4])):
+            best = f
+    if best is None:
+        return None
+    dash = best.index("-")
+    return f"{best[4]} {best[dash + 1]} {best[5]} (superblock {best[dash + 3]})"
+
+
 class Kept:
     """A model of a kept tree's access times (boreutils#120): a coarse clock
     of 1 ms ticks, and a read that moves an entry's atime to the tick by the
@@ -256,17 +278,24 @@ class KeptTreeAtimes(unittest.TestCase):
         # A real file system, in the state the issue needs: a read has left an
         # atime not later than ctime (set the times, read, again until so).
         with tempfile.TemporaryDirectory(prefix="bore-small.") as top:
+            print(f"smalltest: the real-tree row's mount: {mount_of(top) or 'not read here'}", flush=True)
             path = os.path.join(top, "f")
             Path(path).write_bytes(b"12345")
+            moves = 0
             for _ in range(50):
                 os.utime(path, ns=(self.SET, self.SET))
                 Path(path).read_bytes()
                 st = os.stat(path)
+                moves += st.st_atime_ns != self.SET
                 if st.st_atime_ns != self.SET and st.st_atime_ns <= st.st_ctime_ns:
                     break
             else:
-                print("SKIP smalltest: a read moves no access time here, or never to ctime's tick", flush=True)
-                self.skipTest("a read moves no access time here")
+                if moves == 0:
+                    print("SKIP smalltest: no read moved an access time here (50 tries)", flush=True)
+                    self.skipTest("no read moved an access time here")
+                print(f"SKIP smalltest: every read that moved an access time ({moves} of 50) "
+                      f"moved it past ctime's tick here", flush=True)
+                self.skipTest("every read moved an access time past ctime's tick here")
             laid, moved = H["prepare_kept"](top)
             if moved:
                 # strictatime: difftest refuses a kept tree on such a root,
