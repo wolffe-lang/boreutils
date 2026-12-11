@@ -255,13 +255,13 @@ fn run(c: Config, b: bore.BlockSize, operands: List[str], mut out: bore.Out) -> 
     var failed = false
     if operands.len == 0 {
         if !table.ok {
-            bore.warn("df", "cannot read table of mounted file systems: {table.why}")
+            bore.warn("df", no_table_said(table))
             return 1
         }
         listing(c, b, table.mounts, mut rows, mut sums)
     } else {
         if !table.ok && (c.all || c.local || c.types.len > 0 || c.excludes.len > 0) {
-            bore.warn("df", "cannot read table of mounted file systems: {table.why}")
+            bore.warn("df", no_table_said(table))
             return 1
         }
         for op in operands {
@@ -273,6 +273,11 @@ fn run(c: Config, b: bore.BlockSize, operands: List[str], mut out: bore.Out) -> 
     if rows.len == 0 {
         if !failed {
             bore.warn("df", "no file systems processed")
+        }
+        // With no table the warning ends the output even when no operand
+        // printed (measured: after `No such file or directory`).
+        if operands.len > 0 && !table.ok {
+            bore.warn("df", "Warning: " + no_table_said(table))
         }
         return 1
     }
@@ -297,7 +302,7 @@ fn run(c: Config, b: bore.BlockSize, operands: List[str], mut out: bore.Out) -> 
     }
     if operands.len > 0 && !table.ok {
         bore.flush(mut out) else |_| {}
-        bore.warn("df", "Warning: cannot read table of mounted file systems: {table.why}")
+        bore.warn("df", "Warning: " + no_table_said(table))
     }
     bore.finish(mut out, "df", if failed then 1 else 0)
 }
@@ -339,6 +344,16 @@ fn remote(m: dfcore.Mount) -> bool {
     dfcore.is_remote(m.source, m.fstype)
 }
 
+/// What df says when it has no table: the reason after a colon, when
+/// there is one.
+fn no_table_said(table: Table) -> str {
+    let said = "cannot read table of mounted file systems"
+    if table.why.len == 0 {
+        return said
+    }
+    "{said}: {table.why}"
+}
+
 fn no_table(why: str) -> Table {
     Table { ok: false, mounts: List[dfcore.Mount](), why: why }
 }
@@ -354,6 +369,11 @@ fn read_table() -> Table {
         return no_table(
             "a name in /proc/self/mountinfo is not UTF-8, which df cannot hold yet (wolf-lang#687)",
         )
+    }
+    // A table that names nothing is no table, and there is no reason to
+    // give (measured: `cannot read table of mounted file systems` alone).
+    if mounts.len == 0 {
+        return no_table("")
     }
     Table { ok: true, mounts: mounts, why: "" }
 }
@@ -502,7 +522,7 @@ fn listing(
             }
             continue
         }
-        if (m.fstype == "rootfs" || dfcore.is_dummy(m.fstype)) && !c.all {
+        if dfcore.is_dummy(m.fstype) && !c.all {
             continue
         }
         if !figures_row(c, b, m, m.target, "-", !c.all, mut rows, mut sums) && c.all {
