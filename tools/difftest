@@ -1031,6 +1031,20 @@ def prepare_kept(top, read=snapshot, paths_of=tree_paths, atimes_of=atimes,
     return read(top), moved
 
 
+def lay_kept(case, top, now, root, label, prepare=prepare_kept):
+    """Lay a kept tree out and settle it, or refuse the scratch root by name
+    where no settling holds an access time; gives the tree as both sides
+    must leave it."""
+    populate(case, top, now)
+    laid, moved = prepare(top)
+    if moved:
+        die(f"refusing the scratch root {root!r}: a read moves an "
+            f"access time at every read ({os.path.relpath(moved[0], top)} "
+            f"in {label}), so a kept tree cannot hold one for both sides "
+            f"(boreutils#120)")
+    return laid
+
+
 def tree(top, now):
     """What `ls -l` would say of what a run left, the top included: kind,
     permission bits, link count (not a directory's), a file's size, and a
@@ -1799,13 +1813,7 @@ def main(argv):
             case["_root"] = root
             try:
                 if keep:
-                    populate(case, top, now)
-                    laid, moved = prepare_kept(top)
-                    if moved:
-                        die(f"refusing the scratch root {root!r}: a read moves an "
-                            f"access time at every read ({os.path.relpath(moved[0], top)} "
-                            f"in {label}), so a kept tree cannot hold one for both sides "
-                            f"(boreutils#120)")
+                    laid = lay_kept(case, top, now, root, label)
                 if multicall is not None:
                     b = run(bore, "bore", case, base_env, top, now,
                             fresh=not keep, lead=[util])
