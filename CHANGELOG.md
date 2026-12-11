@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- `tools/difftest` reads a kept scratch tree twice, a clock tick apart, before the first side runs. A read then moves no access time between the two sides on a file system mounted `relatime`, where a read in the tick of the tree's last status change used to leave one to move later, so `stat` printed a different `Access:` line for each side. Where a third read still moves an access time, as under `strictatime`, it refuses the scratch root by name (#120). The `cp -ub` case with a link as its source sets its files' times, so `-u` copies at any clock (#119).
+
 ## 0.1.1 — 2026-12-04
 
 - Correct the release gate so a planned skipped job cannot prevent the final verification from passing its tested commit to the release workflow.
