@@ -158,10 +158,27 @@ fn main() {
         "fusectl",
         "rpc_pipefs",
         "devfs",
+        "none",
+        "kernfs",
+        "subfs",
+        "fuse.portal",
     ] {
         assert(dfcore.is_dummy(t), "dummy: {t}")
     }
-    for t in ["tmpfs", "ext4", "ramfs", "cgroup2", "apfs", "hfs", "msdos", "overlay"] {
+    // rootfs is not hidden for its type (measured: alone at / it lists).
+    for t in [
+        "tmpfs",
+        "ext4",
+        "ramfs",
+        "cgroup2",
+        "apfs",
+        "hfs",
+        "msdos",
+        "overlay",
+        "rootfs",
+        "ignore",
+        "fuse",
+    ] {
         assert(!dfcore.is_dummy(t), "not a dummy: {t}")
     }
     // Remote for -l.
@@ -171,8 +188,39 @@ fn main() {
     assert(dfcore.is_remote("//srv/share", "smb3"), "remote: a // source on smb3")
     assert(dfcore.is_remote("//srv/share", "smbfs"), "remote: a // source on smbfs")
     assert(!dfcore.is_remote("//srv/share", "tmpfs"), "local: a // source on tmpfs")
-    for t in ["afs", "ncpfs", "gfs2", "ocfs2"] {
+    for t in [
+        "afs",
+        "ncpfs",
+        "gfs2",
+        "ocfs2",
+        "nfs",
+        "nfs4",
+        "cifs",
+        "smb3",
+        "ceph",
+        "lustre",
+        "gfs",
+        "coda",
+        "auristorfs",
+        "snfs",
+        "panfs",
+    ] {
         assert(dfcore.is_remote("src", t), "remote: the type {t}")
+    }
+    // Measured local under a plain source.
+    for t in [
+        "fuse.sshfs",
+        "kafs",
+        "glusterfs",
+        "fuse.glusterfs",
+        "davfs",
+        "mfs",
+        "lofs",
+        "ncp",
+        "9p",
+        "smbfs",
+    ] {
+        assert(!dfcore.is_remote("src", t), "local under a plain source: {t}")
     }
     // autofs goes under -l by its type, whatever its source.
     assert(dfcore.is_remote("systemd-1", "autofs"), "remote: autofs under systemd's source")
