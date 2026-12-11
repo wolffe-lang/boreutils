@@ -980,6 +980,32 @@ def snapshot(top):
     return sorted(seen)
 
 
+# A kept tree (`scratch_keep`) is laid out once and both sides run in it, so
+# what each side prints of it must be the same tree: boreutils#120.
+SETTLE_WAIT = 0.02
+
+
+def tree_paths(top):
+    """Every entry under `top`, the top itself first: one walk, which reads
+    each directory once."""
+    paths = [top]
+    for root, dirs, files in os.walk(top):
+        paths += [os.path.join(root, n) for n in dirs + files]
+    return paths
+
+
+def atimes(paths):
+    """Each path's access time, by lstat alone: no read, so none moves."""
+    return {p: os.lstat(p).st_atime_ns for p in paths}
+
+
+def prepare_kept(top, read=snapshot, paths_of=tree_paths, atimes_of=atimes,
+                 sleep=time.sleep, wait=SETTLE_WAIT):
+    """A kept tree as both sides must leave it, read once (its snapshot), and
+    the entries whose access time a read still moves (none)."""
+    return read(top), []
+
+
 def tree(top, now):
     """What `ls -l` would say of what a run left, the top included: kind,
     permission bits, link count (not a directory's), a file's size, and a
@@ -1749,7 +1775,7 @@ def main(argv):
             try:
                 if keep:
                     populate(case, top, now)
-                    laid = snapshot(top)
+                    laid, moved = prepare_kept(top)
                 if multicall is not None:
                     b = run(bore, "bore", case, base_env, top, now,
                             fresh=not keep, lead=[util])

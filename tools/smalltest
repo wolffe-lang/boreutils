@@ -9,6 +9,7 @@ import runpy
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -120,6 +121,117 @@ class SurfaceRefusals(unittest.TestCase):
                     self.assertEqual(proc.stdout, b"")
                     self.assertIn(words, proc.stderr)
                     self.assertFalse(list(Path(top).iterdir()))
+
+
+class Kept:
+    """A model of a kept tree's access times (boreutils#120): a coarse clock
+    of 1 ms ticks, and a read that moves an entry's atime to the tick by the
+    mount's rule. relatime moves it while it is not later than mtime or ctime
+    (the kernel compares with >=), or is a day old; strictatime at every read;
+    noatime never; and none moves it twice in one tick."""
+
+    TICK = 1_000_000
+
+    def __init__(self, rule):
+        self.rule = rule
+        self.now = 1_765_432_100_000_000_000
+        self.entries = {}
+
+    def lay(self, names, at):
+        # populate: each entry made, then given its times (atime = mtime = at);
+        # utime puts ctime at the tick it runs in
+        for n in names:
+            self.entries[n] = {"atime": at, "mtime": at, "ctime": self.now}
+
+    def sleep(self, seconds):
+        self.now += max(1, int(seconds * 1_000_000_000) // self.TICK) * self.TICK
+
+    def paths(self, top):
+        return [top] + sorted(self.entries)
+
+    def atimes(self, paths):
+        return {p: self.entries[p]["atime"] for p in paths if p in self.entries}
+
+    def read(self, top):
+        for e in self.entries.values():
+            if e["atime"] == self.now or self.rule == "noatime":
+                continue
+            if (self.rule == "strictatime" or e["mtime"] >= e["atime"] or e["ctime"] >= e["atime"]
+                    or self.now - e["atime"] >= 86_400 * 1_000_000_000):
+                e["atime"] = self.now
+        return sorted(self.entries)
+
+
+class KeptTreeAtimes(unittest.TestCase):
+    """boreutils#120: both sides of a kept tree must see one access time."""
+
+    NAMES = ["t", "t/a", "t/dir", "t/dangle"]
+    SET = 1_600_000_000 * 1_000_000_000
+
+    def run_sides(self, fs):
+        # The harness's order: lay the tree, prepare it, the first side runs
+        # (and prints what it sees), the harness reads the tree again after
+        # it, and the second side runs.
+        fs.lay(self.NAMES, self.SET)
+        laid, moved = H["prepare_kept"]("top", read=fs.read, paths_of=fs.paths,
+                                        atimes_of=fs.atimes, sleep=fs.sleep)
+        first = fs.atimes(fs.paths("top"))
+        fs.sleep(0.005)
+        fs.read("top")
+        second = fs.atimes(fs.paths("top"))
+        return first, second, moved
+
+    def test_the_model_reproduces_the_issue(self):
+        # A first read in utime's tick leaves atime equal to ctime; the next
+        # read, a tick later, moves it once more; a third holds.
+        fs = Kept("relatime")
+        fs.lay(["f"], self.SET)
+        seen = []
+        for _ in range(3):
+            fs.read("top")
+            seen.append(fs.entries["f"]["atime"])
+            fs.sleep(0.005)
+        self.assertEqual(seen[0], fs.entries["f"]["ctime"])
+        self.assertNotEqual(seen[1], seen[0])
+        self.assertEqual(seen[2], seen[1])
+
+    def test_relatime_both_sides_see_one_atime(self):
+        first, second, moved = self.run_sides(Kept("relatime"))
+        self.assertEqual(moved, [])
+        self.assertEqual(first, second)
+
+    def test_noatime_both_sides_see_the_set_time(self):
+        first, second, moved = self.run_sides(Kept("noatime"))
+        self.assertEqual(moved, [])
+        self.assertEqual(first, second)
+        self.assertEqual(set(first.values()), {self.SET})
+
+    def test_a_root_that_moves_every_atime_is_named(self):
+        first, second, moved = self.run_sides(Kept("strictatime"))
+        self.assertEqual(moved, sorted(self.NAMES))
+
+    def test_a_real_tree_in_the_tick_equal_state(self):
+        # A real file system, in the state the issue needs: a read has left an
+        # atime not later than ctime (set the times, read, again until so).
+        with tempfile.TemporaryDirectory(prefix="bore-small.") as top:
+            path = os.path.join(top, "f")
+            Path(path).write_bytes(b"12345")
+            for _ in range(50):
+                os.utime(path, ns=(self.SET, self.SET))
+                Path(path).read_bytes()
+                st = os.stat(path)
+                if st.st_atime_ns != self.SET and st.st_atime_ns <= st.st_ctime_ns:
+                    break
+            else:
+                print("SKIP smalltest: a read moves no access time here, or never to ctime's tick", flush=True)
+                self.skipTest("a read moves no access time here")
+            laid, moved = H["prepare_kept"](top)
+            first = H["atimes"](H["tree_paths"](top))
+            time.sleep(0.02)
+            H["snapshot"](top)
+            second = H["atimes"](H["tree_paths"](top))
+            self.assertEqual(moved, [])
+            self.assertEqual(first, second)
 
 
 if __name__ == "__main__":
