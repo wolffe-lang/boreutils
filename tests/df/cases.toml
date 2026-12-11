@@ -215,6 +215,10 @@ ops = [
     ["mount", "tmpfs", "tmpfs", "/m/f/binder", "size=64k,nr_inodes=16"],
     ["mount", "tmpfs", "tmpfs", "/m/f/autofsmisc", "size=64k,nr_inodes=16"],
     ["mount", "tmpfs", "tmpfs", "/m/f/systemdsrc", "size=64k,nr_inodes=16"],
+    ["mount", "tmpfs", "tmpfs", "/m/f/nfs4plain", "size=64k,nr_inodes=16"],
+    ["mount", "tmpfs", "tmpfs", "/m/f/smbfsplain", "size=64k,nr_inodes=16"],
+    ["mount", "tmpfs", "tmpfs", "/m/f/portaltype", "size=64k,nr_inodes=16"],
+    ["mount", "tmpfs", "tmpfs", "/m/f/portalsource", "size=64k,nr_inodes=16"],
     ["mountinfo", "30 1 {dev /} / / rw,relatime - tmpfs tmpfs rw"],
     ["mountinfo", "31 30 {dev /m/f/nfs4} / /m/f/nfs4 rw,relatime - nfs4 srv:/x rw"],
     ["mountinfo", "32 30 {dev /m/f/nfs} / /m/f/nfs rw,relatime - nfs srv:/y rw"],
@@ -306,6 +310,10 @@ ops = [
     ["mountinfo", "118 30 {dev /m/f/binder} / /m/f/binder rw,relatime - binder binder rw"],
     ["mountinfo", "119 30 {dev /m/f/autofsmisc} / /m/f/autofsmisc rw,relatime - autofs auto.misc rw"],
     ["mountinfo", "120 30 {dev /m/f/systemdsrc} / /m/f/systemdsrc rw,relatime - ext4 systemd-1 rw"],
+    ["mountinfo", "121 30 {dev /m/f/nfs4plain} / /m/f/nfs4plain rw,relatime - nfs4 plain4 rw"],
+    ["mountinfo", "122 30 {dev /m/f/smbfsplain} / /m/f/smbfsplain rw,relatime - smbfs plainsmbfs rw"],
+    ["mountinfo", "123 30 {dev /m/f/portaltype} / /m/f/portaltype rw,relatime - fuse.portal portalsrc rw"],
+    ["mountinfo", "124 30 {dev /m/f/portalsource} / /m/f/portalsource rw,relatime - fuse portal rw"],
 ]
 
 # One device under two sources and three mount points; one point under two
@@ -376,6 +384,54 @@ proc = "fake"
 ops = [
     ["mount", "tmpfs", "tmpfs", "/m/a", "size=1m"],
     ["mountinfo", ""],
+]
+
+# A later entry on /m/b's device, another source, a point that is not there.
+[layout.fakedupgone]
+proc = "fake"
+ops = [
+    ["mount", "tmpfs", "tmpfs", "/m/b", "size=1m"],
+    ["dir", "/m/cc"],
+    ["bind", "/m/b", "/m/cc"],
+    ["mountinfo", "30 1 {dev /} / / rw,relatime - tmpfs tmpfs rw"],
+    ["mountinfo", "31 30 {dev /m/b} / /m/b rw,relatime - tmpfs srca rw"],
+    ["mountinfo", "32 30 {dev /m/b} / /m/gone rw,relatime - tmpfs srcb rw"],
+]
+
+# The same, under the same source.
+[layout.fakedupgonesame]
+proc = "fake"
+ops = [
+    ["mount", "tmpfs", "tmpfs", "/m/b", "size=1m"],
+    ["dir", "/m/cc"],
+    ["bind", "/m/b", "/m/cc"],
+    ["mountinfo", "30 1 {dev /} / / rw,relatime - tmpfs tmpfs rw"],
+    ["mountinfo", "31 30 {dev /m/b} / /m/b rw,relatime - tmpfs srca rw"],
+    ["mountinfo", "32 30 {dev /m/b} / /m/gone rw,relatime - tmpfs srca rw"],
+]
+
+# A later entry on /m/b's device, another source, a longer point that is there (a bind).
+[layout.fakedupother]
+proc = "fake"
+ops = [
+    ["mount", "tmpfs", "tmpfs", "/m/b", "size=1m"],
+    ["dir", "/m/cc"],
+    ["bind", "/m/b", "/m/cc"],
+    ["mountinfo", "30 1 {dev /} / / rw,relatime - tmpfs tmpfs rw"],
+    ["mountinfo", "31 30 {dev /m/b} / /m/b rw,relatime - tmpfs srca rw"],
+    ["mountinfo", "32 30 {dev /m/b} / /m/cc rw,relatime - tmpfs srcb rw"],
+]
+
+# The point that is not there first, under another source.
+[layout.fakedupfirst]
+proc = "fake"
+ops = [
+    ["mount", "tmpfs", "tmpfs", "/m/b", "size=1m"],
+    ["dir", "/m/cc"],
+    ["bind", "/m/b", "/m/cc"],
+    ["mountinfo", "30 1 {dev /} / / rw,relatime - tmpfs tmpfs rw"],
+    ["mountinfo", "31 30 {dev /m/b} / /m/gone rw,relatime - tmpfs srcb rw"],
+    ["mountinfo", "32 30 {dev /m/b} / /m/b rw,relatime - tmpfs srca rw"],
 ]
 
 # A directory an ordinary user cannot search, and a mount point under one.
@@ -2293,6 +2349,16 @@ layout = "faketypes"
 args = ["-l", "/m/f/systemdsrc"]
 
 [[case]]
+name = "types: -l /m/f/nfs4plain"
+layout = "faketypes"
+args = ["-l", "/m/f/nfs4plain"]
+
+[[case]]
+name = "types: -l /m/f/smbfsplain"
+layout = "faketypes"
+args = ["-l", "/m/f/smbfsplain"]
+
+[[case]]
 name = "dups: the listing"
 layout = "fakedups"
 
@@ -2481,6 +2547,82 @@ args = ["-t", "tmpfs", "/m/a"]
 name = "empty table: --total"
 layout = "fakeempty"
 args = ["--total"]
+
+[[case]]
+name = "dup gone: the listing"
+layout = "fakedupgone"
+
+[[case]]
+name = "dup gone: -a"
+layout = "fakedupgone"
+args = ["-a"]
+
+[[case]]
+name = "dup gone: -a --output=source,fstype,target"
+layout = "fakedupgone"
+args = ["-a", "--output=source,fstype,target"]
+
+[[case]]
+name = "dup gone: /m/b"
+layout = "fakedupgone"
+args = ["/m/b"]
+
+[[case]]
+name = "dup gone, same source: the listing"
+layout = "fakedupgonesame"
+
+[[case]]
+name = "dup gone, same source: -a"
+layout = "fakedupgonesame"
+args = ["-a"]
+
+[[case]]
+name = "dup gone, same source: -a --output=source,fstype,target"
+layout = "fakedupgonesame"
+args = ["-a", "--output=source,fstype,target"]
+
+[[case]]
+name = "dup gone, same source: /m/b"
+layout = "fakedupgonesame"
+args = ["/m/b"]
+
+[[case]]
+name = "dup other: the listing"
+layout = "fakedupother"
+
+[[case]]
+name = "dup other: -a"
+layout = "fakedupother"
+args = ["-a"]
+
+[[case]]
+name = "dup other: -a --output=source,fstype,target"
+layout = "fakedupother"
+args = ["-a", "--output=source,fstype,target"]
+
+[[case]]
+name = "dup other: /m/b"
+layout = "fakedupother"
+args = ["/m/b"]
+
+[[case]]
+name = "dup gone first: the listing"
+layout = "fakedupfirst"
+
+[[case]]
+name = "dup gone first: -a"
+layout = "fakedupfirst"
+args = ["-a"]
+
+[[case]]
+name = "dup gone first: -a --output=source,fstype,target"
+layout = "fakedupfirst"
+args = ["-a", "--output=source,fstype,target"]
+
+[[case]]
+name = "dup gone first: /m/b"
+layout = "fakedupfirst"
+args = ["/m/b"]
 
 [[case]]
 name = "user: the listing"
