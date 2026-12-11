@@ -260,8 +260,10 @@ pub fn first_unreadable(text: str) -> int {
 }
 
 /// Whether a file system of type `fstype` is a dummy, hidden without
-/// `-a` whatever its figures (measured on Linux and macOS). A file system
-/// with no blocks is hidden as well, by its figures (ramfs, cgroup2).
+/// `-a` whatever its figures (measured on Linux and macOS, the last four
+/// on written tables). A file system with no blocks is hidden as well, by
+/// its figures (ramfs, cgroup2). rootfs is not a dummy: it is hidden as
+/// the lower of two entries for `/`, not for its type.
 pub fn is_dummy(fstype: str) -> bool {
     for t in [
         "autofs",
@@ -273,6 +275,10 @@ pub fn is_dummy(fstype: str) -> bool {
         "proc",
         "rpc_pipefs",
         "sysfs",
+        "none",
+        "kernfs",
+        "subfs",
+        "fuse.portal",
     ] {
         if fstype == t {
             return true
@@ -282,21 +288,46 @@ pub fn is_dummy(fstype: str) -> bool {
 }
 
 /// Whether `source` on `fstype` is remote, dropped by `-l` (measured on
-/// Linux): a source holding `:`, a `//` source on cifs, smb3 or smbfs,
-/// and the types afs, ncpfs, gfs2, ocfs2 and autofs (an automount point
-/// goes under `-l`, systemd's `systemd-1` among them). macOS's `-l` reads
-/// the `local` flag instead.
+/// Linux, most on written tables): a source holding `:`, a `//` source on
+/// smbfs, and the types in `remote_types`, whatever their source (an
+/// automount point goes under `-l`, systemd's `systemd-1` among them).
+/// macOS's `-l` reads the `local` flag instead.
 pub fn is_remote(source: str, fstype: str) -> bool {
     if source.contains(":") {
         return true
     }
-    if source.starts_with("//") && (fstype == "cifs" || fstype == "smb3" || fstype == "smbfs") {
+    if source.starts_with("//") && fstype == "smbfs" {
         return true
     }
-    if fstype == "autofs" {
-        return true
+    for t in remote_types() {
+        if fstype == t {
+            return true
+        }
     }
-    fstype == "afs" || fstype == "ncpfs" || fstype == "gfs2" || fstype == "ocfs2"
+    false
+}
+
+/// The types `-l` drops whatever their source. nfs4 is here by nfs's
+/// measure; every other one was measured under a plain source.
+fn remote_types() -> List[str] {
+    [
+        "afs",
+        "auristorfs",
+        "autofs",
+        "ceph",
+        "cifs",
+        "coda",
+        "gfs",
+        "gfs2",
+        "lustre",
+        "ncpfs",
+        "nfs",
+        "nfs4",
+        "ocfs2",
+        "panfs",
+        "smb3",
+        "snfs",
+    ]
 }
 
 fn covers(target: str, path: str) -> bool {
