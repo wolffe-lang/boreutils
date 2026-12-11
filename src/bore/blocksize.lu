@@ -368,13 +368,16 @@ pub fn block_unit_text(b: BlockSize) -> str {
 /// The unit's name in df's header (`1K`, `3kB`, `4.1kB`, `1.5M`): powers
 /// of 1024 when the unit is a multiple of 1024 and not of 1000, else
 /// powers of 1000 with a `B`; rounded up, one decimal below 10, a `.0`
-/// dropped. A unit named alone is named as given (`1KiB`).
+/// dropped. A unit named alone is named as given (`1KiB`), but one with
+/// `D`, shown by its letter alone over a size of 1000s, by its size
+/// (measured: `-B KD` is `1kB-blocks`). A letter alone over 1024s cannot
+/// be a multiple of 1000, so the two do not meet.
 pub fn block_unit_name(b: BlockSize) -> str {
-    if b.suffix.len > 0 {
-        return "1{b.suffix}"
-    }
     // 2^32 is 296 more than a multiple of 1000.
     let by_1000 = (b.hi % 1000 * 296 + b.lo % 1000) % 1000
+    if b.suffix.len > 0 && !(b.suffix.len == 1 && by_1000 == 0) {
+        return "1{b.suffix}"
+    }
     let base = if b.lo % 1024 == 0 && by_1000 != 0 then 1024 else 1000
     var power = 0
     var hi = b.hi
