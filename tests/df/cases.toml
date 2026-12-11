@@ -434,6 +434,18 @@ ops = [
     ["mountinfo", "32 30 {dev /m/b} / /m/b rw,relatime - tmpfs srca rw"],
 ]
 
+# The point that is not there first, shorter, under another source.
+[layout.fakedupgoneshort]
+proc = "fake"
+ops = [
+    ["mount", "tmpfs", "tmpfs", "/m/b", "size=1m"],
+    ["dir", "/m/cc"],
+    ["bind", "/m/b", "/m/cc"],
+    ["mountinfo", "30 1 {dev /} / / rw,relatime - tmpfs tmpfs rw"],
+    ["mountinfo", "31 30 {dev /m/b} / /g rw,relatime - tmpfs srcb rw"],
+    ["mountinfo", "32 30 {dev /m/b} / /m/b rw,relatime - tmpfs srca rw"],
+]
+
 # A directory an ordinary user cannot search, and a mount point under one.
 [layout.perm]
 ops = [
@@ -2622,6 +2634,25 @@ args = ["-a", "--output=source,fstype,target"]
 [[case]]
 name = "dup gone first: /m/b"
 layout = "fakedupfirst"
+args = ["/m/b"]
+
+[[case]]
+name = "dup gone first, shorter: the listing"
+layout = "fakedupgoneshort"
+
+[[case]]
+name = "dup gone first, shorter: -a"
+layout = "fakedupgoneshort"
+args = ["-a"]
+
+[[case]]
+name = "dup gone first, shorter: -a --output=source,fstype,target"
+layout = "fakedupgoneshort"
+args = ["-a", "--output=source,fstype,target"]
+
+[[case]]
+name = "dup gone first, shorter: /m/b"
+layout = "fakedupgoneshort"
 args = ["/m/b"]
 
 [[case]]
