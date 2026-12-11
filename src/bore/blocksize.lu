@@ -18,7 +18,9 @@
 //!   A unit with no number stands for one of it, and is then shown after
 //!   every figure;
 //! - a unit is one of `k K m M g G t T P E Z Y`, followed by nothing or by
-//!   `iB` (powers of 1024), or by `B` or `D` (powers of 1000);
+//!   `iB` (powers of 1024), or by `B` or `D` (powers of 1000); a unit alone
+//!   is shown in its own shape (`K`, `kB`, `KiB`), but with `D` by its capital
+//!   letter alone (`KD` shows `K`);
 //! - refused as invalid: a value of 0 (whatever follows it), a `-`, and no
 //!   digits with no unit; as an invalid suffix: anything else after a
 //!   number, the letters `p e z y` included, which name no unit; as too
@@ -256,9 +258,13 @@ fn read_size(text: str, lenient: bool) -> BlockSize ! BlockSizeRefused {
         var unit_base = 1024
         var shape = ""
         var dropped = false
-        if after == "B" || after == "D" {
+        if after == "B" {
             unit_base = 1000
             shape = "B"
+        } else if after == "D" {
+            // Decimal, but shown by its capital letter alone (measured:
+            // `KD` and `kD` show `K`, `MD` shows `M`).
+            unit_base = 1000
         } else if after == "iB" {
             shape = "iB"
         } else if after.len != 0 {
