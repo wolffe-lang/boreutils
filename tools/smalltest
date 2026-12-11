@@ -210,6 +210,21 @@ class KeptTreeAtimes(unittest.TestCase):
         first, second, moved = self.run_sides(Kept("strictatime"))
         self.assertEqual(moved, sorted(self.NAMES))
 
+    def test_the_refusal_names_the_root_and_the_case(self):
+        with tempfile.TemporaryDirectory(prefix="bore-small.") as root:
+            top = os.path.join(root, "s")
+            case = {"scratch": {"t/a": "AAA"}, "scratch_keep": True}
+            moves = lambda t: (H["snapshot"](t), [os.path.join(t, "t/a")])
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as error:
+                H["lay_kept"](case, top, 0, root, "stat: a kept case", prepare=moves)
+            self.assertEqual(error.exception.code, 2)
+            self.assertIn(f"refusing the scratch root {root!r}: a read moves an access time "
+                          f"at every read (t/a in stat: a kept case)", err.getvalue())
+            holds = lambda t: (H["snapshot"](t), [])
+            self.assertEqual(H["lay_kept"](case, top, 0, root, "stat: a kept case", prepare=holds),
+                             [("t", "dir", b""), ("t/a", "file", b"AAA")])
+
     def test_a_real_tree_in_the_tick_equal_state(self):
         # A real file system, in the state the issue needs: a read has left an
         # atime not later than ctime (set the times, read, again until so).
