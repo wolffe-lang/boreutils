@@ -152,8 +152,13 @@ Case file (TOML, one file per utility, any number of [[case]] tables):
                                  #   for a program that changes nothing:
                                  #   the harness refuses the case when
                                  #   the first side left the tree
-                                 #   different.
-  umask = 0o077                  # optional (bu21): the mask each side runs
+                                 #   different. The harness reads a kept
+                                 #   tree twice, a tick apart, before the
+                                 #   first side, so a read moves no access
+                                 #   time between the sides, and refuses
+                                 #   the scratch root by name where a
+                                 #   third read still moves one (#120).
+  umask = 0o077                 # optional (bu21): the mask each side runs
                                  #   under. The harness itself runs at
                                  #   022, whatever its caller's was, so a
                                  #   mode a case sees is the same on
@@ -981,7 +986,14 @@ def snapshot(top):
 
 
 # A kept tree (`scratch_keep`) is laid out once and both sides run in it, so
-# what each side prints of it must be the same tree: boreutils#120.
+# what each side prints of it must be the same tree: boreutils#120. Under
+# relatime a read moves an access time while it is not later than mtime or
+# ctime (the kernel compares with >=), and populate's utime and chmod put
+# ctime at the tick they run in: a first read in that tick leaves the atime
+# equal to ctime, and the next read, the harness's own after the first side,
+# moved it once more, so the two sides printed different `Access:` lines. A
+# read a tick later moves it past ctime, where relatime holds it. The wait is
+# past any clock tick (1 to 10 ms).
 SETTLE_WAIT = 0.02
 
 
@@ -1001,9 +1013,22 @@ def atimes(paths):
 
 def prepare_kept(top, read=snapshot, paths_of=tree_paths, atimes_of=atimes,
                  sleep=time.sleep, wait=SETTLE_WAIT):
-    """A kept tree as both sides must leave it, read once (its snapshot), and
-    the entries whose access time a read still moves (none)."""
-    return read(top), []
+    """A kept tree settled for both sides: read, a tick later read again, then
+    check that a third read, a tick later still, moves no access time. Gives
+    the tree as both sides must leave it (its snapshot) and the entries whose
+    access time that third read moved: none where reads leave an atime alone
+    (noatime) or move it only up to ctime (relatime); every one read where
+    each read moves it (strictatime), which no kept tree can hold."""
+    paths = paths_of(top)
+    read(top)
+    sleep(wait)
+    read(top)
+    sleep(wait)
+    before = atimes_of(paths)
+    read(top)
+    after = atimes_of(paths)
+    moved = sorted(p for p in before if after.get(p) != before[p])
+    return read(top), moved
 
 
 def tree(top, now):
@@ -1776,6 +1801,11 @@ def main(argv):
                 if keep:
                     populate(case, top, now)
                     laid, moved = prepare_kept(top)
+                    if moved:
+                        die(f"refusing the scratch root {root!r}: a read moves an "
+                            f"access time at every read ({os.path.relpath(moved[0], top)} "
+                            f"in {label}), so a kept tree cannot hold one for both sides "
+                            f"(boreutils#120)")
                 if multicall is not None:
                     b = run(bore, "bore", case, base_env, top, now,
                             fresh=not keep, lead=[util])
