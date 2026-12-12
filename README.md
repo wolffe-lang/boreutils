@@ -428,10 +428,11 @@ throwaway Ubuntu container, with both tiers built.
 
 `df` reads its figures through wolf-std's `fs.statfs` (wolf 0.2.43). wolf has
 no call that lists the mounted file systems (wolf-lang#1331), so the table is
-`/proc/self/mountinfo` on Linux and PAX, and on macOS the lines
+`/proc/self/mountinfo` on Linux, and on macOS the lines
 `/sbin/mount` prints, read strictly: a line that does not read as `SOURCE on
 TARGET (TYPE, ...)` refuses the whole table, by name and line, rather than
-be guessed at. A name in the table that is not UTF-8 refuses it too
+be guessed at. PAX takes the Linux path, but `df` has not been run there
+yet (#128). A name in the table that is not UTF-8 refuses it too
 (wolf-lang#687). `--sync` is accepted and reads the figures as they stand:
 wolf has no `sync(2)`. `tools/dftest` holds it to GNU 9.11 where the
 figures cannot move: on Linux each case's mount table is one a privileged
