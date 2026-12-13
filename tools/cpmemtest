@@ -1,0 +1,117 @@
+#!/usr/bin/env python3
+"""Check the retained arena charges and peak resident set of recursive cp."""
+
+import argparse
+import os
+from pathlib import Path
+import re
+import shutil
+import stat
+import subprocess
+import tempfile
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def run(argv, cwd=None):
+    return subprocess.run(argv, cwd=cwd, check=True, stdout=subprocess.PIPE, timeout=180).stdout
+
+
+def populate(path, count):
+    path.mkdir()
+    for i in range(count):
+        file = path / f"f{i:05d}"
+        file.write_bytes(b"" if i % 8 else f"file {i}\n".encode())
+        file.chmod(0o600 if i % 3 else 0o755)
+
+
+def manifest(path):
+    def visit(directory):
+        for entry in sorted(directory.iterdir()):
+            name = entry.relative_to(path)
+            mode = entry.lstat().st_mode
+            if stat.S_ISLNK(mode):
+                yield name, "link", os.readlink(entry)
+            elif stat.S_ISDIR(mode):
+                yield name, mode, b""
+                yield from visit(entry)
+            else:
+                yield name, mode, entry.read_bytes()
+
+    return list(visit(path))
+
+
+def copied(src, dst):
+    if manifest(dst) != manifest(src):
+        raise ValueError(f"{src.name}: copied names, kinds, modes, or contents differ")
+
+
+def order(probe, work):
+    amount = int(run([probe], cwd=work))
+    bound = 2 * 4097 * 8 + 256
+    return amount <= bound, f"bytes={amount} limit={bound}"
+
+
+def retained(probe, work):
+    sizes = []
+    for name, count in [("small", 1), ("large", 32)]:
+        root = work / name
+        root.mkdir()
+        for i in range(32):
+            populate(root / f"d{i:02d}", count)
+        (root / "link").symlink_to("d00/f00000")
+        dst = name + "-copy"
+        sizes.append(int(run([probe, "-r", name, dst], cwd=work)))
+        copied(root, work / dst)
+    delta = sizes[1] - sizes[0]
+    bound = 8192
+    return delta <= bound, f"small={sizes[0]} large={sizes[1]} growth={delta} limit={bound}"
+
+
+def peak(child, binary, work):
+    src = work / "wide"
+    populate(src, 16384)
+    log = run([child, "copy.stdout", binary, "-r", "wide", "wide-copy"], cwd=work)
+    m = re.search(rb"\brss_bytes=(\d+) floor_bytes=(\d+)\b", log)
+    if not m or (work / "copy.stdout").stat().st_size:
+        raise ValueError(f"bad copy measurement: {log!r}")
+    rss, floor = map(int, m.groups())
+    copied(src, work / "wide-copy")
+    bound = 11 * 1024 * 1024
+    return 0 < floor <= rss <= bound, f"rss={rss} floor={floor} limit={bound}"
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--binary", type=Path, required=True)
+    ap.add_argument("--wolf", type=Path, required=True)
+    args = ap.parse_args()
+    os.umask(0o022)
+    with tempfile.TemporaryDirectory(prefix="bore-cpmem.") as tmp:
+        work = Path(tmp).resolve()
+        stage = work / "src"
+        shutil.copytree(ROOT / "src", stage)
+        lu = stage / "cp_ledger.lu"
+        shutil.copyfile(ROOT / "tests/cp/ledger.lu", lu)
+        probe = work / "ledger"
+        child = work / "child"
+        run([args.wolf.resolve(), "build", "--release", "--deny-warnings", lu, "-o", probe])
+        run(["cc", "-O2", ROOT / "tools/sort-speed-child.c", "-o", child])
+        rows = [
+            ("cp-inode-order-storage", lambda: order(probe, work)),
+            ("cp-directory-retained", lambda: retained(probe, work)),
+            ("cp-recursive-peak-rss", lambda: peak(child, args.binary.resolve(), work)),
+        ]
+        failed = False
+        for row, check in rows:
+            try:
+                ok, evidence = check()
+            except (OSError, ValueError, subprocess.SubprocessError) as e:
+                ok, evidence = False, str(e)
+            print(f"{'PASS' if ok else 'FAIL'} {row} {evidence}", flush=True)
+            failed |= not ok
+        return int(failed)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

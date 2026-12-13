@@ -1,0 +1,48 @@
+//! member: false
+//! Native allocation probe, staged beside the CLI entries by cpmemtest.
+
+use bore
+use cmd.cp
+
+fn sort_bytes() -> int {
+    let size = 4097
+    var keys = List[int]()
+    var i = 0
+    while i < size {
+        (mut keys).push((size - i) % 31)
+        i += 1
+    }
+    var bytes = 0
+    region measured {
+        let order = bore.order_by(keys)
+        bytes = region_bytes(measured)
+        assert(order.len == size, "every key is ordered")
+        var j = 1
+        while j < size {
+            let a = order[j - 1]
+            let b = order[j]
+            assert(keys[a] < keys[b] || keys[a] == keys[b] && a < b, "stable order")
+            j += 1
+        }
+    }
+    bytes
+}
+
+fn main() -> int {
+    let args = env_args()
+    if args.len == 0 {
+        let bytes = sort_bytes()
+        print("{bytes}\n")
+        return 0
+    }
+    var bytes = 0
+    region measured {
+        let status = cp.main(args)
+        if status != 0 {
+            return status
+        }
+        bytes = region_bytes(measured)
+    }
+    print("{bytes}\n")
+    0
+}
