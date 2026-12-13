@@ -56,7 +56,9 @@ def retained(probe, work):
     sizes = []
     for name, count in [("small", 1), ("large", 32)]:
         root = work / name
-        root.mkdir()
+        # Keep the number and depth of directories fixed (the inode fences
+        # are legitimately retained), but give the root a wider table too.
+        populate(root, 16 * count)
         for i in range(32):
             populate(root / f"d{i:02d}", count)
         (root / "link").symlink_to("d00/f00000")
