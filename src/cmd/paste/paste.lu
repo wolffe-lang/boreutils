@@ -44,9 +44,9 @@
 //! cannot accumulate (wolf-lang#416), and one line buffer per operand
 //! that is grown by doubling and then reused rather than rebuilt — the
 //! shape `uniq` and `nl` arrived at. The OUTPUT goes through a
-//! `bore.Sink` for the same reason: the shared writer's flush allocates
-//! a fresh buffer each time and abandons the old one, which cost this
-//! program 1.35 GB pasting two 256 MiB files before the sink existed.
+//! `bore.Sink`. Before the sink, the shared writer allocated a fresh
+//! buffer on each flush, and this program peaked at 1.35 GB pasting two
+//! 256 MiB files. The shared writer now reuses its buffer too.
 
 use bore
 
@@ -531,10 +531,8 @@ fn parallel(mut out: bore.Out, paths: List[str], o: Opts) -> int {
 
 /// Write the `n`-th delimiter of the cycling list. `-1` is no delimiter.
 ///
-/// Through a `bore.Sink` rather than `bore.put_byte`: the shared
-/// writer's flush allocates a fresh buffer every 64 KiB and abandons
-/// the old one, which cost this program 2.6x its output — 1.35 GB
-/// pasting two 256 MiB files. `bore/sink.lu`'s header measures it.
+/// Write to the same sink as the field contents so delimiters remain
+/// in order with buffered fields.
 fn put_delim(mut sink: bore.Sink, delims: List[int], n: int, out: bore.Out) -> () ! {io} {
     let d = delims[n % delims.len]
     if d < 0 {

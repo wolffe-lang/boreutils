@@ -265,10 +265,9 @@ fn one(out: bore.Out, path: str, o: Opts, mut wcode: int) -> int {
     while !stop {
         // **The whole pass lives in the region, and the output with
         // it.** A first draft wrote every byte through `bore.put_byte`,
-        // which is correct and costs 2.8x the input in memory: the
-        // shared writer flushes by ALLOCATING A FRESH BUFFER
-        // (`o.buf = List[byte]()`), and every one of those is abandoned
-        // in an arena that frees nothing, so 256 MiB peaked at 715 MB.
+        // when the shared writer still allocated a new buffer on each
+        // flush. This kept 2.8x the input in memory: 256 MiB peaked at
+        // 715 MB. The shared writer now reuses its buffer too.
         // Building the pass's output in the per-chunk region and
         // handing it to `write_direct` — which takes the writer by READ
         // for exactly this reason — is `cut`'s shape and peaks in

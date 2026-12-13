@@ -1,13 +1,11 @@
 //! bore.sink — a byte sink whose memory does not grow with the output.
 //!
 //! **Why this exists, measured.** `bore.put` and `bore.put_byte` buffer
-//! into the writer's own list and `flush` empties it by ALLOCATING A
-//! FRESH ONE (`o.buf = List[byte]()`), because `List` has no capacity
-//! or truncate surface at 0.2.25 (wolf-std F-0011). Every one of those
-//! replacements is abandoned in an arena that frees nothing, so a
-//! program that writes bulk output through them pays about **2.8 times
-//! its own output in resident memory**: `expand` over 256 MiB peaked at
-//! 715 MB before this, against GNU's 1.9 MB.
+//! into the writer's own list. Before `List.reset()`, each `flush`
+//! allocated a fresh list and left the old one in its arena. `expand`
+//! over 256 MiB peaked at 715 MB, against GNU's 1.9 MB. The shared
+//! writer now reuses its buffer; this sink also supports a caller that
+//! carries the writer by read and reports its own failures.
 //!
 //! The utilities that read and write a chunk at a time — `cut`,
 //! `expand`, `fold`, `unexpand` — solve it by building each pass's
