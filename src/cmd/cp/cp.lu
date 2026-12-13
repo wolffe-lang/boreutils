@@ -516,7 +516,10 @@ fn any(
             bore.warn("cp", "cannot copy cyclic symbolic link {bore.quote_always(src)}")
             return failed()
         }
-        return directory(mut out, c, src, dst, rec, mut made, mut above)
+        // The directory's tables survive its children, not its siblings.
+        region frame {
+            return directory(mut out, c, src, dst, rec, mut made, mut above)
+        }
     }
     var cfg = copy c
     cfg.saved_backup = ""
@@ -914,79 +917,43 @@ fn directory(
         (mut made).push(bore.rec_ino(now))
         say(mut out, c, src, dst)
     }
-    // Listed AFTER its copy exists, as GNU does: a directory copied
-    // into itself then finds its own copy among its entries.
-    let entries = if c.one_fs && above.len > 0 && bore.rec_dev(rec) != above[0] {
-        List[List[byte]]()
-    } else {
-        fs_read_dir_entries(src) else |_| {
-            why = bore.io_error()
-            List[List[byte]]()
-        }
-    }
-    var status = copied()
-    if why.len > 0 {
-        // Measured: GNU still gives the copy its mode (and, under `-p`,
-        // its times) when the SOURCE cannot be listed.
-        bore.warn("cp", "cannot access {bore.quote_always(src)}: {why}")
-        status = failed()
-    }
+    let crosses = c.one_fs && above.len > 0 && bore.rec_dev(rec) != above[0]
     (mut above).push(bore.rec_dev(rec))
     (mut above).push(bore.rec_ino(rec))
     let from = bore.without_slashes(src)
     let onto = bore.without_slashes(dst)
-    // Every entry's name and its own record, then the order of their
-    // inode numbers: GNU copies a directory in that order, not the
-    // directory's own (measured on ext4 and APFS, where the two part).
     var names = List[str]()
     var records = List[int]()
     var inodes = List[int]()
-    for e in entries {
-        var raw = List[byte]()
-        var i = 1
-        while i < e.len {
-            (mut raw).push(e[i])
-            i += 1
-        }
-        var named = true
-        let base = str_from_utf8(raw) else |_| {
-            named = false
-            ""
-        }
-        if !named {
-            bore.warn(
-                "cp",
-                "cannot copy an entry of {bore.quote_always(src)}: its name is not UTF-8, and wolf cannot name it (wolf-lang#687)",
-            )
-            status = failed()
-            continue
-        }
-        let r = fs_lstat(bore.join_name(from, base)) else |_| {
-            List[int]()
-        }
-        (mut names).push(base)
-        (mut inodes).push(if r.len > 0 then bore.rec_ino(r) else 0)
-        var w = 0
-        while w < 20 {
-            (mut records).push(if r.len > 0 then r[w] else -1)
-            w += 1
+    var status = copied()
+    if !crosses {
+        // List AFTER creating the destination: a copy into itself must
+        // find the new directory in the listing. Only the compact tables
+        // survive this scan; the raw directory listing does not.
+        region scan {
+            status = collect(src, from, mut names, mut records, mut inodes)
         }
     }
     for k in bore.order_by(inodes) {
-        var known = List[int]()
-        if records[k * 20] >= 0 {
-            known = records[k * 20..k * 20 + 20]
+        // A visit's paths, stat slice and I/O metadata die before the
+        // next visit. Only the output state and the inode fences escape.
+        var end = copied()
+        region visit {
+            var known = List[int]()
+            if records[k * 20] >= 0 {
+                known = records[k * 20..k * 20 + 20]
+            }
+            end = any(
+                mut out,
+                c,
+                bore.join_name(from, names[k]),
+                bore.join_name(onto, names[k]),
+                false,
+                known,
+                mut made,
+                mut above,
+            )
         }
-        let end = any(
-            mut out,
-            c,
-            bore.join_name(from, names[k]),
-            bore.join_name(onto, names[k]),
-            false,
-            known,
-            mut made,
-            mut above,
-        )
         if end == into_itself() {
             status = into_itself()
             break
@@ -1018,6 +985,54 @@ fn directory(
         quiet.keep_mode = false
         if keep(quiet, dst, rec, true) == failed() && status == copied() {
             status = failed()
+        }
+    }
+    status
+}
+
+/// Snapshot each entry before visiting any child. The walk uses the
+/// records for inode order and as the non-followed source metadata. A
+/// failed lstat retains the old order key and lets `any` retry by name.
+fn collect(
+    src: str,
+    from: str,
+    mut names: List[str],
+    mut records: List[int],
+    mut inodes: List[int],
+) -> int {
+    let entries = fs_read_dir_entries(src) else |_| {
+        bore.warn("cp", "cannot access {bore.quote_always(src)}: {bore.io_error()}")
+        // The caller still applies final directory mode and times.
+        return failed()
+    }
+    (mut names).reserve(entries.len)
+    (mut records).reserve(entries.len * 20)
+    (mut inodes).reserve(entries.len)
+    var status = copied()
+    for e in entries {
+        region entry {
+            var raw = List[byte]()
+            var i = 1
+            while i < e.len {
+                (mut raw).push(e[i])
+                i += 1
+            }
+            let base = str_from_utf8(raw) else |_| {
+                bore.warn(
+                    "cp",
+                    "cannot copy an entry of {bore.quote_always(src)}: its name is not UTF-8, and wolf cannot name it (wolf-lang#687)",
+                )
+                status = failed()
+                continue
+            }
+            let r = fs_lstat(bore.join_name(from, base)) else |_| { List[int]() }
+            (mut names).push(copy base)
+            (mut inodes).push(if r.len > 0 then bore.rec_ino(r) else 0)
+            var w = 0
+            while w < 20 {
+                (mut records).push(if r.len > 0 then r[w] else -1)
+                w += 1
+            }
         }
     }
     status
