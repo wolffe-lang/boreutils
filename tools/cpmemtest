@@ -78,7 +78,22 @@ def peak(child, binary, work):
     rss, floor = map(int, m.groups())
     copied(src, work / "wide-copy")
     bound = 11 * 1024 * 1024
-    return 0 < floor <= rss <= bound, f"rss={rss} floor={floor} limit={bound}"
+    # Linux can start a forked child with a zero high-water mark.
+    return 0 < rss <= bound and floor <= rss, f"rss={rss} floor={floor} limit={bound}"
+
+
+def verbose(binary, work):
+    src = work / "wide"
+    dst = "verbose-copy"
+    paths = sorted(src.iterdir(), key=lambda p: p.stat().st_ino)
+    expected = b"'wide' -> 'verbose-copy'\n" + b"".join(
+        f"'wide/{p.name}' -> '{dst}/{p.name}'\n".encode() for p in paths
+    )
+    # Several buffer flushes, not just the final tail. Unique file inodes
+    # make this expected observable order independent of enumeration order.
+    actual = run([binary, "-rv", "wide", dst], cwd=work)
+    copied(src, work / dst)
+    return actual == expected, f"lines={len(actual.splitlines())} expected={len(paths) + 1}"
 
 
 def main():
@@ -97,10 +112,12 @@ def main():
         child = work / "child"
         run([args.wolf.resolve(), "build", "--release", "--deny-warnings", lu, "-o", probe])
         run(["cc", "-O2", ROOT / "tools/sort-speed-child.c", "-o", child])
+        binary = args.binary.resolve()
         rows = [
             ("cp-inode-order-storage", lambda: order(probe, work)),
             ("cp-directory-retained", lambda: retained(probe, work)),
-            ("cp-recursive-peak-rss", lambda: peak(child, args.binary.resolve(), work)),
+            ("cp-recursive-peak-rss", lambda: peak(child, binary, work)),
+            ("cp-recursive-verbose-order", lambda: verbose(binary, work)),
         ]
         failed = False
         for row, check in rows:
