@@ -11,6 +11,7 @@ pub struct Digest {
     bits: int,
     h: List[wrapping[u64]],
     w: List[wrapping[u64]],
+    w32: List[wrapping[u32]],
     k: List[wrapping[u64]],
     m: List[wrapping[u64]],
     order: List[int],
@@ -30,6 +31,7 @@ pub fn digest_new(kind: int, bits: int) -> Digest {
         bits: bits,
         h: List[wrapping[u64]](),
         w: List[wrapping[u64]](),
+        w32: List[wrapping[u32]](),
         k: List[wrapping[u64]](),
         m: List[wrapping[u64]](),
         order: List[int](),
@@ -47,10 +49,17 @@ pub fn digest_new(kind: int, bits: int) -> Digest {
         i += 1
     }
     i = 0
-    while i < 80 {
-        (mut d.w).push(0)
-        if i < 16 { (mut d.m).push(0) }
-        i += 1
+    if kind == 6 || kind == 7 {
+        while i < 64 {
+            (mut d.w32).push(0)
+            i += 1
+        }
+    } else {
+        while i < 80 {
+            (mut d.w).push(0)
+            if i < 16 { (mut d.m).push(0) }
+            i += 1
+        }
     }
     if kind < 4 {
         d.table = crc_table(kind == 1)
@@ -81,8 +90,11 @@ fn digest_block(mut d: Digest, last: bool) {
         md5_block(mut d)
     } else if d.kind == 5 {
         sha1_block(mut d)
+    } else if d.kind < 8 {
+        sha256_load(mut d.w32, d.buf, 0)
+        sha256_compress(mut d)
     } else if d.kind < 10 {
-        sha2_block(mut d)
+        sha512_block(mut d)
     } else {
         blake_block(mut d, last)
     }
@@ -93,6 +105,10 @@ pub fn digest_feed(mut d: Digest, data: List[byte]) {
     if d.kind < 4 {
         for b in data { checksum_byte(mut d, b as int) }
         d.lo += data.len as wrapping[u64]
+        return
+    }
+    if d.kind == 6 || d.kind == 7 {
+        sha256_feed(mut d, data)
         return
     }
     let size = block_size(d)
@@ -107,6 +123,38 @@ pub fn digest_feed(mut d: Digest, data: List[byte]) {
         let before = d.lo
         d.lo += 1
         if d.lo < before { d.hi += 1 }
+    }
+}
+
+// SHA-224/256 can finish a full block immediately. Other digest kinds
+// keep their existing feed path (in particular, BLAKE2 needs lookahead).
+fn sha256_feed(mut d: Digest, data: List[byte]) {
+    let total = data.len
+    if total == 0 { return }
+    let before = d.lo
+    d.lo += total as wrapping[u64]
+    if d.lo < before { d.hi += 1 }
+    var at = 0
+    if d.used > 0 {
+        while d.used < 64 && at < total {
+            d.buf[d.used] = data[at]
+            d.used += 1
+            at += 1
+        }
+        if d.used < 64 { return }
+        sha256_load(mut d.w32, d.buf, 0)
+        sha256_compress(mut d)
+        d.used = 0
+    }
+    while at <= total - 64 {
+        sha256_load(mut d.w32, data, at)
+        sha256_compress(mut d)
+        at += 64
+    }
+    while at < total {
+        d.buf[d.used] = data[at]
+        d.used += 1
+        at += 1
     }
 }
 
