@@ -1,0 +1,27 @@
+//! Appended to an instrumented copy of the digest module by tools/checksumtest.
+
+pub fn work_probe(kind: int, bits: int, name: str, chunks: List[int]) {
+    var d = digest_new(kind, bits)
+    var count_probe = digest_new(kind, bits)
+    count_probe.lo = 0xfffffffffffffffe
+    count_probe.hi = 10
+    var offset = 0
+    for len in chunks {
+        var data = List[byte]()
+        var i = 0
+        while i < len {
+            (mut data).push(((offset * 13 + offset / 17) % 256) as byte)
+            offset += 1
+            i += 1
+        }
+        digest_feed(mut d, data)
+        digest_feed(mut count_probe, data)
+    }
+    let copies = d.probe_copies
+    let counts = d.probe_counts
+    let total = d.lo
+    let low = count_probe.lo
+    let high = count_probe.hi
+    let hash = hex_bytes(digest_end(mut d))
+    print("{bits} {name} {copies} {counts} {total} {low} {high} {hash}\n")
+}
