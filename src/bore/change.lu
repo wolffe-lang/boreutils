@@ -182,14 +182,21 @@ pub fn said_yes() -> bool {
 /// directory's own order is neither that nor the names').
 pub fn order_by(keys: List[int]) -> List[int] {
     var idx = List[int]()
+    (mut idx).reserve(keys.len)
     var i = 0
     while i < keys.len {
         (mut idx).push(i)
         i += 1
     }
+    if idx.len < 2 {
+        return idx
+    }
+    // Reuse one spare buffer rather than retaining a new list per pass.
+    var next = List[int]()
+    (mut next).reserve(keys.len)
     var width = 1
     while width < idx.len {
-        var next = List[int]()
+        (mut next).reset()
         var lo = 0
         while lo < idx.len {
             // (Not the prelude's `min`: the native tiers refuse it at
@@ -223,7 +230,9 @@ pub fn order_by(keys: List[int]) -> List[int] {
             }
             lo = hi
         }
+        let prev = idx
         idx = next
+        next = prev
         width = width * 2
     }
     idx
