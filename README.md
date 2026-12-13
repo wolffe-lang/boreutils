@@ -1101,10 +1101,10 @@ of two files 4.3 MB against 1.7 MB, `fold` 4.4 MB against 2.0 MB,
 
 **Getting there was a measurement, not a habit.** All five first wrote
 their output through `bore.put_byte`, which is correct and cost **2.6 to
-2.8 times the output in resident memory**: the shared writer empties its
-buffer by allocating a fresh one, and every replacement is abandoned in
-an arena that frees nothing, so `expand` over 256 MiB peaked at 715 MB
-and `paste` of two such files at 1.35 GB. The three that read and write
+2.8 times the output in resident memory**. Before the shared writer
+reused its buffer, each flush allocated a fresh one and left the old one
+in its arena. `expand` over 256 MiB peaked at 715 MB and `paste` of two such
+files at 1.35 GB. The three that read and write
 a chunk at a time now build each pass's output inside the per-chunk
 `region` and hand it to `write_direct`; `tac` and `paste` cannot do that
 and use `bore.Sink`, one buffer filled in place and written whole.
