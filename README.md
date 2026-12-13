@@ -1412,11 +1412,11 @@ depth is start-up on both sides.
 
 The Linux test host (x86-64), CPUs 6–11 inside Ubuntu 24.04, 12 GiB cap; wolf
 0.2.35 release tier against GNU 9.11. These are three-run medians on a
-warm, sparse zero-filled file, rebuilt at `d6f0fbb` before the text-tool
-rebase and portable errno-diagnostic changes; the digest algorithms are
-unchanged. Speed is recorded, not gated. The digest
-engine retains one 64 KiB input chunk and at most 128 pending bytes;
-peak RSS is gated separately on 8 MiB and 256 MiB inputs.
+warm, sparse zero-filled file, rebuilt at `d6f0fbb`. The table records
+that build, before SHA-224 and SHA-256 began feeding whole blocks directly
+from each input chunk and using 32-bit rounds. The digest engine retains
+one 64 KiB input chunk and at most 128 pending bytes; peak RSS is gated
+separately on 8 MiB and 256 MiB inputs.
 
 | algorithm / command | boreutils | GNU | GNU / boreutils |
 |---|---:|---:|---:|
