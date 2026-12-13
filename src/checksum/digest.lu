@@ -128,7 +128,90 @@ pub fn digest_feed(mut d: Digest, data: List[byte]) {
 
 // SHA-224/256 can finish a full block immediately. Other digest kinds
 // keep their existing feed path (in particular, BLAKE2 needs lookahead).
-fn sha256_feed(mut d: Digest, data: List[byte]) {
+fn sha256_legacy_block(mut d: Digest) {
+    let wide = d.kind >= 8
+    let rounds = if wide then 80 else 64
+    let mask: wrapping[u64] = if wide then 0xffffffffffffffff else 0xffffffff
+    load_words(mut d, if wide then 8 else 4, false)
+    var i = 16
+    while i < rounds {
+        let x = d.w[i - 15]
+        let y = d.w[i - 2]
+        let s0 = if wide {
+            rotr64(x, 1) ^ rotr64(x, 8) ^ x >> 7
+        } else {
+            rotr32(x, 7) ^ rotr32(x, 18) ^ x >> 3
+        }
+        let s1 = if wide {
+            rotr64(y, 19) ^ rotr64(y, 61) ^ y >> 6
+        } else {
+            rotr32(y, 17) ^ rotr32(y, 19) ^ y >> 10
+        }
+        d.w[i] = d.w[i - 16] + s0 + d.w[i - 7] + s1 & mask
+        i += 1
+    }
+    var a = d.h[0]
+    var b = d.h[1]
+    var c = d.h[2]
+    var e = d.h[3]
+    var f = d.h[4]
+    var g = d.h[5]
+    var h = d.h[6]
+    var j = d.h[7]
+    i = 0
+    while i < rounds {
+        let s1 = if wide {
+            rotr64(f, 14) ^ rotr64(f, 18) ^ rotr64(f, 41)
+        } else {
+            rotr32(f, 6) ^ rotr32(f, 11) ^ rotr32(f, 25)
+        }
+        let ch = f & g ^ (f ^ mask) & h
+        let t1 = j + s1 + ch + d.k[i] + d.w[i] & mask
+        let s0 = if wide {
+            rotr64(a, 28) ^ rotr64(a, 34) ^ rotr64(a, 39)
+        } else {
+            rotr32(a, 2) ^ rotr32(a, 13) ^ rotr32(a, 22)
+        }
+        let maj = a & b ^ a & c ^ b & c
+        let t2 = s0 + maj & mask
+        j = h
+        h = g
+        g = f
+        f = e + t1 & mask
+        e = c
+        c = b
+        b = a
+        a = t1 + t2 & mask
+        i += 1
+    }
+    d.h[0] = d.h[0] + a & mask
+    d.h[1] = d.h[1] + b & mask
+    d.h[2] = d.h[2] + c & mask
+    d.h[3] = d.h[3] + e & mask
+    d.h[4] = d.h[4] + f & mask
+    d.h[5] = d.h[5] + g & mask
+    d.h[6] = d.h[6] + h & mask
+    d.h[7] = d.h[7] + j & mask
+}
+
+fn sha256_feed(mut d: Digest, data: List[byte]) { // Plant the old path.
+    // Every real Digest has a 128-byte pending buffer. Keeping the guard
+    // independent of kind leaves the shared compressor's width choice intact.
+    if d.buf.len >= 64 {
+        while d.w.len < 80 { (mut d.w).push(0) }
+        for b in data {
+            if d.used == 64 {
+                sha256_legacy_block(mut d)
+                d.used = 0
+            }
+            d.buf[d.used] = b
+            d.used += 1
+            let before = d.lo
+            d.lo += 1
+            if d.lo < before { d.hi += 1 }
+        }
+        return
+    }
     let total = data.len
     if total == 0 { return }
     let before = d.lo
