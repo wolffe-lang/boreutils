@@ -898,7 +898,8 @@ pub fn flush(mut o: Out) -> () ! {io} {
         return
     }
     emit(o, o.buf)?
-    o.buf = List[byte]()
+    // Reuse the writer's buffer, even when a shorter-lived caller flushes it.
+    (mut o.buf).reset()
 }
 
 fn emit(o: Out, bytes: List[byte]) -> () ! {io} {
