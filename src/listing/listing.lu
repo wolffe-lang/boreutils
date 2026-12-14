@@ -1393,20 +1393,23 @@ fn stat_listed(mut d: Dir, at: int, o: Opts) -> int {
             return 0
         }
     }
-    let path = joined_path(d.es[at].dir, d.es[at].name)
-    let follow = o.deref == follow_always()
-    let code = load(mut d, at, path, follow)
-    if code != 0 {
-        bore.warn(o.prog, "cannot access {quote_always(path)}: {reason(code)}")
-        if follow && !was_typed {
-            // What the link itself is, for the row's first character.
-            let own = record(path, false)
-            if own.len == 20 {
-                d.es[at].kind = bore.rec_kind(own)
-                d.es[at].state += typed()
+    // Keep only the cached fields, not the path and host stat list.
+    region stat_entry {
+        let path = joined_path(d.es[at].dir, d.es[at].name)
+        let follow = o.deref == follow_always()
+        let code = load(mut d, at, path, follow)
+        if code != 0 {
+            bore.warn(o.prog, "cannot access {quote_always(path)}: {reason(code)}")
+            if follow && !was_typed {
+                // What the link itself is, for the row's first character.
+                let own = record(path, false)
+                if own.len == 20 {
+                    d.es[at].kind = bore.rec_kind(own)
+                    d.es[at].state += typed()
+                }
             }
+            return 1
         }
-        return 1
     }
     if record_wanted {
         return link_facts(mut d, at, o)
@@ -1435,8 +1438,14 @@ fn needs_record(o: Opts) -> bool {
 /// refused one.
 fn stat_all(mut d: Dir, o: Opts) -> int {
     var status = 0
-    if !needs_record(o) && !needs_kind(o) {
+    let records = needs_record(o)
+    if !records && !needs_kind(o) {
         return 0
+    }
+    if records {
+        // A full listing has at most one slot per entry. Retain one
+        // allocation for the table, not every capacity it grew through.
+        (mut d.recs).reserve(d.es.len * slot_words())
     }
     var k = 0
     while k < d.es.len {
