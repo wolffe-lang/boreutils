@@ -1,0 +1,106 @@
+#!/usr/bin/env python3
+"""Bound long-listing stat charges without a CPU or RSS gate."""
+
+import argparse
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import tempfile
+
+ROOT = Path(__file__).resolve().parent.parent
+COUNT = 2048
+LIMIT = 528_384
+ROW = "ls-long-stat-charge"
+
+
+def metered(source):
+    # Move the existing listing scope into its callee, where the test can
+    # read it. Keep the callee body (including the real stat_all call) intact.
+    wrapper = source.index("fn list_directory(\n")
+    start = source.index(") -> int {\n", wrapper) + len(") -> int {\n")
+    callee = source.index("fn list_here(\n", start)
+    begin = source.index(") -> int {\n", callee) + len(") -> int {\n")
+    end = source.index("\n}\n", begin)
+    body = source[begin:end]
+    call = "    let s0 = stat_all(mut d, o)\n"
+    if body.count(call) != 1 or not body.endswith("    status"):
+        raise ValueError("cannot locate the long-listing stat boundary")
+    body = body.removesuffix("    status") + "    return status"
+    sample = """    let stat_before = region_bytes(listing)
+    let s0 = stat_all(mut d, o)
+    let stat_charge = region_bytes(listing) - stat_before
+    var slots_ok = true
+    var ix = 0
+    while ix < d.es.len {
+        if d.es[ix].slot != ix || d.es[ix].kind != bore.kind_file() {
+            slots_ok = false
+        }
+        ix += 1
+    }
+    stat_charge_report(stat_charge, d.es.len, d.recs.len, slots_ok)
+"""
+    body = body.replace(call, sample)
+    scoped = "\n".join("    " + line if line else "" for line in body.splitlines())
+    report = """
+}
+
+fn stat_charge_report(charge: int, entries: int, words: int, slots_ok: bool) {
+    region report {
+        let slots = if slots_ok then "complete" else "incomplete"
+        eprint("STAT-CHARGE bytes={charge} entries={entries} words={words} slots={slots}")
+    }
+"""
+    return source[:start] + "    region listing {\n" + scoped + "\n    }\n" + report.lstrip("\n") + source[end:]
+
+
+def check(wolf, work):
+    src = work / "src"
+    shutil.copytree(ROOT / "src", src)
+    listing = src / "listing/listing.lu"
+    listing.write_text(metered(listing.read_text()))
+    probe = work / "ls"
+    subprocess.run([wolf, "build", "--release", "--deny-warnings", src / "ls.lu", "-o", probe],
+                   cwd=work, check=True, timeout=180)
+    fixture = work / "listed"
+    fixture.mkdir()
+    names = [f"entry-{i:04d}" for i in range(COUNT)]
+    for name in reversed(names):
+        path = fixture / name
+        path.touch()
+        os.utime(path, (1700000000, 1700000000))
+    env = {"HOME": str(work), "TMPDIR": str(work), "SHELL": "/bin/sh", "LC_ALL": "C", "TZ": "UTC0"}
+    child = subprocess.run([probe, "-l", "listed"], cwd=work, env=env,
+                           stdin=subprocess.DEVNULL, capture_output=True, check=True, timeout=60)
+    match = re.fullmatch(rb"STAT-CHARGE bytes=(\d+) entries=(\d+) words=(\d+) slots=complete\n?",
+                         child.stderr)
+    if not match:
+        raise ValueError(f"invalid charge report: {child.stderr[:400]!r}")
+    charge, entries, words = map(int, match.groups())
+    if (entries, words) != (COUNT, 22 * COUNT):
+        raise ValueError(f"missing stat data: entries={entries} words={words}")
+    first, *rows = child.stdout.splitlines()
+    if first != b"total 0" or [row.rsplit(b" ", 1)[-1] for row in rows] != [n.encode() for n in names]:
+        raise ValueError("listing did not print every file in name order")
+    ok = charge <= LIMIT
+    print(f"{'PASS' if ok else 'FAIL'} {ROW} bytes={charge} limit={LIMIT} "
+          f"entries={entries} words={words} slots=complete lines={len(rows) + 1}", flush=True)
+    return 0 if ok else 1
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--wolf", type=Path, required=True)
+    args = ap.parse_args()
+    os.umask(0o022)
+    try:
+        with tempfile.TemporaryDirectory(prefix="bore-lsmem.") as tmp:
+            return check(args.wolf.resolve(), Path(tmp).resolve())
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        print(f"ERROR {ROW} {exc}", flush=True)
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
