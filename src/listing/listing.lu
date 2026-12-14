@@ -1393,23 +1393,20 @@ fn stat_listed(mut d: Dir, at: int, o: Opts) -> int {
             return 0
         }
     }
-    // Keep only the cached fields, not the path and host stat list.
-    region stat_entry {
-        let path = joined_path(d.es[at].dir, d.es[at].name)
-        let follow = o.deref == follow_always()
-        let code = load(mut d, at, path, follow)
-        if code != 0 {
-            bore.warn(o.prog, "cannot access {quote_always(path)}: {reason(code)}")
-            if follow && !was_typed {
-                // What the link itself is, for the row's first character.
-                let own = record(path, false)
-                if own.len == 20 {
-                    d.es[at].kind = bore.rec_kind(own)
-                    d.es[at].state += typed()
-                }
+    let path = joined_path(d.es[at].dir, d.es[at].name)
+    let follow = o.deref == follow_always()
+    let code = load(mut d, at, path, follow)
+    if code != 0 {
+        bore.warn(o.prog, "cannot access {quote_always(path)}: {reason(code)}")
+        if follow && !was_typed {
+            // What the link itself is, for the row's first character.
+            let own = record(path, false)
+            if own.len == 20 {
+                d.es[at].kind = bore.rec_kind(own)
+                d.es[at].state += typed()
             }
-            return 1
         }
+        return 1
     }
     if record_wanted {
         return link_facts(mut d, at, o)
