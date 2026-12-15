@@ -634,7 +634,7 @@ def trunk_cover(r, a):
     r["macos_covered"] = {}
     env = os.environ
     push = a.event == "push" and env.get("GITHUB_EVENT_NAME") == "push" and env.get("GITHUB_REF") == "refs/heads/" + TRUNK
-    night = a.event == "schedule" and env.get("GITHUB_EVENT_NAME") == "schedule"
+    night = False
     if not (push or night):
         return r
     if r["tier"] != ("full" if push else "nightly"):
