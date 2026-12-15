@@ -32,7 +32,10 @@ THE TIERS. A job is a job of .github/workflows/ci.yml between `plan` and
            other than `full-matrix`.
   nightly  the `schedule`: the full tier and the terminal read, measured
            (`ttyprobe`, boreutils#27: 200 trials a cell on macOS), the
-           deep sweep that no push runs.
+           deep sweep that no push runs. A macOS leg a scheduled run at the
+           same commit and tree ran green within 144 hours is left, and the
+           plan names that run (below); so an unchanged head runs every
+           macOS leg about once a week, and every Linux leg every night.
   partial  a dispatch with `only` naming one job (bu25): that job alone, as
            before (field, ttyprobe, macos-suite, inout, kill, timeout; the latter
            five run on request and are no other tier's).
@@ -58,6 +61,7 @@ reasons, one line per changed path, go to standard error, so a run's log
 says why it has the jobs it has. Exit 0; 2 on a usage error.
 """
 import argparse
+import datetime
 import json
 import os
 import re
@@ -448,6 +452,15 @@ def verdict(needs):
 # the run, event, commit and tree it relied on) and logs one line a kind; the
 # verdict accepts exactly those in place of a green job and names the run.
 EVIDENCE_EVENTS = ("pull_request", "workflow_dispatch")
+# The nightly leaves the macOS legs too, on the same evidence from a scheduled run
+# alone (the same workflow and inputs), at the commit and tree, that finished
+# within NIGHTLY_WINDOW of tonight's run (GITHUB_RUN_ID, found in the commit's
+# runs): pelt's, wolf-lang's and wolf-std's 144 hours. A night that left a leg
+# is no evidence for it, so each macOS leg still runs at least once in about a
+# week on a head that does not move, and runner-image drift is still caught.
+NIGHTLY_EVENTS = ("schedule",)
+NIGHTLY_WINDOW_HOURS = 144
+COVER_EVENTS = {"full": EVIDENCE_EVENTS, "nightly": NIGHTLY_EVENTS}
 TREE_STEP = re.compile(r"^the tree under test is ([0-9a-f]{40}|[0-9a-f]{64})$")
 HEX = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 MAX_RUNS, MAX_PAGES = 10, 5
@@ -550,8 +563,13 @@ def green_kind(jobs, names, label):
     return all(len(f) == 1 and f[0].get("conclusion") == "success" and label in (f[0].get("labels") or []) for f in found)
 
 
-def macos_green(kinds, repo, log):
-    """-> ({name: the run it is green in}, sha, tree); nothing on any doubt."""
+def utc(stamp):
+    return datetime.datetime.strptime(stamp, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc)
+
+
+def macos_green(kinds, repo, log, events=EVIDENCE_EVENTS, window_hours=None):
+    """-> ({name: the run it is green in}, sha, tree); nothing on any doubt. With
+    `window_hours`, only runs that finished that long before tonight's count."""
     env = os.environ
     token = env.get("PLAN_TOKEN") or ""
     hide = lambda s: s.replace(token, "<token>") if token else s
@@ -575,9 +593,20 @@ def macos_green(kinds, repo, log):
         api = Api(env.get("GITHUB_API_URL") or "https://api.github.com", slug, token,
                   float(env.get("PLAN_API_TIMEOUT") or 20))
         listing = api.get("actions/workflows/%s/runs" % os.path.basename(WORKFLOW), head_sha=sha, per_page=100)
+        since = None
+        if window_hours is not None:
+            rid = env.get("GITHUB_RUN_ID") or ""
+            me = [x for x in listing["workflow_runs"] if str(x.get("id")) == rid]
+            if not rid.isdigit() or len(me) != 1:
+                log.append("tonight's run %s is not among this commit's runs: every macOS leg runs" % (rid or "(not named)"))
+                return {}, sha, ""
+            since = utc(me[0]["created_at"]) - datetime.timedelta(hours=window_hours)
+            log.append("tonight's run %s was created %s: a run finished since %s counts (%d hours)" % (
+                rid, me[0]["created_at"], since.strftime("%Y-%m-%dT%H:%M:%SZ"), window_hours))
         runs = [x for x in listing["workflow_runs"]
                 if x.get("head_sha") == sha and x.get("path") == WORKFLOW and x.get("status") == "completed"
-                and x.get("conclusion") == "success" and x.get("event") in EVIDENCE_EVENTS]
+                and x.get("conclusion") == "success" and x.get("event") in events
+                and (since is None or utc(x["updated_at"]) >= since)]
         runs.sort(key=lambda x: -int(x["id"]))
         found = {}
         for x in runs[:MAX_RUNS]:
@@ -601,23 +630,27 @@ def macos_green(kinds, repo, log):
 
 def trunk_cover(r, a):
     """The plan less the macOS legs and jobs already green at this commit, on the
-    runner's own push to trunk; the plan as it was otherwise."""
+    runner's own push to trunk and on the nightly; the plan as it was otherwise."""
     r["macos_covered"] = {}
     env = os.environ
-    if not (a.event == "push" and env.get("GITHUB_EVENT_NAME") == "push" and env.get("GITHUB_REF") == "refs/heads/" + TRUNK):
+    push = a.event == "push" and env.get("GITHUB_EVENT_NAME") == "push" and env.get("GITHUB_REF") == "refs/heads/" + TRUNK
+    night = a.event == "schedule" and env.get("GITHUB_EVENT_NAME") == "schedule"
+    if not (push or night):
         return r
-    if r["tier"] != "full":
+    if r["tier"] != ("full" if push else "nightly"):
         r["log"].append("tier %s: no macOS leg is left" % r["tier"])
         return r
+    events = EVIDENCE_EVENTS if push else NIGHTLY_EVENTS
     kinds = macos_kinds(r)
-    found, sha, tree = macos_green(kinds, a.repo or ROOT, r["log"])
+    found, sha, tree = macos_green(kinds, a.repo or ROOT, r["log"], events, None if push else NIGHTLY_WINDOW_HOURS)
+    within = "" if push else " that finished within %d hours of tonight's run" % NIGHTLY_WINDOW_HOURS
     needs = workflow_jobs()
     covered, why = {}, {}
     for name, (job, leg, label) in kinds.items():
         x = found.get(name)
         if x is None:
-            why[name] = ("no completed, successful pull_request or workflow_dispatch run of %s at this commit "
-                         "tested this tree with it green on %s" % (os.path.basename(WORKFLOW), label))
+            why[name] = ("no completed, successful %s run of %s at this commit%s "
+                         "tested this tree with it green on %s" % (" or ".join(events), os.path.basename(WORKFLOW), within, label))
             continue
         if leg is not None:
             left = [l for l in r["matrix"][output_name(job)] if leg_name(job, l) not in found]
@@ -649,7 +682,7 @@ def trunk_cover(r, a):
     if summary and lines:
         try:
             with open(summary, "a", encoding="utf-8") as f:
-                f.write("### The trunk push's macOS legs\n\n" + "".join("- %s\n" % l for l in lines) + "\n")
+                f.write("### The %s's macOS legs\n\n" % ("trunk push" if push else "nightly") + "".join("- %s\n" % l for l in lines) + "\n")
         except OSError as e:
             r["log"].append("the step summary could not be written (%s)" % e)
     r["macos_covered"] = covered
@@ -657,9 +690,10 @@ def trunk_cover(r, a):
 
 
 def read_covered(out, tier, want_jobs):
-    """The plan's `macos_covered`, checked: only in tier full, only a macOS leg of
-    the tier's matrix or a whole macOS job of the tier, each named as GitHub names
-    it, with the run, event, commit and tree it relied on."""
+    """The plan's `macos_covered`, checked: only in tier full (on a pull request's or
+    dispatch's run) and the nightly (on a scheduled run's), only a macOS leg of the
+    tier's matrix or a whole macOS job of the tier, each named as GitHub names it,
+    with the run, event, commit and tree it relied on."""
     try:
         covered = json.loads(out.get("macos_covered") or "{}")
     except ValueError:
@@ -668,9 +702,9 @@ def read_covered(out, tier, want_jobs):
         raise ValueError("the plan's macos_covered is no object (%r)" % out.get("macos_covered"))
     hosts, matrix = job_hosts(), matrix_of(tier)
     for name, c in covered.items():
-        if tier != "full":
-            raise ValueError("%s covered in tier %s: only the full tier leaves a macOS leg" % (name, tier))
-        if not isinstance(c, dict) or not isinstance(c.get("run"), int) or c.get("event") not in EVIDENCE_EVENTS \
+        if tier not in COVER_EVENTS:
+            raise ValueError("%s covered in tier %s: only the full tier and the nightly leave a macOS leg" % (name, tier))
+        if not isinstance(c, dict) or not isinstance(c.get("run"), int) or c.get("event") not in COVER_EVENTS[tier] \
                 or not all(HEX.fullmatch(str(c.get(k) or "")) for k in ("sha", "tree")):
             raise ValueError("%s covered with no run it relied on (%r)" % (name, c))
         job, leg = c.get("job"), c.get("leg")

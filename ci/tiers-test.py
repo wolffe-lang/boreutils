@@ -56,6 +56,17 @@ ci/tiers-test.py, tl21, cut to boreutils). python3, git and bash only.
       its plan EVENT=push). The verdict accepts exactly the covered legs and
       names their runs; the wiring gives the plan its tree step, the runs to
       read and the token, and no job-level permission.
+  T14 the nightly's macOS legs already green at its commit: a completed,
+      successful scheduled run at the commit, whose plan tested the same tree,
+      has the leg once, green, on macOS and finished within 144 hours of
+      tonight's run, lets the nightly leave it, and the plan names the run;
+      so an unchanged head still runs every macOS leg about once a week.
+      Anything less runs it: a run finished 145 hours before, a pull
+      request, push or dispatch run, a red run, another tree, tonight's run
+      not in the listing, a night that itself left the leg. Linux legs and
+      the field always run. The verdict accepts a nightly less exactly its
+      covered legs, covered by scheduled runs only, and the tier job's name
+      says `macOS covered` when the nightly left one.
 
   T20 one version: the version the program prints and src/wolf.pkg's always
       agree, and the CHANGELOG's newest heading names the same version when
@@ -361,7 +372,8 @@ tn = re.findall(r"^      - ([A-Za-z0-9_-]+)\s*$", t, re.M)
 say(sorted(tn) == sorted(["plan"] + EVERY), "T4 the tier job needs every job (%d of %d)" % (len(tn), len(EVERY) + 1))
 ifs = re.findall(r"^    if: (.*)$", t, re.M)
 say(ifs == ["${{ (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-matrix') || contains(github.event.pull_request.labels.*.name, 'ci') || contains(github.event.pull_request.labels.*.name, 'release-matrix')) && (!cancelled()) }}"], "T4 the tier job runs on !cancelled(), never always() (%s)" % "; ".join(ifs))
-say("    name: tier ${{ needs.plan.outputs.tier || 'unplanned' }}\n" in t, "T4 the tier job is named for the tier")
+say(re.search(r"^    name: tier \$\{\{ needs\.plan\.outputs\.tier \|\| 'unplanned' \}\}(\$\{\{ .* \}\})?\n", t, re.M) is not None,
+    "T4 the tier job is named for the tier (T14: and for a nightly that left a macOS leg)")
 say("        run: python3 ci/tiers.py verdict\n" in t and "          NEEDS: ${{ toJSON(needs) }}\n" in t and "actions/checkout" in t,
     "T4 the tier job's check is ci/tiers.py verdict over toJSON(needs)")
 n = blocks["nightly-red"]
@@ -707,7 +719,7 @@ import time
 import urllib.parse
 
 T13_TOKEN = "tiers-test-stand-in-token-5e8a"
-T13_SCRUB = ENV_KEYS + ("PLAN_TOKEN", "PLAN_API_TIMEOUT", "GH_TOKEN", "GITHUB_TOKEN", "GITHUB_EVENT_NAME", "GITHUB_REF",
+T13_SCRUB = ENV_KEYS + ("PLAN_TOKEN", "PLAN_API_TIMEOUT", "GH_TOKEN", "GITHUB_TOKEN", "GITHUB_EVENT_NAME", "GITHUB_REF", "GITHUB_RUN_ID",
                         "GITHUB_SHA", "GITHUB_REPOSITORY", "GITHUB_API_URL", "GITHUB_SERVER_URL", "GITHUB_STEP_SUMMARY",
                         "GITHUB_OUTPUT")
 T13_WF_PATH = ".github/workflows/" + WORKFLOW_FILE
@@ -962,11 +974,10 @@ t11_row("the checkout is not the pushed commit: every macOS leg runs", api, [], 
 say(api.requests == [], "T13 without a token, or off the pushed commit, nothing is asked")
 api.close()
 # A labelled pull request's run hands its plan EVENT=push: only the runner's own
-# event and ref decide. Neither that run, another branch's push, the nightly nor a
-# dispatch asks.
+# event and ref decide. Neither that run, another branch's push nor a dispatch
+# asks; the nightly asks for scheduled runs alone (T14).
 for what, kw in (("a labelled pull request's run (EVENT=push)", dict(event_name="pull_request")),
                  ("a push to another branch", dict(ref="refs/heads/a-lane")),
-                 ("the nightly", dict(event="schedule", event_name="schedule")),
                  ("a dispatch", dict(event="workflow_dispatch", event_name="workflow_dispatch"))):
     api = T13API([t11_wrun(7021)], {7021: t11_green()})
     got, err = t11_plan(api, **kw)
@@ -1050,6 +1061,171 @@ for n, label in T13_MAC.items():
         b = tb.get(n.split(" (", 1)[0], "")
         named.append("    runs-on: ${{ matrix.os }}\n" in b and not re.search(r"^    name: ", b, re.M))
 say(named and all(named), "T13 the macOS jobs a trunk push looks for are named as this workflow names them: %s" % sorted(T13_MAC))
+
+# --- T14 the nightly leaves the macOS legs already green at its commit ---------
+# The nightly runs every leg, but a macOS leg a scheduled run at the same commit
+# and tree ran green within 144 hours (the window pelt, wolf-lang and wolf-std
+# use) adds nothing but runner time: the night leaves it and names the run. An
+# unchanged head still runs every macOS leg once the last run that ran it is
+# 144 hours old, so runner-image drift is still caught within a week.
+import datetime
+
+T14_DIR, T14_SHA, T14_TREE = t11_repo()
+T14_TONIGHT = datetime.datetime(2026, 12, 20, 9, 30, tzinfo=datetime.timezone.utc)
+T14_RUN = 8100
+T14_WHOLE = {"the terminal read, measured (boreutils#27)": "ttyprobe"}
+T14_MAC = dict(T13_MAC, **{n: "macos-latest" for n in T14_WHOLE})
+
+
+def t14_at(hours_before):
+    return (T14_TONIGHT - datetime.timedelta(hours=hours_before)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def t14_wrun(rid, event="schedule", conclusion="success", status="completed", hours=24, tree_sha=None):
+    x = t11_wrun(rid, event=event, conclusion=conclusion, status=status, sha=tree_sha or T14_SHA)
+    x.update(created_at=t14_at(hours + 2), updated_at=t14_at(hours))
+    return x
+
+
+def t14_tonight(rid=T14_RUN):
+    x = t11_wrun(rid, event="schedule", conclusion=None, status="in_progress", sha=T14_SHA)
+    x.update(created_at=t14_at(0), updated_at=t14_at(0))
+    return x
+
+
+def t14_green(tree=None, drop=(), swap=None):
+    steps = [{"name": "Set up job", "conclusion": "success"},
+             {"name": "the tree under test is %s" % (tree or T14_TREE), "conclusion": "success"}]
+    js = [t11_job("plan", steps=steps), t11_job("tier nightly")] + [t11_job(n) for n in T13_LINUX]
+    js += [(swap or {}).get(n, t11_job(n, labels=[T14_MAC[n]])) for n in T14_MAC if n not in drop]
+    return js
+
+
+def t14_plan(api, run_id=T14_RUN, token=T13_TOKEN):
+    d = tempfile.mkdtemp(prefix="tiers-test-night-")
+    out = os.path.join(d, "output")
+    open(out, "w").close()
+    env = {k: v for k, v in os.environ.items() if k not in T13_SCRUB}
+    env.update(GITHUB_EVENT_NAME="schedule", GITHUB_REF="refs/heads/trunk", GITHUB_SHA=T14_SHA, GITHUB_REPOSITORY=T13_REPO,
+               GITHUB_API_URL=api.url, GITHUB_SERVER_URL="https://github.com")
+    if run_id is not None:
+        env["GITHUB_RUN_ID"] = str(run_id)
+    if token:
+        env["PLAN_TOKEN"] = token
+    r = subprocess.run([sys.executable, PLAN, "plan", "--event", "schedule", "--repo", T14_DIR, "--github-output", out],
+                       capture_output=True, text=True, env=env, timeout=120)
+    text = open(out).read()
+    shutil.rmtree(d, ignore_errors=True)
+    T13_SEEN.append(r.stdout + r.stderr + text)
+    if r.returncode != 0:
+        return {"ERROR": r.returncode}, r.stderr
+    o = dict(l.split("=", 1) for l in text.splitlines() if "=" in l)
+    got = {"tier": o.get("tier"), "jobs": json.loads(o.get("jobs", "null")),
+           "matrix": {k: json.loads(v) for k, v in o.items() if k.startswith("matrix_")}}
+    got["covered"] = json.loads(o["macos_covered"]) if "macos_covered" in o else None
+    return got, r.stderr
+
+
+def t14_less(p, names):
+    q = {"tier": p["tier"], "jobs": [j for j in p["jobs"] if j not in [T14_WHOLE[n] for n in names if n in T14_WHOLE]]}
+    q["matrix"] = {k: [l for l in v if t11_render(k[len("matrix_"):], l) not in names] for k, v in p["matrix"].items()}
+    return q
+
+
+T14_NIGHT, _ = t14_plan(T13API(), token=None)
+say("ERROR" not in T14_NIGHT and T14_NIGHT["tier"] == "nightly" and T14_NIGHT["covered"] == {}
+    and sorted(T14_MAC) == sorted([t11_render(k[len("matrix_"):], l) for k, v in T14_NIGHT["matrix"].items() for l in v if l["os"].startswith("macos")]
+                                  + [n for n, j in T14_WHOLE.items() if j in T14_NIGHT["jobs"]]),
+    "T14 a nightly with no token plans the nightly tier, covers nothing, and its macOS legs are %s" % sorted(T14_MAC))
+
+
+def t14_row(what, api, want_names, **kw):
+    got, err = t14_plan(api, **kw)
+    want = t14_less(T14_NIGHT, want_names)
+    lines = T13_LINE.findall(err)
+    skipped = {n: why for v, n, why in lines if v == "skip"}
+    ok = ("ERROR" not in got and {k: got[k] for k in ("tier", "jobs", "matrix")} == want
+          and sorted(got["covered"] or {}) == sorted(want_names) and sorted(n for _, n, _ in lines) == sorted(T14_MAC)
+          and sorted(skipped) == sorted(want_names))
+    say(ok, "T14 %s: leaves %s%s" % (what, sorted(want_names) or "no macOS leg",
+                                      "" if ok else " (got %s; lines %s; err %s)" % (got, [(v, n) for v, n, _ in lines], err.strip()[-300:])))
+    return got, err, skipped
+
+
+summary = os.path.join(tempfile.mkdtemp(prefix="tiers-test-sum-"), "summary.md")
+api = T13API([t14_tonight(), t14_wrun(8001, hours=24)], {8001: t14_green()})
+got, err, skipped = t14_row("a green scheduled run at the commit and tree, finished 24 hours before tonight", api, list(T14_MAC))
+say(got.get("covered") and all((c["run"], c["event"], c["sha"], c["tree"]) == (8001, "schedule", T14_SHA, T14_TREE) for c in got["covered"].values())
+    and all(("green in schedule run 8001 at %s, tree %s" % (T14_SHA, T14_TREE)) in why for why in skipped.values()),
+    "T14 each skip names the scheduled run it relied on, the commit and the tree")
+say(all(j in got.get("jobs", []) for j in ("gauntlet", "links", "field"))
+    and all(any(l["os"] == "ubuntu-24.04" for l in got.get("matrix", {}).get(k, [])) for k in ("matrix_gauntlet", "matrix_links")),
+    "T14 the Linux legs and the field run on a covered night")
+api.close()
+api = T13API([t14_tonight(), t14_wrun(8002, hours=143)], {8002: t14_green()})
+t14_row("a green scheduled run finished 143 hours before still covers", api, list(T14_MAC))
+api.close()
+api = T13API([t14_tonight(), t14_wrun(8003, hours=145)], {8003: t14_green()})
+t14_row("a green scheduled run finished 145 hours before: the weekly run, every macOS leg runs", api, [])
+api.close()
+for ev in ("pull_request", "push", "workflow_dispatch"):
+    api = T13API([t14_tonight(), t14_wrun(8004, event=ev)], {8004: t14_green()})
+    t14_row("a green %s run at the commit does not count for the nightly" % ev, api, [])
+    api.close()
+api = T13API([t14_tonight(), t14_wrun(8005, conclusion="failure"), t14_wrun(8006, conclusion="cancelled")],
+             {8005: t14_green(), 8006: t14_green()})
+t14_row("a red and a cancelled scheduled run do not count", api, [])
+api.close()
+api = T13API([t14_tonight(), t14_wrun(8007)], {8007: t14_green(tree="0" * 40)})
+t14_row("a scheduled run that tested another tree does not count", api, [])
+api.close()
+api = T13API([t14_wrun(8008)], {8008: t14_green()})
+t14_row("tonight's run is not in the commit's runs: every macOS leg runs", api, [])
+api.close()
+api = T13API([t14_tonight(), t14_wrun(8009)], {8009: t14_green()})
+t14_row("no run id for tonight: every macOS leg runs", api, [], run_id=None)
+api.close()
+mac_legs = [n for n in T14_MAC if n not in T14_WHOLE]
+api = T13API([t14_tonight(), t14_wrun(8010, hours=24), t14_wrun(8011, hours=100)],
+             {8010: t14_green(drop=list(T14_MAC)), 8011: t14_green()})
+t14_row("a night that itself left every leg is no evidence; the run before it, within the window, is", api, list(T14_MAC))
+api.close()
+api = T13API([t14_tonight(), t14_wrun(8012, hours=24), t14_wrun(8013, hours=150)],
+             {8012: t14_green(drop=list(T14_MAC)), 8013: t14_green()})
+t14_row("a covered night whose last full run is past the window: every macOS leg runs", api, [])
+api.close()
+api = T13API([t14_tonight(), t14_wrun(8014)], {8014: t14_green(drop=list(T14_WHOLE))})
+t14_row("the terminal read never ran at the commit: it runs, the green legs do not", api, mac_legs)
+api.close()
+api = T13API([t14_tonight(), t14_wrun(8015)], {8015: t14_green()})
+t14_row("no token: every macOS leg runs", api, [], token=None)
+say(api.requests == [], "T14 without a token nothing is asked")
+api.close()
+say(not [s for s in T13_SEEN if T13_TOKEN in s], "T14 the token is never printed")
+shutil.rmtree(T14_DIR, ignore_errors=True)
+
+# The verdict: a nightly less its covered legs, covered by scheduled runs only.
+T14_COVER = {}
+for n in T14_MAC:
+    job = T14_WHOLE.get(n) or n.split(" (", 1)[0]
+    leg = None if n in T14_WHOLE else [l for l in T14_NIGHT["matrix"]["matrix_" + job] if t11_render(job, l) == n][0]
+    T14_COVER[n] = {"job": job, "leg": leg, "label": "macos-latest", "run": 8001, "event": "schedule", "sha": "a" * 40, "tree": "b" * 40}
+night_left = t14_less(T14_NIGHT, list(T14_MAC))
+rc, text = verdict(t11_needs(night_left, T14_COVER))
+say(rc == 0 and all(("covered %s: green in schedule run 8001" % n) in text for n in T14_MAC),
+    "T14 a nightly less its covered macOS legs reads green and names each one's run%s" % ("" if rc == 0 else ": " + text.strip()[-300:]))
+for what, needs in (
+        ("a nightly whose legs are left without their cover", t11_needs(night_left, {})),
+        ("a nightly cover that names a pull request run", t11_needs(night_left, {n: dict(c, event="pull_request") for n, c in T14_COVER.items()})),
+        ("a full run's cover that names a scheduled run", t11_needs(t11_less(T13_FULL, list(T13_MAC)), {n: dict(T13_COVER[n], event="schedule") for n in T13_MAC})),
+        ("a nightly that both ran and covered its legs", t11_needs(T14_NIGHT, T14_COVER))):
+    rc, text = verdict(needs)
+    say(rc == 1, "T14 the verdict says no to %s (exit %d)" % (what, rc))
+
+# The wiring: the tier job's name says when the nightly left a macOS leg.
+tname = re.search(r"^    name: (.*)$", tb.get("tier", ""), re.M)
+say(tname is not None and tname.group(1) == "tier ${{ needs.plan.outputs.tier || 'unplanned' }}${{ ((needs.plan.outputs.tier || '') == 'nightly' && (needs.plan.outputs.macos_covered || '{}') != '{}') && ', macOS covered' || '' }}",
+    "T14 the tier job is named `tier nightly, macOS covered` when the nightly left a macOS leg, and as before otherwise")
 
 # T20, one version. The version the program prints (src/bore/bore.lu's literal) and
 # src/wolf.pkg's always agree. The CHANGELOG's newest `## ` heading must name the same version
