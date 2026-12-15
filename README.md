@@ -13,7 +13,7 @@ finding, not as a requirement.
 
 Release preparation targets macOS arm64 (`aarch64-apple-darwin`) and Linux
 x86-64 (`x86_64-unknown-linux-gnu`). A release workflow creates a **draft**;
-these instructions apply only once `v0.1.1` has been published on the
+these instructions apply only once `v0.1.2` has been published on the
 [release page](https://github.com/wolffe-lang/boreutils/releases).
 Other platforms have no prebuilt archive in this release.
 
