@@ -372,7 +372,8 @@ tn = re.findall(r"^      - ([A-Za-z0-9_-]+)\s*$", t, re.M)
 say(sorted(tn) == sorted(["plan"] + EVERY), "T4 the tier job needs every job (%d of %d)" % (len(tn), len(EVERY) + 1))
 ifs = re.findall(r"^    if: (.*)$", t, re.M)
 say(ifs == ["${{ (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-matrix') || contains(github.event.pull_request.labels.*.name, 'ci') || contains(github.event.pull_request.labels.*.name, 'release-matrix')) && (!cancelled()) }}"], "T4 the tier job runs on !cancelled(), never always() (%s)" % "; ".join(ifs))
-say("    name: tier ${{ needs.plan.outputs.tier || 'unplanned' }}\n" in t, "T4 the tier job is named for the tier")
+say(re.search(r"^    name: tier \$\{\{ needs\.plan\.outputs\.tier \|\| 'unplanned' \}\}(\$\{\{ .* \}\})?\n", t, re.M) is not None,
+    "T4 the tier job is named for the tier (T14: and for a nightly that left a macOS leg)")
 say("        run: python3 ci/tiers.py verdict\n" in t and "          NEEDS: ${{ toJSON(needs) }}\n" in t and "actions/checkout" in t,
     "T4 the tier job's check is ci/tiers.py verdict over toJSON(needs)")
 n = blocks["nightly-red"]
@@ -1223,7 +1224,7 @@ for what, needs in (
 
 # The wiring: the tier job's name says when the nightly left a macOS leg.
 tname = re.search(r"^    name: (.*)$", tb.get("tier", ""), re.M)
-say(tname is not None and tname.group(1) == "tier ${{ needs.plan.outputs.tier || 'unplanned' }}${{ (needs.plan.outputs.tier == 'nightly' && needs.plan.outputs.macos_covered != '{}' && needs.plan.outputs.macos_covered != '') && ', macOS covered' || '' }}",
+say(tname is not None and tname.group(1) == "tier ${{ needs.plan.outputs.tier || 'unplanned' }}${{ ((needs.plan.outputs.tier || '') == 'nightly' && (needs.plan.outputs.macos_covered || '{}') != '{}') && ', macOS covered' || '' }}",
     "T14 the tier job is named `tier nightly, macOS covered` when the nightly left a macOS leg, and as before otherwise")
 
 # T20, one version. The version the program prints (src/bore/bore.lu's literal) and
