@@ -201,15 +201,8 @@ fn convert(word: str, o: Options, automatic_width: int) -> Conversion {
     if digits == 0 {
         return Conversion { text: word, error: "invalid number: {bore.quote_always(word.trim())}" }
     }
-    // The scanner above has already accepted this decimal prefix. On
-    // Darwin, it can overflow the host arithmetic before max_input is checked.
     var number = floattext.parse_number(s[0..k]) else |_| {
-        let reason = if os_name() == "macos" {
-            "value too large to be converted"
-        } else {
-            "invalid number"
-        }
-        return Conversion { text: word, error: "{reason}: {bore.quote_always(word.trim())}" }
+        return Conversion { text: word, error: "invalid number: {bore.quote_always(word.trim())}" }
     }
     if floattext.compare_abs(number, o.max_input) >= 0 {
         return Conversion {
@@ -434,14 +427,7 @@ pub fn main(args: List[str]) -> int {
     let max_input = floattext.parse_number("1000000000000000000000000000000000") else |_| {
         return 1
     }
-    // GNU's unscaled print limit is applied after rounding and unit scaling.
-    // Darwin's binary64 path reaches 10^16 one decimal integer early.
-    let output_limit = if os_name() == "macos" {
-        "10000000000000000"
-    } else {
-        "10000000000000000000"
-    }
-    let max_output = floattext.parse_number(output_limit) else |_| { return 1 }
+    let max_output = floattext.parse_number("10000000000000000000") else |_| { return 1 }
     var o = Options {
         from: 0,
         to: 0,
