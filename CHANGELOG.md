@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.2
+## 0.1.2 — 2026-12-18
 
 - `sha224sum` and `sha256sum` feed whole blocks directly from the input chunk and use 32-bit SHA-2 rounds. Digests and command-line behavior are unchanged. In the Linux comparison on an approximately 100 MiB input, `sha256sum` took about 0.49 times its previous child CPU, both standalone and through `bore`.
 - `cp -r` releases temporary paths and metadata as it walks each directory, and reuses two buffers when sorting entries by inode. It still uses the same entry order and preserves the same file metadata. On the 10,000-entry macOS test tree, standalone peak RSS was 76% lower, with similar child CPU.
