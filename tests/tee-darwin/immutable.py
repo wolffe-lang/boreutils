@@ -17,13 +17,20 @@ EXPECT = (1, PAYLOAD, b'tee: locked: Operation not permitted\n', b'kept\n', PAYL
 ROW = 'tee-darwin-immutable-output'
 
 
-def observe(binary, parent, env):
+def observe(binary, parent, env, *, skip_if_unavailable=False):
     with tempfile.TemporaryDirectory(dir=parent) as name:
         work = Path(name)
         locked = work / 'locked'
         locked.write_bytes(b'kept\n')
         locked.chmod(0o600)
-        os.chflags(locked, stat.UF_IMMUTABLE)
+        try:
+            os.chflags(locked, stat.UF_IMMUTABLE)
+        except OSError as e:
+            unavailable = (errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENOSYS, errno.EPERM, errno.EACCES)
+            if not skip_if_unavailable or e.errno not in unavailable:
+                raise
+            print(f'SKIP {ROW} reason=chflags-UF_IMMUTABLE-{errno.errorcode[e.errno]}', flush=True)
+            return None
         try:
             try:
                 fd = os.open(locked, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
@@ -47,6 +54,8 @@ def main():
     parser.add_argument('candidate', type=Path)
     parser.add_argument('scratch', type=Path)
     parser.add_argument('--gnu-sha256', required=True)
+    parser.add_argument('--skip-if-unavailable', action='store_true',
+                        help='name a skip if the first fixture cannot set the immutable flag')
     args = parser.parse_args()
     if platform.system() != 'Darwin' or os.geteuid() == 0:
         raise ValueError('run on Darwin under an unprivileged user')
@@ -67,7 +76,9 @@ def main():
         if ver.stdout.splitlines()[:1] != [b'tee (GNU coreutils) 9.11']:
             raise ValueError('not the pinned GNU tee version')
         print(f'Oracle GNU tee 9.11 sha256 {digest}', flush=True)
-        expected = observe(gnu, home, env)
+        expected = observe(gnu, home, env, skip_if_unavailable=args.skip_if_unavailable)
+        if expected is None:
+            return 0
         if expected != EXPECT:
             raise ValueError(f'GNU expectation changed: {expected!r}')
         got = observe(candidate, home, env)

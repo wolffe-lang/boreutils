@@ -143,6 +143,18 @@ jobs:
       - name: the differential suite against the oracle of record
         run: tools/difftest
 
+      - name: tee immutable output diagnostic
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          gnu_tee=$(command -v "${BORE_GNU_PREFIX}tee")
+          sum=$(shasum -a 256 "$gnu_tee")
+          scratch=$(mktemp -d "${RUNNER_TEMP:?}/bore-tee.XXXXXX")
+          trap 'rmdir "$scratch"' EXIT
+          python3 -I -B tests/tee-darwin/immutable.py "$gnu_tee" target/release/tee "$scratch" \
+            --gnu-sha256 "${sum%% *}" --skip-if-unavailable
+
       - name: df where its figures cannot move (dftest)
         shell: bash
         run: |
