@@ -316,8 +316,8 @@ identity gauntlet measures **1,098 passed / 0 failed / 28 named CI-runner-only
 skips**. No speed numbers were re-measured.
 
 The splitter/formatter set comprises `split`, `csplit`, `fmt`, `pr`, `ptx`, `od`,
-`expr`, `numfmt`, `factor` and `basenc`. Their **2,140 registered cases**
-contain 2,129 GNU comparisons and 11 explicitly named exceptions.
+`expr`, `numfmt`, `factor` and `basenc`. Their **2,147 registered cases**
+contain 2,136 GNU comparisons and 11 explicitly named Linux exceptions.
 One factor case contains a separate deterministic corpus of **10,000
 full-range unsigned 64-bit integers**. The toolchain is now wolf **0.2.43** / lupin **0.1.63**, bundled
 std `20e8daba`; the oracle remains **GNU coreutils 9.11**, `LC_ALL=C` and
@@ -1762,7 +1762,7 @@ table answers it per utility, from the evidence and from nothing else.
 | `ptx` | 18 / 19 | 87 / 1 | not benched (test host) | drop-in for GNU mode; `-G` refused by name |
 | `od` | 21 / 21 | 150 / 0 | not benched (test host) | drop-in on the measured native type layouts under LC_ALL=C |
 | `expr` | 2 / 2, plus expression grammar | 433 / 1 | not benched (test host) | drop-in for arithmetic operands/results through 64 magnitude bits; strings and comparisons are unrestricted, unsupported arithmetic is refused by name |
-| `numfmt` | 17 / 18 | 209 / 1 | not benched (test host) | drop-in under LC_ALL=C for scripts that avoid `--debug`, refused by name |
+| `numfmt` | 17 / 18 | 216 / 1 | not benched (test host) | drop-in under LC_ALL=C for the measured cases except the named `--debug` refusal and the Darwin limits below |
 | `factor` | 3 / 3 | 59 / 1, including 10,000 random u64 values | not benched (test host) | drop-in through 2^64−1; larger integers refused by name |
 | `basenc` | 13 / 14, eight encodings | 404 / 1 | not benched (test host) | drop-in for scripts that avoid `--base58`, refused by name |
 
@@ -2014,12 +2014,18 @@ Attribution run40165219687 compared trunk37e3825 and the identity-tool
 head under fresh trunk/head GNU9.11 configurations and the active stage.
 All six cells reproduce the same30 inherited failures: dir/vdir owner
 names(11), numfmt print/range boundaries(7), od negative-NaN text(12).
-Only those exact rows are loud Darwin skips; every other row stays live.
-No inherited implementation or expected output was changed. The cells,
+At that checkpoint, only those exact rows were qualified as Darwin skips.
+No inherited implementation or expected output was changed in that comparison. The cells,
 complete differences and issue drafts are in `tests/gaps/bu35/darwin-*.txt`.
 Host GNU9.12 was not selected as the oracle. The extra install-program
 flags and the identity pass's shared code do not move these verdicts.
 
 The bu36 option checkpoint measures `ls` on the Linux test host's block B in Ubuntu 24.04, GNU 9.11: **734 passed / 0 failed / 14 named skips**, on both native tiers. It adds 38 cases and retires four option skips; account lookup, ACLs, directory order, devices and terminal-width qualifications remain. Numeric explicit block sizes and unit suffixes are supported; display-size environment variables are still not read.
 
-The bu36 `od` repair uses the exact GNU 9.11 Darwin NaN spelling measured in attribution run 40165219687 (boreutils#60), with both platform rules tested independently. Twelve exact Darwin skips are retired, not masked; native Darwin validation is left to CI. The account-name (#58, eleven rows) and numfmt-boundary (#59, seven rows) qualifications remain attributed and explicit.
+The bu36 `od` repair uses the exact GNU 9.11 Darwin NaN spelling measured in attribution run 40165219687 (boreutils#60), with both platform rules tested independently. Twelve exact Darwin skips are retired, not masked; native Darwin validation is left to CI. The account-name qualification (#58, eleven rows) remains explicit.
+
+`numfmt` now checks Darwin’s signed print limit after unit scaling and
+distinguishes a valid decimal overflow from malformed syntax (#59).
+Six of the seven inherited Darwin cases are live again. The measured
+GNU `999Q` formatting difference remains a named Darwin skip. The
+separate fractional precision boundary is not covered by this change.
