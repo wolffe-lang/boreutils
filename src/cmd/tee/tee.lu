@@ -116,27 +116,13 @@ pub fn main(args: List[str]) -> int {
     var status = 0
     var fds = List[int]()
     var names = List[str]()
-    let mode = if append then 2 else 1
     for name in p.operands {
-        let fd = fs_open_mode(name, mode) else |e| {
-            // A directory probe can overwrite the failed open's errno.
-            let code = bore.host_code()
+        let fd = open_output(name, append) else |e| {
             let why = match e {
                 not_found => bore.no_such_file(),
-                denied => {
-                    if fs_is_dir(name) {
-                        bore.directory_reason()
-                    } else if code == 0 {
-                        bore.permission_denied()
-                    } else {
-                        bore.reason_of(code)
-                    }
-                },
-                io => {
-                    if fs_is_dir(name) { bore.directory_reason() } else { bore.reason_of(code) }
-                },
-                exists => bore.reason_of(code),
-                invalid => bore.reason_of(code),
+                denied => bore.permission_denied(),
+                is_dir => bore.directory_reason(),
+                io => bore.io_error(),
             }
             bore.input_error("tee", name, why)
             if stop_on_error {
@@ -193,6 +179,32 @@ fn meanings() -> List[int] {
     (mut m).push(2)
     (mut m).push(3)
     m
+}
+
+/// Why an output could not be opened.
+error OutFailed = {not_found, denied, is_dir, io}
+
+/// Open `name` for writing: created, then truncated or appended to.
+fn open_output(name: str, append: bool) -> int ! OutFailed {
+    let mode = if append then 2 else 1
+    let fd = fs_open_mode(name, mode) else |e| match e {
+        not_found => { return not_found },
+        denied => {
+            if fs_is_dir(name) {
+                return is_dir
+            }
+            return denied
+        },
+        exists => { return io },
+        invalid => { return io },
+        io => {
+            if fs_is_dir(name) {
+                return is_dir
+            }
+            return io
+        },
+    }
+    fd
 }
 
 /// The bytes asked of the host per read: `cat`'s measured knee.
