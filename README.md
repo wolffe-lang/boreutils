@@ -316,8 +316,8 @@ identity gauntlet measures **1,098 passed / 0 failed / 28 named CI-runner-only
 skips**. No speed numbers were re-measured.
 
 The splitter/formatter set comprises `split`, `csplit`, `fmt`, `pr`, `ptx`, `od`,
-`expr`, `numfmt`, `factor` and `basenc`. Their **2,140 registered cases**
-contain 2,129 GNU comparisons and 11 explicitly named exceptions.
+`expr`, `numfmt`, `factor` and `basenc`. Their **2,147 registered cases**
+contain 2,136 GNU comparisons and 11 explicitly named Linux exceptions.
 One factor case contains a separate deterministic corpus of **10,000
 full-range unsigned 64-bit integers**. The toolchain is now wolf **0.2.43** / lupin **0.1.63**, bundled
 std `20e8daba`; the oracle remains **GNU coreutils 9.11**, `LC_ALL=C` and
