@@ -360,7 +360,8 @@ asserts that the environment took, and this harness refuses a verdict
 when it did not, exactly as it refuses one against the wrong version.
 
 GNU's name per host: plain on linux, g-prefixed on macOS (Homebrew's
-coreutils). $BORE_GNU_PREFIX overrides.
+coreutils). $BORE_GNU_PREFIX overrides. $BORE_GNU_SOURCE_MANIFEST
+can attest external builds by pinned source and executable SHA-256; see README.
 
 THE ORACLE OF RECORD. `gnu-oracle.toml` names the one GNU release whose
 behaviour boreutils is drop-in for, and this harness refuses to return a
@@ -393,6 +394,7 @@ usage: tools/difftest [--bin DIR | --multicall BORE] [--against DIR]
                       [--cases DIR] [util ...]
 """
 
+import hashlib
 import os
 import platform
 import re
@@ -469,6 +471,41 @@ def oracle_of_record():
         return table
     except (OSError, KeyError, tomllib.TOMLDecodeError) as e:
         die(f"{path}: no oracle version here ({e})")
+
+
+def oracle_source_manifest(table):
+    """An optional assertion for an external build of this pinned tarball."""
+    path = os.environ.get("BORE_GNU_SOURCE_MANIFEST")
+    if path is None:
+        return {}
+    try:
+        with open(path, "rb") as fh:
+            doc = tomllib.load(fh)
+    except (OSError, tomllib.TOMLDecodeError) as e:
+        die(f"{path}: cannot read source build manifest: {e}")
+    source = doc.get("source_sha256")
+    if not isinstance(source, str) or not re.fullmatch(r"[0-9a-f]{64}", source) or source != table.get("sha256"):
+        die(f"{path}: source digest must match the pinned GNU tarball")
+    programs = doc.get("programs")
+    if set(doc) != {"source_sha256", "programs"} or not isinstance(programs, dict) or not programs:
+        die(f"{path}: expected source_sha256 and nonempty [programs]")
+    if any(not re.fullmatch(r"[a-z][a-z0-9-]*", name) or not isinstance(digest, str) or
+           not re.fullmatch(r"[0-9a-f]{64}", digest) for name, digest in programs.items()):
+        die(f"{path}: [programs] must name utilities with lowercase SHA-256 digests")
+    return programs
+
+
+def external_source_program(programs, util, file, digests):
+    expected = programs.get(util)
+    if expected is None:
+        return False
+    if file not in digests:
+        try:
+            with open(file, "rb") as fh:
+                digests[file] = hashlib.file_digest(fh, "sha256").hexdigest()
+        except OSError as e:
+            die(f"cannot read oracle executable {file}: {e}")
+    return digests[file] == expected
 
 
 def oracle_env(table):
@@ -1698,6 +1735,10 @@ def main(argv):
     else:
         prefix, version, have, loose = gnu_oracle(table, base_env, side)
 
+    source_builds = oracle_source_manifest(table) if against is None and not loose else {}
+    oracle_digests = {}
+    staged_build = os.path.realpath(os.path.join(ROOT, ".gnu-bin"))
+
     # One mask for the harness and so for every tree it lays out and
     # every child that names none (bu21): a mode is the same on every
     # host, whatever the caller's shell had.
@@ -1762,9 +1803,13 @@ def main(argv):
                 skipped += 1
                 print(f"SKIP {label} (on {host}: {case['skip_on'][host]})")
                 continue
-            built = os.path.realpath(os.path.join(ROOT, ".gnu-bin"))
-            if host in case.get("oracle_build_differs", {}) and \
-                    os.path.realpath(gnu).startswith(built + os.sep):
+            if against is None and host in case.get("oracle_build_differs", {}):
+                binary = os.path.realpath(gnu)
+                qualified = (binary.startswith(staged_build + os.sep) or
+                             external_source_program(source_builds, oracle, binary, oracle_digests))
+            else:
+                qualified = False
+            if qualified:
                 skipped += 1
                 print(f"SKIP {label} (on {host}, against the source-built oracle "
                       f"{gnu}: {case['oracle_build_differs'][host]})")
