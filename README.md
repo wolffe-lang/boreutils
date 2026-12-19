@@ -246,6 +246,23 @@ verdict depends on which host ran it is a matrix rather than an oracle.
   non-blocking `field` job runs the distro's own GNU so those ranges
   stay honest.
 
+If you build the pinned GNU release outside `.gnu-bin`, record the
+source tarball digest and the selected executable digests in a TOML
+manifest. Point `BORE_GNU_SOURCE_MANIFEST` at it when running `tools/difftest`:
+
+```toml
+source_sha256 = "<SHA-256 of the pinned GNU source tarball>"
+
+[programs]
+printf = "<SHA-256 of the source-built printf executable>"
+```
+
+Only an exact digest match can identify the selected executable as the
+external source build for an already named `oracle_build_differs` case.
+A different executable stays in the comparison. The manifest records
+what you built; it is not a signed attestation. The usual version and
+environment checks still apply.
+
 **The pin is a version AND an environment** (B73). Two builds of one
 coreutils release disagree about the obsolete `+N` operand form —
 Arch's `tail +3` reads "from line 3" and Homebrew's reads `+3` as a
