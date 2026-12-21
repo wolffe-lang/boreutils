@@ -1657,9 +1657,13 @@ No unsupported flag is silently left unchanged.
 
 `users`, `who`, `pinky` and `uptime` read the documented 384-byte x86-64
 utmp ABI on Linux and PAX; other layouts are explicitly refused. On PAX,
-`uptime` reports missing `/proc/uptime` and `/proc/loadavg` rather than
-inventing values (pax#459). An explicit FILE retains stale sessions; default `users`/`who`
-and uptime counts omit positive pids absent from procfs. `pinky` keeps
+`uptime` uses a utmp boot record when present, even without `/proc/uptime`.
+It prints the clock, elapsed time and login count, and omits the entire
+`,  load average: …` suffix if `/proc/loadavg` supplies no three values.
+It never substitutes zeroes for missing loads. Without a usable source of
+elapsed time it still reports an unknown duration and exits 1. An explicit
+FILE retains stale sessions; default `users`/`who` and uptime counts omit
+positive pids absent from procfs. `pinky` keeps
 those sessions, as GNU does. Other host layouts, raw non-UTF-8 record text,
 DNS canonicalization and account services outside `/etc/passwd` are named
 limits. `uname`/`hostname` read Linux raw fields from procfs; the raw-field
