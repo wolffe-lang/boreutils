@@ -137,6 +137,17 @@ jobs:
       - name: build (release)
         run: tools/build
 
+      - uses: actions/checkout@v4
+        with:
+          repository: wolffe-lang/homebrew-wolf
+          ref: 3b8c9e75c6b10a919714a19952b8482d4546dfd9
+          path: release-infrastructure
+          persist-credentials: false
+      - name: check archived utility versions
+        run: python3 -I tools/check-release-versions release-infrastructure/tools/tool-release
+      - name: test release version gate
+        run: python3 -I ci/release-version-test.py release-infrastructure/tools/tool-release
+
       - name: wolf test
         run: tools/check-test
 

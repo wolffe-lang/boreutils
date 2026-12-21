@@ -1,0 +1,43 @@
+#!/usr/bin/env python3
+"""Run the pinned release version check on already-built archive members."""
+import argparse
+from pathlib import Path
+import re
+import runpy
+import subprocess
+import sys
+
+
+def main():
+    cli = argparse.ArgumentParser(description=__doc__)
+    cli.add_argument('checker', type=Path)
+    cli.add_argument('--root', type=Path, default=Path(__file__).resolve().parents[1])
+    args = cli.parse_args()
+    root = args.root.resolve()
+    release = runpy.run_path(str(args.checker.resolve(strict=True)))
+    config = release['load'](root, '.github/release.json', check_gate=False)
+    manifest = (root / config['manifest']).read_text()
+    versions = re.findall(r'\bversion\s*:\s*"([^"]+)"', re.sub(r'//[^\n]*', '', manifest))
+    if len(versions) != 1 or not re.fullmatch(release['SEMVER'], versions[0]):
+        raise ValueError('FAIL release-version: package manifest must name one stable version')
+    directory = root / 'target/release'
+    for name, build_path in config['binaries'].items():
+        if root / build_path != directory / name:
+            raise ValueError(f'FAIL release-version: {name} is not in target/release as named in the archive')
+    try:
+        release['version_check'](config, directory, versions[0])
+    except subprocess.CalledProcessError as error:
+        if error.stdout:
+            print(error.stdout, file=sys.stderr, end='' if error.stdout.endswith('\n') else '\n')
+        print(f'FAIL release-version-command: {Path(error.cmd[0]).name} '
+              f'{" ".join(error.cmd[1:])} exit={error.returncode}', file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == '__main__':
+    try:
+        sys.exit(main())
+    except (ValueError, OSError, KeyError) as error:
+        print(error, file=sys.stderr)
+        sys.exit(1)
