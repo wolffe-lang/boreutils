@@ -48,6 +48,15 @@ tools/difftest-selftest      # the harness can still see a difference
 python3 ci/tiers-test.py     # CI's planner against its rules
 ```
 
+The main CI gate checks the already-built release utilities against
+`.github/release.json` and the package version. It uses the same pinned
+version checker as the release, including named exemptions. It does not
+build the utilities again or create an archive. The separate release
+rehearsal builds and packs the archive from scratch and checks what it
+contains and what runs after unpacking. To check an existing build locally,
+run `python3 -I tools/check-release-versions PATH/TO/tool-release` with the
+`tool-release` script at the revision pinned by the release workflow.
+
 The README's "Building it" section lists the rest, among them the container
 suites below and `tools/bench`.
 
