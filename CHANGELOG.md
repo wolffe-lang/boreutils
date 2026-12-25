@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Release archives carry `THIRD-PARTY-NOTICES`: the licences of the code every program built with wolf contains. It also has Unicode's, for the character widths.
+
 ## 0.1.2 — 2026-12-18
 
 - `sha224sum` and `sha256sum` feed whole blocks directly from the input chunk and use 32-bit SHA-2 rounds. Digests and command-line behavior are unchanged. In the Linux comparison on an approximately 100 MiB input, `sha256sum` took about 0.49 times its previous child CPU, both standalone and through `bore`.
