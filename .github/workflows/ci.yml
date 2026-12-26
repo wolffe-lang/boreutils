@@ -1017,7 +1017,7 @@ jobs:
   # chosen verdict job succeeded and every other verdict job was skipped
   # (ci/tiers.py verdict). The field job is informational. lane-audit.sh reads this job's name and conclusion.
   tier:
-    name: tier ${{ needs.plan.outputs.tier || 'unplanned' }}
+    name: tier ${{ needs.plan.outputs.tier || 'unplanned' }}${{ ((needs.plan.outputs.tier || '') == 'nightly' && (needs.plan.outputs.macos_covered || '{}') != '{}') && ', macOS covered' || '' }}
     if: ${{ (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-matrix') || contains(github.event.pull_request.labels.*.name, 'ci') || contains(github.event.pull_request.labels.*.name, 'release-matrix')) && (!cancelled()) }}
     needs:
       - plan
