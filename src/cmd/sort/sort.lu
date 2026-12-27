@@ -1064,6 +1064,41 @@ fn key_cmp(
 fn bytes_cmp(a: List[byte], sa: int, ea: int, b: List[byte], sb: int, eb: int) -> int {
     var i = sa
     var j = sb
+    let na = ea - sa
+    let nb = eb - sb
+    let n = if na < nb then na else nb
+    let lim = sa + n - 8
+    while i <= lim {
+        if i >= 0 {
+            if j >= 0 {
+                if i <= a.len - 8 {
+                    if j <= b.len - 8 {
+                        let wa = a[i] as int as wrapping[u64] << 56 as wrapping[u64] |
+                            a[i + 1] as int as wrapping[u64] << 48 as wrapping[u64] |
+                            a[i + 2] as int as wrapping[u64] << 40 as wrapping[u64] |
+                            a[i + 3] as int as wrapping[u64] << 32 as wrapping[u64] |
+                            a[i + 4] as int as wrapping[u64] << 24 as wrapping[u64] |
+                            a[i + 5] as int as wrapping[u64] << 16 as wrapping[u64] |
+                            a[i + 6] as int as wrapping[u64] << 8 as wrapping[u64] |
+                            a[i + 7] as int as wrapping[u64]
+                        let wb = b[j] as int as wrapping[u64] << 56 as wrapping[u64] |
+                            b[j + 1] as int as wrapping[u64] << 48 as wrapping[u64] |
+                            b[j + 2] as int as wrapping[u64] << 40 as wrapping[u64] |
+                            b[j + 3] as int as wrapping[u64] << 32 as wrapping[u64] |
+                            b[j + 4] as int as wrapping[u64] << 24 as wrapping[u64] |
+                            b[j + 5] as int as wrapping[u64] << 16 as wrapping[u64] |
+                            b[j + 6] as int as wrapping[u64] << 8 as wrapping[u64] |
+                            b[j + 7] as int as wrapping[u64]
+                        if wa != wb {
+                            return if wa < wb then -1 else 1
+                        }
+                    }
+                }
+            }
+        }
+        i += 8
+        j += 8
+    }
     while i < ea && j < eb {
         let x = a[i]
         let y = b[j]
@@ -1350,7 +1385,7 @@ fn month_of(a: List[byte], s: int, e: int) -> int {
 /// input's order.
 fn sort_index(c: Conf, buf: List[byte], starts: List[int]) -> List[int] {
     let n = starts.len - 1
-    if c.plain && n >= 4096 {
+    if c.plain && n >= 64 && buf.len <= 1073741823 {
         return sort_plain_index(c.reverse, buf, starts)
     }
     var a = List[int]()
@@ -1455,153 +1490,669 @@ fn merge_pass(
     }
 }
 
-/// The first eight bytes, big-endian and zero-padded, are an unsigned
-/// ordering key. A tie still needs an exact complete-key decision:
-/// short keys compare lengths; longer keys compare the remaining bytes.
-fn prefix_keys(buf: List[byte], starts: List[int]) -> List[wrapping[u64]] {
-    let n = starts.len - 1
-    var keys = List[wrapping[u64]]()
-    (mut keys).reserve(n)
-    var i = 0
-    while i < n {
-        let s = starts[i]
-        let e = starts[i + 1] - 1
-        var key: wrapping[u64] = 0
-        var j = 0
-        while j < 8 {
-            key = key << 8
-            if s + j < e {
-                key = key | buf[s + j] as int as wrapping[u64]
-            }
-            j += 1
-        }
-        (mut keys).push(key)
-        i += 1
+/// Load up to 8 big-endian bytes from `buf[p..p + rem]`, zero-padded on the right.
+fn plain_key_at(buf: List[byte], p: int, rem: int) -> wrapping[u64] {
+    if rem <= 0 {
+        return 0 as wrapping[u64]
     }
-    keys
+    if p < 0 {
+        return 0 as wrapping[u64]
+    }
+    if p >= buf.len {
+        return 0 as wrapping[u64]
+    }
+    if p <= buf.len - 8 {
+        let w = buf[p] as int as wrapping[u64] << 56 as wrapping[u64] |
+            buf[p + 1] as int as wrapping[u64] << 48 as wrapping[u64] |
+            buf[p + 2] as int as wrapping[u64] << 40 as wrapping[u64] |
+            buf[p + 3] as int as wrapping[u64] << 32 as wrapping[u64] |
+            buf[p + 4] as int as wrapping[u64] << 24 as wrapping[u64] |
+            buf[p + 5] as int as wrapping[u64] << 16 as wrapping[u64] |
+            buf[p + 6] as int as wrapping[u64] << 8 as wrapping[u64] |
+            buf[p + 7] as int as wrapping[u64]
+        if rem >= 8 {
+            return w
+        }
+        let sh = ((8 - rem) * 8) as wrapping[u64]
+        return w >> sh << sh
+    }
+    var w = 0 as wrapping[u64]
+    var k = 0
+    let lim = if rem < 8 then rem else 8
+    while k < lim {
+        if p + k < buf.len {
+            let sh = ((7 - k) * 8) as wrapping[u64]
+            w = w | buf[p + k] as int as wrapping[u64] << sh
+        }
+        k += 1
+    }
+    w
 }
 
-fn prefix_less(
-    reverse: bool,
-    buf: List[byte],
-    starts: List[int],
-    keys: List[wrapping[u64]],
-    x: int,
-    y: int,
-) -> bool {
-    let a = keys[x]
-    let b = keys[y]
-    if a != b {
-        return if reverse then a > b else a < b
+/// Tie-breaker when two entries share the same 8-byte `key` at `word_off`.
+/// `px` and `py` are packed `perm` words (`TAG_INLINE` for len <= 7, `TAG_DIRECT` for len >= 8).
+fn plain_tie_less(reverse: bool, buf: List[byte], word_off: int, px: int, py: int) -> bool {
+    let one: int = 1
+    let tag_direct = one << 61
+    let tag_inline = one << 62
+    let len_mask = (one << 30) - 1
+    let end_w = word_off + 8
+    if px >= tag_inline || py >= tag_inline {
+        let lx = if px >= tag_inline then px >> 56 & 7 else px - tag_direct & len_mask
+        let ly = if py >= tag_inline then py >> 56 & 7 else py - tag_direct & len_mask
+        return if reverse then lx > ly else lx < ly
     }
-    let sx = starts[x]
-    let ex = starts[x + 1] - 1
-    let sy = starts[y]
-    let ey = starts[y + 1] - 1
-    let nx = ex - sx
-    let ny = ey - sy
-    // A tied prefix already contains every byte of a short key. Padding
-    // can hide a length difference, but all shared bytes are equal.
-    if nx <= 8 || ny <= 8 {
-        return if reverse then nx > ny else nx < ny
+    let rx = px - tag_direct
+    let ry = py - tag_direct
+    let lx = rx & len_mask
+    let ly = ry & len_mask
+    if lx <= end_w || ly <= end_w {
+        return if reverse then lx > ly else lx < ly
     }
-    let d = bytes_cmp(buf, sx + 8, ex, buf, sy + 8, ey)
+    let ox = rx >> 30
+    let oy = ry >> 30
+    let d = bytes_cmp(buf, ox + end_w, ox + lx, buf, oy + end_w, oy + ly)
     if reverse then d > 0 else d < 0
 }
 
-/// Keep the generic comparator out of the plain merge's hot path.
-/// Both paths take from the left on a tie and therefore stay stable.
-fn sort_plain_index(reverse: bool, buf: List[byte], starts: List[int]) -> List[int] {
-    let n = starts.len - 1
-    let keys = prefix_keys(buf, starts)
-    var a = List[int]()
-    var t = List[int]()
-    (mut a).reserve(n)
-    (mut t).reserve(n)
-    var i = 0
-    while i < n {
-        (mut a).push(i)
-        (mut t).push(0)
+/// Pure `wrapping[u64]`-key insertion sort on parallel `keys[lo..hi]` and `perm[lo..hi]`.
+/// Does not decode `perm` or break equal-key ties (handled by a post-sort scan).
+fn insert_sort_keys(
+    mut keys: List[wrapping[u64]],
+    mut perm: List[int],
+    lo: int,
+    hi: int,
+    reverse: bool,
+) {
+    if reverse {
+        var i = lo + 1
+        while i < hi {
+            let ck = keys[i]
+            let cp = perm[i]
+            var j = i - 1
+            while j >= lo && ck > keys[j] {
+                keys[j + 1] = keys[j]
+                perm[j + 1] = perm[j]
+                j -= 1
+            }
+            keys[j + 1] = ck
+            perm[j + 1] = cp
+            i += 1
+        }
+        return
+    }
+    var i = lo + 1
+    while i < hi {
+        let ck = keys[i]
+        let cp = perm[i]
+        var j = i - 1
+        while j >= lo && ck < keys[j] {
+            keys[j + 1] = keys[j]
+            perm[j + 1] = perm[j]
+            j -= 1
+        }
+        keys[j + 1] = ck
+        perm[j + 1] = cp
         i += 1
     }
-    let block = 16
-    var lo = 0
-    while lo < n {
-        let hi = if lo + block < n then lo + block else n
-        var k = lo + 1
-        while k < hi {
-            let v = a[k]
-            var j = k - 1
-            var moving = true
-            while moving && j >= lo {
-                let w = a[j]
-                if prefix_less(reverse, buf, starts, keys, v, w) {
-                    a[j + 1] = w
-                    j -= 1
-                } else {
-                    moving = false
-                }
-            }
-            a[j + 1] = v
-            k += 1
-        }
-        lo = hi
-    }
-    var width = block
-    var in_a = true
-    while width < n {
-        if in_a {
-            merge_plain_pass(mut t, reverse, buf, starts, keys, a, width, n)
-        } else {
-            merge_plain_pass(mut a, reverse, buf, starts, keys, t, width, n)
-        }
-        in_a = !in_a
-        width = width * 2
-    }
-    if in_a then a else t
 }
 
-fn merge_plain_pass(
-    mut dst: List[int],
+/// Tie-only insertion sort on `perm[lo..hi]` when all elements share the same
+/// 8-byte key at `word_off`.
+fn insert_sort_ties(
+    mut perm: List[int],
+    lo: int,
+    hi: int,
     reverse: bool,
     buf: List[byte],
-    starts: List[int],
-    keys: List[wrapping[u64]],
-    src: List[int],
-    width: int,
-    n: int,
+    word_off: int,
 ) {
-    var lo = 0
-    while lo < n {
-        let mid = if lo + width < n then lo + width else n
-        let hi = if mid + width < n then mid + width else n
-        var i = lo
-        var j = mid
-        var k = lo
-        while i < mid && j < hi {
-            let x = src[i]
-            let y = src[j]
-            if prefix_less(reverse, buf, starts, keys, y, x) {
-                dst[k] = y
-                j += 1
-            } else {
-                dst[k] = x
-                i += 1
-            }
-            k += 1
+    var i = lo + 1
+    while i < hi {
+        let cp = perm[i]
+        var j = i - 1
+        while j >= lo && plain_tie_less(reverse, buf, word_off, cp, perm[j]) {
+            perm[j + 1] = perm[j]
+            j -= 1
         }
-        while i < mid {
-            dst[k] = src[i]
-            i += 1
-            k += 1
-        }
-        while j < hi {
-            dst[k] = src[j]
-            j += 1
-            k += 1
-        }
-        lo = hi
+        perm[j + 1] = cp
+        i += 1
     }
+}
+
+/// Iterative 3-way Dutch National Flag quicksort on `keys[lo0..hi0]` + `perm[lo0..hi0]`.
+/// Compares only 64-bit `keys`; uses caller-owned `qlo`/`qhi` stack lists.
+fn qsort_keys(
+    mut keys: List[wrapping[u64]],
+    mut perm: List[int],
+    lo0: int,
+    hi0: int,
+    reverse: bool,
+    mut qlo: List[int],
+    mut qhi: List[int],
+) {
+    (mut qlo).push(lo0)
+    (mut qhi).push(hi0)
+    while qlo.len > 0 {
+        let lo = (mut qlo).pop() else 0
+        let hi = (mut qhi).pop() else 0
+        let cnt = hi - lo
+        if cnt <= 16 {
+            if cnt > 1 {
+                insert_sort_keys(mut keys, mut perm, lo, hi, reverse)
+            }
+            continue
+        }
+        let a = keys[lo]
+        let b = keys[lo + cnt / 2]
+        let c = keys[hi - 1]
+        let piv = if a <= b {
+            if b <= c {
+                b
+            } else if a <= c {
+                c
+            } else {
+                a
+            }
+        } else if a <= c {
+            a
+        } else if b <= c {
+            c
+        } else {
+            b
+        }
+        var lt = lo
+        var i = lo
+        var gt = hi
+        if reverse {
+            while i < gt {
+                let kv = keys[i]
+                if kv > piv {
+                    if i != lt {
+                        keys[i] = keys[lt]
+                        keys[lt] = kv
+                        let tp = perm[i]
+                        perm[i] = perm[lt]
+                        perm[lt] = tp
+                    }
+                    lt += 1
+                    i += 1
+                } else if kv < piv {
+                    gt -= 1
+                    keys[i] = keys[gt]
+                    keys[gt] = kv
+                    let tp = perm[i]
+                    perm[i] = perm[gt]
+                    perm[gt] = tp
+                } else {
+                    i += 1
+                }
+            }
+        } else {
+            while i < gt {
+                let kv = keys[i]
+                if kv < piv {
+                    if i != lt {
+                        keys[i] = keys[lt]
+                        keys[lt] = kv
+                        let tp = perm[i]
+                        perm[i] = perm[lt]
+                        perm[lt] = tp
+                    }
+                    lt += 1
+                    i += 1
+                } else if kv > piv {
+                    gt -= 1
+                    keys[i] = keys[gt]
+                    keys[gt] = kv
+                    let tp = perm[i]
+                    perm[i] = perm[gt]
+                    perm[gt] = tp
+                } else {
+                    i += 1
+                }
+            }
+        }
+        let left_n = lt - lo
+        let right_n = hi - gt
+        if left_n >= right_n {
+            if left_n > 1 {
+                (mut qlo).push(lo)
+                (mut qhi).push(lt)
+            }
+            if right_n > 1 {
+                (mut qlo).push(gt)
+                (mut qhi).push(hi)
+            }
+        } else {
+            if right_n > 1 {
+                (mut qlo).push(gt)
+                (mut qhi).push(hi)
+            }
+            if left_n > 1 {
+                (mut qlo).push(lo)
+                (mut qhi).push(lt)
+            }
+        }
+    }
+}
+
+/// Hybrid in-place American Flag MSD radix sort (for buckets > 256) +
+/// 3-way keys-only quicksort (for 17..256) + keys-only insertion sort (<= 16),
+/// over parallel primitive lists `keys` (in nested `region scratch`, freed on
+/// return) and `perm` (in caller's region, sorted directly in place).
+///
+/// Output encoding in `perm`:
+/// - `len <= 7`: `TAG_INLINE | (len << 56) | (key >> 8)` (all bytes inline;
+///   `emit_plain_fast` writes directly from `perm` without touching `starts` or `buf`)
+/// - `len >= 8`: `TAG_DIRECT | (off << 30) | len` (`emit_plain_fast` reads
+///   `buf[off..off+len]` directly without touching `starts`)
+fn sort_plain_index(reverse: bool, buf: List[byte], starts: List[int]) -> List[int] {
+    let n = starts.len - 1
+    var perm = List[int]()
+    (mut perm).reserve(n)
+    let one: int = 1
+    let tag_direct = one << 61
+    let tag_inline = one << 62
+    let len_mask = (one << 30) - 1
+    let mask255 = 255 as wrapping[u64]
+    region scratch {
+        var keys = List[wrapping[u64]]()
+        (mut keys).reserve(n)
+        var counts = List[int]()
+        var next = List[int]()
+        var ends = List[int]()
+        (mut counts).reserve(256)
+        (mut next).reserve(256)
+        (mut ends).reserve(256)
+        for _ in 0..256 {
+            (mut counts).push(0)
+            (mut next).push(0)
+            (mut ends).push(0)
+        }
+        let blen8 = buf.len - 8
+        var first_k0 = 0 as wrapping[u64]
+        var same_k0 = true
+        var min_b0 = 255
+        var max_b0 = 0
+        var i = 0
+        while i < n {
+            let s = starts[i]
+            let ln = starts[i + 1] - 1 - s
+            var k = 0 as wrapping[u64]
+            if ln > 0 {
+                if s >= 0 {
+                    if s <= blen8 {
+                        if s <= buf.len - 8 {
+                            let w = buf[s] as int as wrapping[u64] << 56 as wrapping[u64] |
+                                buf[s + 1] as int as wrapping[u64] << 48 as wrapping[u64] |
+                                buf[s + 2] as int as wrapping[u64] << 40 as wrapping[u64] |
+                                buf[s + 3] as int as wrapping[u64] << 32 as wrapping[u64] |
+                                buf[s + 4] as int as wrapping[u64] << 24 as wrapping[u64] |
+                                buf[s + 5] as int as wrapping[u64] << 16 as wrapping[u64] |
+                                buf[s + 6] as int as wrapping[u64] << 8 as wrapping[u64] |
+                                buf[s + 7] as int as wrapping[u64]
+                            if ln >= 8 {
+                                k = w
+                            } else {
+                                let sh = ((8 - ln) * 8) as wrapping[u64]
+                                k = w >> sh << sh
+                            }
+                        }
+                    } else {
+                        k = plain_key_at(buf, s, ln)
+                    }
+                }
+            }
+            if i == 0 {
+                first_k0 = k
+            } else if k != first_k0 {
+                same_k0 = false
+            }
+            let bv = (k >> 56 as wrapping[u64] & mask255) as int
+            counts[bv] = counts[bv] + 1
+            if bv < min_b0 {
+                min_b0 = bv
+            }
+            if bv > max_b0 {
+                max_b0 = bv
+            }
+            (mut keys).push(k)
+            if ln <= 7 {
+                let payload = (k >> 8 as wrapping[u64]) as int
+                (mut perm).push(tag_inline | ln << 56 | payload)
+            } else {
+                (mut perm).push(tag_direct | s << 30 | ln)
+            }
+            i += 1
+        }
+        var st_lo = List[int]()
+        var st_hi = List[int]()
+        var st_off = List[int]()
+        var st_sh = List[int]()
+        var qlo = List[int]()
+        var qhi = List[int]()
+        (mut st_lo).reserve(1024)
+        (mut st_hi).reserve(1024)
+        (mut st_off).reserve(1024)
+        (mut st_sh).reserve(1024)
+        (mut qlo).reserve(64)
+        (mut qhi).reserve(64)
+        (mut st_lo).push(0)
+        (mut st_hi).push(n)
+        (mut st_off).push(0)
+        (mut st_sh).push(56)
+        var have_hist = true
+        let radix_cutoff = 256
+        while st_lo.len > 0 {
+            let lo = (mut st_lo).pop() else 0
+            let hi = (mut st_hi).pop() else 0
+            let word_off = (mut st_off).pop() else 0
+            let sh = (mut st_sh).pop() else 0
+            let cnt = hi - lo
+            if sh >= 0 && cnt <= radix_cutoff {
+                if have_hist {
+                    var cb = min_b0
+                    while cb <= max_b0 {
+                        counts[cb] = 0
+                        cb += 1
+                    }
+                    have_hist = false
+                }
+                if cnt > 1 {
+                    if cnt <= 16 {
+                        insert_sort_keys(mut keys, mut perm, lo, hi, reverse)
+                    } else {
+                        qsort_keys(mut keys, mut perm, lo, hi, reverse, mut qlo, mut qhi)
+                    }
+                    // Resolve any equal-key runs left after key-only sorting.
+                    var p = lo
+                    while p + 1 < hi {
+                        if keys[p] == keys[p + 1] {
+                            var q = p + 2
+                            while q < hi && keys[q] == keys[p] {
+                                q += 1
+                            }
+                            if q - p <= 16 {
+                                insert_sort_ties(mut perm, p, q, reverse, buf, word_off)
+                            } else {
+                                (mut st_lo).push(p)
+                                (mut st_hi).push(q)
+                                (mut st_off).push(word_off)
+                                (mut st_sh).push(-1)
+                            }
+                            p = q
+                        } else {
+                            p += 1
+                        }
+                    }
+                }
+                continue
+            }
+            var same_key = true
+            var min_b = 255
+            var max_b = 0
+            if sh < 0 {
+                same_key = true
+            } else if have_hist {
+                same_key = same_k0
+                min_b = min_b0
+                max_b = max_b0
+                have_hist = false
+            } else {
+                let sh_u = sh as wrapping[u64]
+                let first_key = keys[lo]
+                var idx = lo
+                while idx < hi {
+                    let kv = keys[idx]
+                    if kv != first_key {
+                        same_key = false
+                    }
+                    let bv = (kv >> sh_u & mask255) as int
+                    counts[bv] = counts[bv] + 1
+                    if bv < min_b {
+                        min_b = bv
+                    }
+                    if bv > max_b {
+                        max_b = bv
+                    }
+                    idx += 1
+                }
+            }
+            if same_key {
+                if sh >= 0 {
+                    counts[min_b] = 0
+                }
+                let end_w = word_off + 8
+                let p0 = perm[lo]
+                var min_len = if p0 >= tag_inline then p0 >> 56 & 7 else p0 - tag_direct & len_mask
+                var max_len = min_len
+                var p = lo + 1
+                while p < hi {
+                    let pv = perm[p]
+                    let ln = if pv >= tag_inline then pv >> 56 & 7 else pv - tag_direct & len_mask
+                    if ln < min_len {
+                        min_len = ln
+                    }
+                    if ln > max_len {
+                        max_len = ln
+                    }
+                    p += 1
+                }
+                if max_len <= end_w && min_len == max_len {
+                    // Every line in [lo..hi) is bit-for-bit identical.
+                    continue
+                }
+                if min_len > end_w {
+                    var q = lo
+                    while q < hi {
+                        let raw_q = perm[q] - tag_direct
+                        let off_q = raw_q >> 30
+                        let ln_q = raw_q & len_mask
+                        keys[q] = plain_key_at(buf, off_q + end_w, ln_q - end_w)
+                        q += 1
+                    }
+                    (mut st_lo).push(lo)
+                    (mut st_hi).push(hi)
+                    (mut st_off).push(end_w)
+                    (mut st_sh).push(56)
+                    continue
+                }
+                // Mix of lengths <= word_off + 8 and > word_off + 8: partition into
+                // 10 buckets (0..8 exact lengths, 9 = strictly longer than word_off + 8).
+                var q = lo
+                while q < hi {
+                    let pv = perm[q]
+                    let ln = if pv >= tag_inline then pv >> 56 & 7 else pv - tag_direct & len_mask
+                    let rem = ln - word_off
+                    let d = if rem > 9 then 9 else rem
+                    counts[d] = counts[d] + 1
+                    q += 1
+                }
+                var pos = lo
+                if reverse {
+                    var d = 9
+                    while d >= 0 {
+                        next[d] = pos
+                        pos += counts[d]
+                        ends[d] = pos
+                        d -= 1
+                    }
+                } else {
+                    var d = 0
+                    while d <= 9 {
+                        next[d] = pos
+                        pos += counts[d]
+                        ends[d] = pos
+                        d += 1
+                    }
+                }
+                var b = 0
+                while b <= 9 {
+                    var cur_i = next[b]
+                    let b_end = ends[b]
+                    while cur_i < b_end {
+                        var ik = keys[cur_i]
+                        var ip = perm[cur_i]
+                        let ln0 = if ip >= tag_inline {
+                            ip >> 56 & 7
+                        } else {
+                            ip - tag_direct & len_mask
+                        }
+                        let rem0 = ln0 - word_off
+                        var dst_b = if rem0 > 9 then 9 else rem0
+                        if dst_b == b {
+                            cur_i += 1
+                        } else {
+                            while dst_b != b {
+                                let dst_i = next[dst_b]
+                                next[dst_b] = dst_i + 1
+                                let dk = keys[dst_i]
+                                let dp = perm[dst_i]
+                                keys[dst_i] = ik
+                                perm[dst_i] = ip
+                                ik = dk
+                                ip = dp
+                                let ln1 = if ip >= tag_inline {
+                                    ip >> 56 & 7
+                                } else {
+                                    ip - tag_direct & len_mask
+                                }
+                                let rem1 = ln1 - word_off
+                                dst_b = if rem1 > 9 then 9 else rem1
+                            }
+                            keys[cur_i] = ik
+                            perm[cur_i] = ip
+                            cur_i += 1
+                        }
+                    }
+                    next[b] = b_end
+                    b += 1
+                }
+                let b9_cnt = counts[9]
+                let b9_hi = ends[9]
+                let b9_lo = b9_hi - b9_cnt
+                var c_i = 0
+                while c_i <= 9 {
+                    counts[c_i] = 0
+                    c_i += 1
+                }
+                if b9_cnt > 1 {
+                    var r = b9_lo
+                    while r < b9_hi {
+                        let raw_r = perm[r] - tag_direct
+                        let off_r = raw_r >> 30
+                        let ln_r = raw_r & len_mask
+                        keys[r] = plain_key_at(buf, off_r + end_w, ln_r - end_w)
+                        r += 1
+                    }
+                    (mut st_lo).push(b9_lo)
+                    (mut st_hi).push(b9_hi)
+                    (mut st_off).push(end_w)
+                    (mut st_sh).push(56)
+                }
+                continue
+            }
+            if min_b == max_b {
+                counts[min_b] = 0
+                if sh > 0 {
+                    (mut st_lo).push(lo)
+                    (mut st_hi).push(hi)
+                    (mut st_off).push(word_off)
+                    (mut st_sh).push(sh - 8)
+                }
+                continue
+            }
+            let sh_u = sh as wrapping[u64]
+            var pos = lo
+            if reverse {
+                var b = max_b
+                while b >= min_b {
+                    next[b] = pos
+                    pos += counts[b]
+                    ends[b] = pos
+                    b -= 1
+                }
+            } else {
+                var b = min_b
+                while b <= max_b {
+                    next[b] = pos
+                    pos += counts[b]
+                    ends[b] = pos
+                    b += 1
+                }
+            }
+            var b = min_b
+            while b <= max_b {
+                var cur_i = next[b]
+                let b_end = ends[b]
+                while cur_i < b_end {
+                    var ik = keys[cur_i]
+                    var dst_b = (ik >> sh_u & mask255) as int
+                    if dst_b == b {
+                        cur_i += 1
+                    } else {
+                        var ip = perm[cur_i]
+                        while dst_b != b {
+                            let dst_i = next[dst_b]
+                            next[dst_b] = dst_i + 1
+                            let dk = keys[dst_i]
+                            let dp = perm[dst_i]
+                            keys[dst_i] = ik
+                            perm[dst_i] = ip
+                            ik = dk
+                            ip = dp
+                            dst_b = (ik >> sh_u & mask255) as int
+                        }
+                        keys[cur_i] = ik
+                        perm[cur_i] = ip
+                        cur_i += 1
+                    }
+                }
+                next[b] = b_end
+                b += 1
+            }
+            let next_sh = if sh > 0 then sh - 8 else -1
+            var big_b = -1
+            var big_c = 1
+            var b2 = min_b
+            while b2 <= max_b {
+                let bc = counts[b2]
+                if bc > big_c {
+                    big_c = bc
+                    big_b = b2
+                }
+                b2 += 1
+            }
+            if big_b >= 0 {
+                let s_hi = ends[big_b]
+                let s_lo = s_hi - counts[big_b]
+                (mut st_lo).push(s_lo)
+                (mut st_hi).push(s_hi)
+                (mut st_off).push(word_off)
+                (mut st_sh).push(next_sh)
+            }
+            var b3 = min_b
+            while b3 <= max_b {
+                let bc = counts[b3]
+                counts[b3] = 0
+                if bc > 1 && b3 != big_b {
+                    let s_hi = ends[b3]
+                    let s_lo = s_hi - bc
+                    if sh == 0 && bc <= 16 {
+                        insert_sort_ties(mut perm, s_lo, s_hi, reverse, buf, word_off)
+                    } else {
+                        (mut st_lo).push(s_lo)
+                        (mut st_hi).push(s_hi)
+                        (mut st_off).push(word_off)
+                        (mut st_sh).push(next_sh)
+                    }
+                }
+                b3 += 1
+            }
+        }
+    }
+    perm
 }
 
 // ------------------------------------------------------------- the output
@@ -1730,6 +2281,283 @@ fn put_part(out: bore.Out, fd: int, ob: List[byte], n: int) -> () ! {io} {
     }
 }
 
+/// Fast output path for packed plain permutations from `sort_plain_index`.
+/// `TAG_INLINE` entries carry lines of length 0..7 directly in `perm[k]` (zero
+/// `starts` or `buf` loads); `TAG_DIRECT` entries carry `(off, len)` directly
+/// (zero `starts` loads, length >= 8).
+fn emit_plain_fast(
+    buf: List[byte],
+    perm: List[int],
+    out: bore.Out,
+    fd: int,
+    delim: byte,
+    unique: bool,
+) -> () ! {io} {
+    let one: int = 1
+    let tag_direct = one << 61
+    let tag_inline = one << 62
+    let len_mask = (one << 30) - 1
+    var ob = fresh_buffer()
+    let cap = ob.len
+    var n = 0
+    var last_raw = -1
+    var last_s = -1
+    var last_len = -1
+    var k = 0
+    while k < perm.len {
+        let x = perm[k]
+        k += 1
+        if x >= tag_inline {
+            if unique && x == last_raw {
+                continue
+            }
+            last_raw = x
+            last_s = -1
+            let ln = x >> 56 & 7
+            if ln == 0 {
+                ob[n] = delim
+                n += 1
+                if n == cap {
+                    put_out(out, fd, ob)?
+                    n = 0
+                }
+            } else if n <= cap - 8 {
+                if n >= 0 {
+                    if n <= ob.len - 8 {
+                        ob[n] = (x >> 48) as byte
+                        ob[n + 1] = (x >> 40) as byte
+                        ob[n + 2] = (x >> 32) as byte
+                        ob[n + 3] = (x >> 24) as byte
+                        ob[n + 4] = (x >> 16) as byte
+                        ob[n + 5] = (x >> 8) as byte
+                        ob[n + 6] = x as byte
+                    }
+                }
+                ob[n + ln] = delim
+                n += ln + 1
+                if n == cap {
+                    put_out(out, fd, ob)?
+                    n = 0
+                }
+            } else {
+                var j = 0
+                while j < ln {
+                    ob[n] = (x >> (6 - j) * 8) as byte
+                    n += 1
+                    if n == cap {
+                        put_out(out, fd, ob)?
+                        n = 0
+                    }
+                    j += 1
+                }
+                ob[n] = delim
+                n += 1
+                if n == cap {
+                    put_out(out, fd, ob)?
+                    n = 0
+                }
+            }
+            continue
+        }
+        let raw = x - tag_direct
+        let s = raw >> 30
+        let ln = raw & len_mask
+        let e = s + ln
+        if unique && last_s >= 0 && ln == last_len && bytes_eq(buf, last_s, s, ln) {
+            continue
+        }
+        last_raw = -1
+        last_s = s
+        last_len = ln
+        if ln + 1 <= cap - n {
+            if ln >= 16 {
+                var sp = s
+                var dp = n
+                while sp <= e - 16 {
+                    if dp >= 0 {
+                        if sp >= 0 {
+                            if dp <= ob.len - 16 {
+                                if sp <= buf.len - 16 {
+                                    let b0 = buf[sp]
+                                    let b1 = buf[sp + 1]
+                                    let b2 = buf[sp + 2]
+                                    let b3 = buf[sp + 3]
+                                    let b4 = buf[sp + 4]
+                                    let b5 = buf[sp + 5]
+                                    let b6 = buf[sp + 6]
+                                    let b7 = buf[sp + 7]
+                                    let b8 = buf[sp + 8]
+                                    let b9 = buf[sp + 9]
+                                    let b10 = buf[sp + 10]
+                                    let b11 = buf[sp + 11]
+                                    let b12 = buf[sp + 12]
+                                    let b13 = buf[sp + 13]
+                                    let b14 = buf[sp + 14]
+                                    let b15 = buf[sp + 15]
+                                    ob[dp] = b0
+                                    ob[dp + 1] = b1
+                                    ob[dp + 2] = b2
+                                    ob[dp + 3] = b3
+                                    ob[dp + 4] = b4
+                                    ob[dp + 5] = b5
+                                    ob[dp + 6] = b6
+                                    ob[dp + 7] = b7
+                                    ob[dp + 8] = b8
+                                    ob[dp + 9] = b9
+                                    ob[dp + 10] = b10
+                                    ob[dp + 11] = b11
+                                    ob[dp + 12] = b12
+                                    ob[dp + 13] = b13
+                                    ob[dp + 14] = b14
+                                    ob[dp + 15] = b15
+                                }
+                            }
+                        }
+                    }
+                    sp += 16
+                    dp += 16
+                }
+                if sp < e {
+                    let st = e - 16
+                    let dt = n + ln - 16
+                    if dt >= 0 {
+                        if st >= 0 {
+                            if dt <= ob.len - 16 {
+                                if st <= buf.len - 16 {
+                                    let b0 = buf[st]
+                                    let b1 = buf[st + 1]
+                                    let b2 = buf[st + 2]
+                                    let b3 = buf[st + 3]
+                                    let b4 = buf[st + 4]
+                                    let b5 = buf[st + 5]
+                                    let b6 = buf[st + 6]
+                                    let b7 = buf[st + 7]
+                                    let b8 = buf[st + 8]
+                                    let b9 = buf[st + 9]
+                                    let b10 = buf[st + 10]
+                                    let b11 = buf[st + 11]
+                                    let b12 = buf[st + 12]
+                                    let b13 = buf[st + 13]
+                                    let b14 = buf[st + 14]
+                                    let b15 = buf[st + 15]
+                                    ob[dt] = b0
+                                    ob[dt + 1] = b1
+                                    ob[dt + 2] = b2
+                                    ob[dt + 3] = b3
+                                    ob[dt + 4] = b4
+                                    ob[dt + 5] = b5
+                                    ob[dt + 6] = b6
+                                    ob[dt + 7] = b7
+                                    ob[dt + 8] = b8
+                                    ob[dt + 9] = b9
+                                    ob[dt + 10] = b10
+                                    ob[dt + 11] = b11
+                                    ob[dt + 12] = b12
+                                    ob[dt + 13] = b13
+                                    ob[dt + 14] = b14
+                                    ob[dt + 15] = b15
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                // TAG_DIRECT always has ln >= 8, so 8 <= ln <= 15: two 8-byte copies.
+                if n >= 0 {
+                    if s >= 0 {
+                        if n <= ob.len - 8 {
+                            if s <= buf.len - 8 {
+                                let b0 = buf[s]
+                                let b1 = buf[s + 1]
+                                let b2 = buf[s + 2]
+                                let b3 = buf[s + 3]
+                                let b4 = buf[s + 4]
+                                let b5 = buf[s + 5]
+                                let b6 = buf[s + 6]
+                                let b7 = buf[s + 7]
+                                ob[n] = b0
+                                ob[n + 1] = b1
+                                ob[n + 2] = b2
+                                ob[n + 3] = b3
+                                ob[n + 4] = b4
+                                ob[n + 5] = b5
+                                ob[n + 6] = b6
+                                ob[n + 7] = b7
+                            }
+                        }
+                    }
+                }
+                let st = e - 8
+                let dt = n + ln - 8
+                if dt >= 0 {
+                    if st >= 0 {
+                        if dt <= ob.len - 8 {
+                            if st <= buf.len - 8 {
+                                let b0 = buf[st]
+                                let b1 = buf[st + 1]
+                                let b2 = buf[st + 2]
+                                let b3 = buf[st + 3]
+                                let b4 = buf[st + 4]
+                                let b5 = buf[st + 5]
+                                let b6 = buf[st + 6]
+                                let b7 = buf[st + 7]
+                                ob[dt] = b0
+                                ob[dt + 1] = b1
+                                ob[dt + 2] = b2
+                                ob[dt + 3] = b3
+                                ob[dt + 4] = b4
+                                ob[dt + 5] = b5
+                                ob[dt + 6] = b6
+                                ob[dt + 7] = b7
+                            }
+                        }
+                    }
+                }
+            }
+            ob[n + ln] = delim
+            n += ln + 1
+            if n == cap {
+                put_out(out, fd, ob)?
+                n = 0
+            }
+        } else {
+            var sp = s
+            while sp < e {
+                let space = cap - n
+                let rem = e - sp
+                let take_n = if rem < space then rem else space
+                let end_sp = sp + take_n
+                var dp = n
+                while sp < end_sp {
+                    if dp >= 0 {
+                        if sp >= 0 {
+                            if dp < ob.len {
+                                if sp < buf.len {
+                                    ob[dp] = buf[sp]
+                                }
+                            }
+                        }
+                    }
+                    sp += 1
+                    dp += 1
+                }
+                n = dp
+                if n == cap {
+                    put_out(out, fd, ob)?
+                    n = 0
+                }
+            }
+            ob[n] = delim
+            n += 1
+            if n == cap {
+                put_out(out, fd, ob)?
+                n = 0
+            }
+        }
+    }
+    put_part(out, fd, ob, n)?
+}
+
 /// Write the held lines in `perm`'s order, each with its delimiter,
 /// dropping under `-u` every line whose keys equal the last one kept.
 /// Everything is taken by READ, so a caller inside a `region` may pass
@@ -1743,6 +2571,12 @@ fn emit_lines(
     fd: int,
 ) -> () ! {io} {
     if perm.len == 0 {
+        return
+    }
+    let one: int = 1
+    let tag_direct = one << 61
+    if perm[0] >= tag_direct {
+        emit_plain_fast(buf, perm, out, fd, c.delim, c.unique)?
         return
     }
     var ob = fresh_buffer()
