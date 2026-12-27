@@ -1,0 +1,215 @@
+#!/usr/bin/env python3
+"""Deterministic work-counting and edge-case checks for sort optimizations.
+
+Uses tools/make-sort-probe's PHASE region-byte counters (read_bytes,
+index_bytes, sort_bytes, emit_bytes) and byte-exact output checks.
+When --reference is given, also asserts identical output against GNU 9.11.
+"""
+import argparse
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+
+PHASE_RE = re.compile(
+    rb"PHASE read_ns=(\d+) index_ns=(\d+) sort_ns=(\d+) emit_ns=(\d+) "
+    rb"read_bytes=(\d+) index_bytes=(\d+) sort_bytes=(\d+) emit_bytes=(\d+)"
+)
+
+
+def parse_phase(stderr):
+    m = PHASE_RE.search(stderr)
+    if not m:
+        raise ValueError(f"missing PHASE line in probe stderr: {stderr[:300]!r}")
+    keys = (
+        "read_ns", "index_ns", "sort_ns", "emit_ns",
+        "read_bytes", "index_bytes", "sort_bytes", "emit_bytes",
+    )
+    return {k: int(v) for k, v in zip(keys, m.groups())}
+
+
+def run_prog(binary, options, env, cwd, stdin_data=None, stdin_path=None):
+    if stdin_path is not None:
+        with open(stdin_path, "rb") as fh:
+            return subprocess.run(
+                [str(binary)] + options,
+                stdin=fh,
+                env=env,
+                cwd=cwd,
+                capture_output=True,
+                timeout=120,
+            )
+    return subprocess.run(
+        [str(binary)] + options,
+        input=stdin_data,
+        env=env,
+        cwd=cwd,
+        capture_output=True,
+        timeout=120,
+    )
+
+
+def check_output(got, expected, binary_ref, options, env, cwd, stdin_data=None, stdin_path=None):
+    if got.returncode != 0:
+        return False, f"exit={got.returncode}"
+    if got.stdout != expected:
+        return False, f"stdout mismatch (len {len(got.stdout)} vs {len(expected)})"
+    if binary_ref is not None:
+        ref = run_prog(binary_ref, options, env, cwd, stdin_data=stdin_data, stdin_path=stdin_path)
+        if (got.returncode, got.stdout) != (ref.returncode, ref.stdout) or ref.stderr != b"":
+            return False, f"oracle mismatch (ref exit={ref.returncode})"
+    return True, ""
+
+
+def make_lines(count, width=65, trailing_nl=True):
+    # Deterministic unsorted lines whose total size exceeds a power-of-two boundary.
+    lines = []
+    step = 919
+    v = 0
+    pad = max(0, width - 15)
+    tail = b"x" * pad
+    for i in range(count):
+        lines.append(f"{v:06d} {i:08d}".encode() + tail)
+        v = (v + step) % 1000000
+    body = b"\n".join(lines)
+    if trailing_nl:
+        body += b"\n"
+    expected = b"\n".join(sorted(lines)) + b"\n"
+    return body, expected
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--binary", type=Path, required=True)
+    p.add_argument("--probe", type=Path, required=True)
+    p.add_argument("--reference", type=Path)
+    p.add_argument("--work", type=Path, required=True)
+    args = p.parse_args()
+
+    work = args.work.resolve()
+    if work in (Path("/"), Path.home()):
+        raise ValueError("unsafe work directory")
+    for sub in ("home", "tmp", "data"):
+        (work / sub).mkdir(parents=True, exist_ok=True)
+    env = {
+        "PATH": "/usr/bin:/bin",
+        "LC_ALL": "C",
+        "_POSIX2_VERSION": "200112",
+        "SHELL": "/bin/sh",
+        "HOME": str(work / "home"),
+        "TMPDIR": str(work / "tmp"),
+    }
+    binary = args.binary.resolve()
+    probe = args.probe.resolve()
+    ref = args.reference.resolve() if args.reference else None
+    if ref is not None:
+        ver = subprocess.run(
+            [str(ref), "--version"], env=env, capture_output=True, check=True
+        ).stdout.splitlines()[0]
+        if ver != b"sort (GNU coreutils) 9.11":
+            raise ValueError("reference must be GNU coreutils 9.11")
+
+    failures = []
+
+    def report(name, ok, detail):
+        print(f"{'PASS' if ok else 'FAIL'} {name} {detail}", flush=True)
+        if not ok:
+            failures.append(name)
+
+    # 1. File read allocation: 16,385 lines * 66 B = 1,081,410 B (just past 1 MiB).
+    # Unreserved doubling allocates ~4 MiB; exact read stays near 1.0x.
+    body_1m, exp_1m = make_lines(16385, width=65, trailing_nl=True)
+    f_1m = work / "data" / "file_1m.txt"
+    f_1m.write_bytes(body_1m)
+    got = run_prog(probe, [str(f_1m)], env, work)
+    ok, err = check_output(got, exp_1m, ref, [str(f_1m)], env, work)
+    if ok:
+        ph = parse_phase(got.stderr)
+        limit = int(len(body_1m) * 1.25) + 4096
+        ok = ph["read_bytes"] <= limit
+        report("sort-read-bytes-file", ok, f"read_bytes={ph['read_bytes']} limit={limit} size={len(body_1m)}")
+    else:
+        report("sort-read-bytes-file", False, err)
+
+    # 2. Regular-file stdin read allocation: same 1 MiB+ file redirected on fd 0.
+    got = run_prog(probe, [], env, work, stdin_path=f_1m)
+    ok, err = check_output(got, exp_1m, ref, [], env, work, stdin_path=f_1m)
+    if ok:
+        ph = parse_phase(got.stderr)
+        limit = int(len(body_1m) * 1.25) + 4096
+        ok = ph["read_bytes"] <= limit
+        report("sort-read-bytes-stdin", ok, f"read_bytes={ph['read_bytes']} limit={limit} size={len(body_1m)}")
+    else:
+        report("sort-read-bytes-stdin", False, err)
+
+    # 3. No trailing newline: must not reallocate/double buf to append a newline.
+    body_nonl, exp_nonl = make_lines(16385, width=65, trailing_nl=False)
+    f_nonl = work / "data" / "file_1m_nonl.txt"
+    f_nonl.write_bytes(body_nonl)
+    got = run_prog(probe, [str(f_nonl)], env, work)
+    ok, err = check_output(got, exp_nonl, ref, [str(f_nonl)], env, work)
+    if ok:
+        ph = parse_phase(got.stderr)
+        limit = int(len(body_nonl) * 1.25) + 4096
+        ok = ph["read_bytes"] <= limit
+        report("sort-read-bytes-nonl", ok, f"read_bytes={ph['read_bytes']} limit={limit} size={len(body_nonl)}")
+    else:
+        report("sort-read-bytes-nonl", False, err)
+
+    # 4. Line index allocation: 65,537 short lines (just past 65,536).
+    # Unreserved starts doubles to 131,072 * 8 + prior buffers (~2 MiB); reserved is ~524 KiB.
+    body_idx, exp_idx = make_lines(65537, width=16, trailing_nl=True)
+    f_idx = work / "data" / "file_65k_lines.txt"
+    f_idx.write_bytes(body_idx)
+    got = run_prog(probe, [str(f_idx)], env, work)
+    ok, err = check_output(got, exp_idx, ref, [str(f_idx)], env, work)
+    if ok:
+        ph = parse_phase(got.stderr)
+        limit = int((65537 + 2) * 8 * 1.25) + 4096
+        ok = ph["index_bytes"] <= limit
+        report("sort-index-bytes", ok, f"index_bytes={ph['index_bytes']} limit={limit} lines=65537")
+    else:
+        report("sort-index-bytes", False, err)
+
+    # 5. Output buffer boundary edge cases (lines spanning 64 KiB, exact fit, NULs, -z, -u).
+    edge_cases = [
+        ("long-line-over-64k", [], [b"b" * 70000, b"a" * 65535, b"a" * 65536, b"a" * 65537, b""], b"\n"),
+        ("exact-64k-boundary", [], [b"x" * 65535, b"y" * 65535, b"a" * 65534, b"z"], b"\n"),
+        ("nul-bytes-in-lines", [], [b"b\x00a", b"b", b"b\x00", b"a\x00\x00c", b""], b"\n"),
+        ("zero-terminated-long", ["-z"], [b"c\n" * 40000, b"a\n" * 35000, b"b"], b"\x00"),
+        ("unique-across-64k", ["-u"], [b"a" * 40000, b"b" * 40000, b"a" * 40000, b"b" * 40000], b"\n"),
+    ]
+    edge_bad = []
+    for name, opts, lines, delim in edge_cases:
+        data = delim.join(lines) + delim
+        if "-u" in opts:
+            exp = delim.join(sorted(set(lines))) + delim
+        else:
+            exp = delim.join(sorted(lines)) + delim
+        got = run_prog(binary, opts, env, work, stdin_data=data)
+        ok, err = check_output(got, exp, ref, opts, env, work, stdin_data=data)
+        if not ok or got.stderr != b"":
+            edge_bad.append(f"{name}:{err or 'stderr'}")
+    report("sort-emit-edges", not edge_bad, "ok" if not edge_bad else ",".join(edge_bad))
+
+    # 6. Empty input must not allocate an output buffer in emit_lines.
+    got = run_prog(probe, [], env, work, stdin_data=b"")
+    ok, err = check_output(got, b"", ref, [], env, work, stdin_data=b"")
+    if ok:
+        ph = parse_phase(got.stderr)
+        ok = ph["emit_bytes"] == 0
+        report("sort-empty-emit-bytes", ok, f"emit_bytes={ph['emit_bytes']} limit=0")
+    else:
+        report("sort-empty-emit-bytes", False, err)
+
+    return int(bool(failures))
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        print(f"FAIL sort-work-test {error}", flush=True)
+        raise SystemExit(1)
