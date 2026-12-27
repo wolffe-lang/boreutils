@@ -1,0 +1,222 @@
+# Additional differential cases for sort optimization paths.
+# Every case is byte-compared against GNU coreutils 9.11 via:
+#   tools/difftest --cases tests/cases-extra sort
+# Never states hand-computed expectations; the GNU binary is the oracle.
+
+# ------------------------------------------------------------ plain & prefix ties (> 4096 lines & small)
+
+[[case]]
+name = "plain prefix ties past 8 and 16 bytes"
+stdin = "abcdefgh12345678b\nabcdefgh12345678a\nabcdefgh12345678\nabcdefgh\nabcdefgh0\nabcdefgh\u0000\nabcdefgh\u0000a\n"
+stdin_repeat = 700
+
+[[case]]
+name = "plain prefix ties reversed"
+args = ["-r"]
+stdin = "abcdefgh12345678b\nabcdefgh12345678a\nabcdefgh12345678\nabcdefgh\nabcdefgh0\nabcdefgh\u0000\nabcdefgh\u0000a\n"
+stdin_repeat = 700
+
+[[case]]
+name = "plain unique with prefix ties and NULs"
+args = ["-u"]
+stdin = "a\u0000b\na\u0000\na\na\u0000b\n\u0000\n\n\u0000\u0000\nabcdefgh1\nabcdefgh2\nabcdefgh1\n"
+stdin_repeat = 600
+
+[[case]]
+name = "plain no final newline large"
+stdin = "zzz99999\naaa00000\nmmm55555\naaa00001\nzzz99998"
+stdin_repeat = 1000
+
+[[case]]
+name = "plain high bytes and NULs reversed"
+args = ["-r"]
+stdin = "\u0000\n\n\u0000a\na\u0000\na\n~\n\u007f\n"
+stdin_repeat = 800
+
+[[case]]
+name = "zero-terminated with embedded newlines and ties"
+args = ["-z"]
+stdin = "a\nb\u0000a\na\u0000a\u0000a\n\u0000b\nc\u0000a\nb\u0000"
+stdin_repeat = 800
+
+[[case]]
+name = "zero-terminated reversed unique"
+args = ["-zru"]
+stdin = "abcdefgh1\u0000abcdefgh2\u0000abcdefgh\u0000abcdefgh1\u0000\u0000"
+stdin_repeat = 1000
+
+# ------------------------------------------------------------ keyed sorts (-t, -k, offsets, per-key flags, missing fields, -s, -u)
+
+[[case]]
+name = "tab space k2,2 with missing fields and empty fields"
+args = ["-t", " ", "-k2,2"]
+stdin = "a b c\nd  e\nf\ng b a\nh b\ni a z\nj  a\n a b\n  a\n"
+stdin_repeat = 600
+
+[[case]]
+name = "tab space k2,2 stable preserves input order on ties"
+args = ["-s", "-t", " ", "-k2,2"]
+stdin = "z1 same 9\na2 same 1\nm3 same 5\nb4 diff 2\nc5\nd6 \n"
+stdin_repeat = 800
+
+[[case]]
+name = "tab space k2,2 unique keeps first in input order"
+args = ["-u", "-t", " ", "-k2,2"]
+stdin = "z1 same 9\na2 same 1\nm3 same 5\nb4 diff 2\nc5\nd6 \n"
+stdin_repeat = 800
+
+[[case]]
+name = "tab space k2,2r reversed key with forward last resort"
+args = ["-t", " ", "-k2,2r"]
+stdin = "z same\na same\nm same\nb alpha\nc zeta\nd\n"
+stdin_repeat = 800
+
+[[case]]
+name = "global -r with k2,2 reversed key and reversed last resort"
+args = ["-r", "-t", " ", "-k2,2"]
+stdin = "z same\na same\nm same\nb alpha\nc zeta\nd\n"
+stdin_repeat = 800
+
+[[case]]
+name = "blank k2 to end of line with ragged spaces and tabs"
+args = ["-k2"]
+stdin = "a   b c\na\tb c\na  a z\nonlyone\n  lead  second\n\tlead\tsecond\n"
+stdin_repeat = 800
+
+[[case]]
+name = "blank stable k1,1 with leading blanks and ties"
+args = ["-s", "-k1,1"]
+stdin = "foo 3\nfoo 1\n foo 2\n\tfoo 4\nbar 9\nbar 0\n\n   \n"
+stdin_repeat = 700
+
+[[case]]
+name = "blank k1b,1 with ignore leading blanks"
+args = ["-k1b,1"]
+stdin = "  b 1\na 2\n\ta 1\n   b 0\nc\n"
+stdin_repeat = 900
+
+[[case]]
+name = "key with character offsets crossing field boundary"
+args = ["-t:", "-k1.2,1.5"]
+stdin = "xab:cd\nyab:cc\nzab:ce\naa\nb\ncab:cd\n"
+stdin_repeat = 800
+
+[[case]]
+name = "key with end before start is empty"
+args = ["-t:", "-k2,1"]
+stdin = "c:a\na:z\nb:m\n"
+stdin_repeat = 1500
+
+[[case]]
+name = "multi-key sort with mixed per-key flags"
+args = ["-t:", "-k2,2f", "-k3,3nr", "-k1,1"]
+stdin = "z:Alpha:10\na:alpha:2\nb:ALPHA:10\nc:beta:-5\nd:Beta:0\ne:beta:-0.0\nf:beta:100\n"
+stdin_repeat = 700
+
+[[case]]
+name = "keyed with NUL bytes inside keys"
+args = ["-t:", "-k2,2"]
+stdin = "1:a\u0000b:z\n2:a:z\n3:a\u0000:z\n4:a\u0000a:z\n5:abcdefgh\u0000:z\n6:abcdefgh:z\n"
+stdin_repeat = 800
+
+[[case]]
+name = "keyed zero-terminated where newline is a blank"
+args = ["-z", "-k2,2"]
+stdin = "a\nb c\u0000a c b\u0000a\na z\u0000a\tb x\u0000"
+stdin_repeat = 1100
+
+# ------------------------------------------------------------ fold (-f), dict (-d), nonprint (-i)
+
+[[case]]
+name = "fold case large with last resort distinguishing case"
+args = ["-f"]
+stdin = "abc\nABC\nAbc\naBc\nabC\nabcdefghI\nabcdefghi\nabcdefgh\n"
+stdin_repeat = 600
+
+[[case]]
+name = "fold case reversed and unique"
+args = ["-fru"]
+stdin = "b\nB\na\nA\nabcdefgh1\nABCDEFGH1\nABCDEFGH2\n"
+stdin_repeat = 700
+
+[[case]]
+name = "dictionary order large with punctuation and spaces"
+args = ["-d"]
+stdin = "a-b\nab\na_b\na b\n!@#a\n123\n---123\nA-B\n"
+stdin_repeat = 600
+
+[[case]]
+name = "dictionary fold combined"
+args = ["-df"]
+stdin = "a-B\nAb\na_b!\nA B\n--ab\n"
+stdin_repeat = 900
+
+[[case]]
+name = "ignore nonprinting large"
+args = ["-i"]
+stdin = "\u0001a\na\n\u0002a\n\u007fa\nb\n\u0001\u0002b\n"
+stdin_repeat = 800
+
+# ------------------------------------------------------------ numeric (-n), human (-h), month (-M)
+
+[[case]]
+name = "numeric wide range positives negatives zeros decimals and huge"
+args = ["-n"]
+stdin = "0\n-0\n0.00\n-0.000\nabc\n-abc\n1\n-1\n10\n-10\n2\n-2\n0.5\n0.05\n-0.5\n-0.05\n123456789012345678901\n123456789012345678902\n-123456789012345678901\n-123456789012345678902\n0.000000000000000001\n0.000000000000000002\n10000000000000000000000000000000000000000\n"
+stdin_repeat = 250
+
+[[case]]
+name = "numeric all-zero text with last resort"
+args = ["-n"]
+stdin = "zebra\napple\nbanana\n000\n-0.0\n0\n"
+stdin_repeat = 800
+
+[[case]]
+name = "numeric reversed stable"
+args = ["-nrs"]
+stdin = "10 a\n10 b\n2 c\n-5 d\n-5 e\n0 f\n-0 g\nfoo h\n"
+stdin_repeat = 600
+
+[[case]]
+name = "numeric unique keeps first zero"
+args = ["-nu"]
+stdin = "abc\n0\n-0.0\n1.0\n1.00\n-2\n-2.0\n"
+stdin_repeat = 700
+
+[[case]]
+name = "numeric key column with blanks and signs"
+args = ["-t:", "-k2,2n"]
+stdin = "a: 10\nb: -2\nc: 0\nd: -0.0\ne: text\nf: 10.5\ng: 10.05\nh: 100\n"
+stdin_repeat = 600
+
+[[case]]
+name = "human numeric positive negative suffixes and ties"
+args = ["-h"]
+stdin = "0\n-0K\n1\n1K\n1k\n2K\n1M\n1G\n1T\n-1\n-1K\n-2K\n-1M\n-1G\n1.5K\n1.50K\n-1.5M\nfoo\n"
+stdin_repeat = 300
+
+[[case]]
+name = "month sort large with case and unknowns"
+args = ["-M"]
+stdin = "JAN 1\njan 2\nFeb 3\nMAR 4\nDEC 5\nfoo 6\n  apr 7\nnov 8\n"
+stdin_repeat = 600
+
+# ------------------------------------------------------------ external merge (-S 64K) and -m
+
+[[case]]
+name = "external merge keyed stable across many runs"
+args = ["-S", "64K", "--batch-size=3", "-s", "-t:", "-k2,2"]
+stdin = "1:k3:a\n2:k1:b\n3:k2:c\n4:k1:d\n5:k3:e\n6:k2:f\n"
+stdin_repeat = 3000
+
+[[case]]
+name = "external merge numeric reversed unique"
+args = ["-S", "64K", "--batch-size=4", "-nru"]
+stdin = "100 a\n-5 b\n0 c\n42 d\n42 e\n-5 f\n0.0 g\n999 h\n"
+stdin_repeat = 2500
+
+[[case]]
+name = "external merge folded case with ties"
+args = ["-S", "64K", "--batch-size=3", "-f"]
+stdin = "Delta 1\ndelta 2\nALPHA 3\nalpha 4\nBeta 5\nBETA 6\n"
+stdin_repeat = 3000
