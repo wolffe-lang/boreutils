@@ -326,6 +326,103 @@ def main():
         ok_short = (out_short == exp_short) and (ir_short <= limit_short)
         report("sort-plain-insns-short", ok_short, f"Ir={ir_short} limit={limit_short} eq={out_short == exp_short}")
 
+        # 11. Stage 3 keyed / -f / -n instruction-count ceilings on 1 MiB text + numeric corpora.
+        keyed_cg = [
+            ("sort-keyed-insns-tk22", ["-t", " ", "-k2,2"], cg_big, 22_000_000),
+            ("sort-keyed-insns-k2", ["-k2"], cg_big, 18_000_000),
+            ("sort-keyed-insns-sk11", ["-s", "-k1,1"], cg_big, 18_000_000),
+            ("sort-keyed-insns-f", ["-f"], cg_big, 16_000_000),
+            ("sort-keyed-insns-n", ["-n"], cg_big, 16_000_000),
+        ]
+        # Numeric corpus with real negatives, zeros, decimals, and large ints (16,384 lines).
+        rng_n = random.Random(0x4E554D)
+        num_lines = []
+        for idx in range(16384):
+            kind = idx % 8
+            if kind == 0:
+                num_lines.append(f"-{rng_n.randint(1, 999999999)}.{rng_n.randint(0, 9999):04d} tag{idx}".encode())
+            elif kind == 1:
+                num_lines.append(f"{rng_n.randint(1, 999999999)}.{rng_n.randint(0, 9999):04d} tag{idx}".encode())
+            elif kind == 2:
+                num_lines.append(f"  {rng_n.randint(-50, 50)} tag{idx}".encode())
+            elif kind == 3:
+                num_lines.append(f"0.0000{rng_n.randint(0, 999):03d} tag{idx}".encode())
+            elif kind == 4:
+                num_lines.append(f"-0.0000{rng_n.randint(0, 999):03d} tag{idx}".encode())
+            elif kind == 5:
+                num_lines.append(f"{rng_n.randint(10**14, 10**15)} tag{idx}".encode())
+            elif kind == 6:
+                num_lines.append(f"alpha{idx % 37} tag{idx}".encode())
+            else:
+                num_lines.append(f"-0.00 tag{idx}".encode())
+        cg_num = work / "data" / "cg_num.txt"
+        cg_num.write_bytes(b"\n".join(num_lines) + b"\n")
+        keyed_cg.append(("sort-keyed-insns-n-real", ["-n"], cg_num, 24_000_000))
+
+        for name, opts, fpath, limit in keyed_cg:
+            ir_val, out_val = callgrind_ir(binary, opts + [str(fpath)], env, work, work / "tmp" / f"{name}.out")
+            eq_ok = True
+            if ref is not None:
+                ref_res = run_prog(ref, opts + [str(fpath)], env, work)
+                eq_ok = (ref_res.returncode == 0 and ref_res.stdout == out_val)
+            report(name, eq_ok and ir_val <= limit, f"Ir={ir_val} limit={limit} eq={eq_ok}")
+
+    # 10. Keyed sort retained allocation: scratch key/aux buffers live in a nested region.
+    got = run_prog(probe, ["-t", " ", "-k2,2", str(f_idx)], env, work)
+    ok = got.returncode == 0
+    if ok and ref is not None:
+        ref_res = run_prog(ref, ["-t", " ", "-k2,2", str(f_idx)], env, work)
+        ok = (ref_res.returncode == 0 and got.stdout == ref_res.stdout)
+    if ok:
+        ph = parse_phase(got.stderr)
+        limit = int(65537 * 8 * 1.25) + 4096
+        ok = ph["sort_bytes"] <= limit
+        report("sort-keyed-bytes", ok, f"sort_bytes={ph['sort_bytes']} limit={limit} lines=65537")
+    else:
+        report("sort-keyed-bytes", False, f"exit={got.returncode}")
+
+    # 12. Keyed / -f / -n / -h / -M / -d / -i boundary cases with n > 256 (radix path).
+    if ref is not None:
+        keyed_edges = [
+            ("tk22r-last-resort", ["-t", " ", "-k2,2r"],
+             [b"a x 1", b"b x 2", b"c a 3", b"a z 4", b"b  5", b"d", b"a x\x001", b"a x 0"] * 120),
+            ("global-r-k22", ["-r", "-t", " ", "-k2,2"],
+             [b"a x 1", b"b x 2", b"c a 3", b"a z 4", b"b  5", b"d"] * 120),
+            ("stable-k11-ties", ["-s", "-k1,1"],
+             [b"b 1", b"a 2", b"b 3", b"  a 4", b"\ta 5", b"b 6", b"c 7", b""] * 120),
+            ("fold-high-bytes", ["-f"],
+             [b"abc", b"ABC", b"AbC", b"_x", b"z", b"Z", b"\xe1a", b"\xc1a", b"a" * 20 + b"b", b"a" * 20 + b"B"] * 120),
+            ("fold-unique", ["-f", "-u"],
+             [b"B", b"a", b"b", b"A", b"aa", b"AA", b"Aa"] * 120),
+            ("numeric-extreme", ["-n"],
+             [b"-100000000000000000000002", b"-100000000000000000000001",
+              b"-1.5", b"-0.00000000000000002", b"-0.00000000000000001",
+              b"-0", b"-0.0", b"0", b"0.000", b"+0", b"abc", b"",
+              b"0.00000000000000001", b"0.00000000000000002", b"1.5",
+              b"100000000000000000000001", b"100000000000000000000002"] * 80),
+            ("numeric-stable-rev", ["-n", "-r", "-s"],
+             [b"0 a", b"-0 b", b"0.0 c", b"x d", b"-1 e", b"1 f", b"1.00 g"] * 120),
+            ("human-numeric", ["-h"],
+             [b"-2M", b"-1M", b"-2K", b"-1k", b"-100", b"-0M", b"0", b"0K",
+              b"500", b"1k", b"1K", b"1.5K", b"2K", b"1M", b"1G", b"1T", b"abc"] * 80),
+            ("month-ties", ["-M"],
+             [b"DEC 2", b"jan 1", b"JAN 3", b"feb 4", b"foo 5", b"bar 6", b"Aug 7", b"MAR 8"] * 120),
+            ("dict-fold", ["-d", "-f"],
+             [b"a-b", b"A_B", b"a b", b"ab", b"a!b", b"b-a", b"B A", b""] * 120),
+            ("nonprint", ["-i"],
+             [b"\x01b", b"a\x02", b"a\x7f", b"ab", b"\x00a", b"b"] * 120),
+            ("multi-key", ["-t:", "-k2,2n", "-k1,1r"],
+             [b"a:10:x", b"b:10:y", b"c:2:z", b"a:2:w", b"d:-5:q", b"b:0:p", b"a:0.0:r"] * 120),
+        ]
+        ke_bad = []
+        for name, opts, lines in keyed_edges:
+            data = b"\n".join(lines) + b"\n"
+            got = run_prog(binary, opts, env, work, stdin_data=data)
+            ref_res = run_prog(ref, opts, env, work, stdin_data=data)
+            if (got.returncode, got.stdout, got.stderr) != (ref_res.returncode, ref_res.stdout, ref_res.stderr):
+                ke_bad.append(f"{name}:mismatch")
+        report("sort-keyed-edges", not ke_bad, "ok" if not ke_bad else ",".join(ke_bad))
+
     return int(bool(failures))
 
 
