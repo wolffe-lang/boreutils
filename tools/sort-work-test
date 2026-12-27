@@ -8,7 +8,9 @@ When --reference is given, also asserts identical output against GNU 9.11.
 import argparse
 import os
 from pathlib import Path
+import random
 import re
+import shutil
 import subprocess
 import sys
 
@@ -78,6 +80,35 @@ def make_lines(count, width=65, trailing_nl=True):
         body += b"\n"
     expected = b"\n".join(sorted(lines)) + b"\n"
     return body, expected
+
+
+def callgrind_ir(binary, options, env, cwd, out_file):
+    cmd = [
+        "valgrind", "--tool=callgrind",
+        f"--callgrind-out-file={out_file}",
+        str(binary),
+    ] + options
+    res = subprocess.run(cmd, env=env, cwd=cwd, capture_output=True, timeout=180)
+    if res.returncode != 0:
+        raise RuntimeError(f"callgrind run failed with exit={res.returncode}")
+    text = Path(out_file).read_text(errors="replace")
+    m = re.search(r"^summary:\s*(\d+)", text, re.M)
+    if not m:
+        raise RuntimeError("missing callgrind summary line")
+    return int(m.group(1)), res.stdout
+
+
+def make_text_corpus(seed, newline_every, size):
+    rng = random.Random(seed)
+    table = bytearray()
+    for i in range(256):
+        if i % newline_every == 0:
+            table.append(10)
+        elif i % 6 == 0:
+            table.append(32)
+        else:
+            table.append(97 + i % 26)
+    return rng.randbytes(size).translate(bytes(table))
 
 
 def main():
@@ -203,6 +234,97 @@ def main():
         report("sort-empty-emit-bytes", ok, f"emit_bytes={ph['emit_bytes']} limit=0")
     else:
         report("sort-empty-emit-bytes", False, err)
+
+    # 7. Plain sort retained allocation: scratch sort buffers live in a nested
+    # region so only the output permutation (8 B/line) survives in region run.
+    got = run_prog(probe, [str(f_idx)], env, work)
+    ok, err = check_output(got, exp_idx, ref, [str(f_idx)], env, work)
+    if ok:
+        ph = parse_phase(got.stderr)
+        limit = int(65537 * 8 * 1.25) + 4096
+        ok = ph["sort_bytes"] <= limit
+        report("sort-plain-bytes", ok, f"sort_bytes={ph['sort_bytes']} limit={limit} lines=65537")
+    else:
+        report("sort-plain-bytes", False, err)
+
+    # 8. Plain radix & packed-perm boundary cases (n > 4096 to exercise radix path).
+    plain_cases = [
+        (
+            "plain-lengths-0-to-128",
+            [],
+            [
+                b"",
+                b"a",
+                b"a\x00",
+                b"a\x00\x00",
+                b"ab",
+                b"abcdef",
+                b"abcdefg",
+                b"abcdefgh",
+                b"abcdefghi",
+                b"a" * 15,
+                b"a" * 16,
+                b"a" * 17,
+                b"a" * 32 + b"z",
+                b"a" * 32 + b"a",
+                b"a" * 32,
+                b"\xff" * 9,
+                b"\x80" * 7,
+                b"\x00" * 10 + b"b",
+                b"\x00" * 10 + b"a",
+                b"\x00" * 9,
+                b"x" * 128,
+            ] * 300,
+            b"\n",
+        ),
+        (
+            "plain-lengths-reversed-unique",
+            ["-r", "-u"],
+            [
+                b"",
+                b"a",
+                b"a\x00",
+                b"abcdefg",
+                b"abcdefgh",
+                b"abcdefghi",
+                b"a" * 32 + b"z",
+                b"a" * 32 + b"a",
+                b"\xff" * 8 + b"\x01",
+                b"\xff" * 8,
+            ] * 500,
+            b"\n",
+        ),
+    ]
+    plain_bad = []
+    for name, opts, lines, delim in plain_cases:
+        data = delim.join(lines) + delim
+        seq = set(lines) if "-u" in opts else lines
+        exp = delim.join(sorted(seq, reverse=("-r" in opts))) + delim
+        got = run_prog(binary, opts, env, work, stdin_data=data)
+        ok, err = check_output(got, exp, ref, opts, env, work, stdin_data=data)
+        if not ok or got.stderr != b"":
+            plain_bad.append(f"{name}:{err or 'stderr'}")
+    report("sort-plain-radix-edges", not plain_bad, "ok" if not plain_bad else ",".join(plain_bad))
+
+    # 9. Deterministic instruction counts via callgrind Ir (when valgrind is available).
+    if shutil.which("valgrind"):
+        cg_big = work / "data" / "cg_big.txt"
+        cg_big_data = make_text_corpus(0xB0BE, 64, 1024 * 1024)
+        cg_big.write_bytes(cg_big_data)
+        ir_big, out_big = callgrind_ir(binary, [str(cg_big)], env, work, work / "tmp" / "cg_big.out")
+        exp_big = b"\n".join(sorted(cg_big_data.splitlines())) + b"\n"
+        limit_big = 11_000_000
+        ok_big = (out_big == exp_big) and (ir_big <= limit_big)
+        report("sort-plain-insns-big", ok_big, f"Ir={ir_big} limit={limit_big} eq={out_big == exp_big}")
+
+        cg_short = work / "data" / "cg_short.txt"
+        cg_short_data = make_text_corpus(0x11E5, 4, 65536)
+        cg_short.write_bytes(cg_short_data)
+        ir_short, out_short = callgrind_ir(binary, [str(cg_short)], env, work, work / "tmp" / "cg_short.out")
+        exp_short = b"\n".join(sorted(cg_short_data.splitlines())) + b"\n"
+        limit_short = 8_000_000
+        ok_short = (out_short == exp_short) and (ir_short <= limit_short)
+        report("sort-plain-insns-short", ok_short, f"Ir={ir_short} limit={limit_short} eq={out_short == exp_short}")
 
     return int(bool(failures))
 
