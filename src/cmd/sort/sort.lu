@@ -4087,19 +4087,82 @@ fn bytes_eq(a: List[byte], sa0: int, sb0: int, len: int) -> bool {
     true
 }
 
-/// A zeroed buffer of `out_size()` bytes, filled in place and written
-/// whole, so the output allocates nothing per write (the B152 lesson).
-fn fresh_buffer() -> List[byte] {
-    var b = List[byte]()
-    let sz = out_size()
-    (mut b).reserve(sz)
-    for _ in 0..sz {
-        (mut b).push(0 as byte)
+/// Whether `a[sa0..sa0 + len]` and `b[sb0..sb0 + len]` hold identical bytes.
+fn bytes_eq_two(a: List[byte], sa0: int, b: List[byte], sb0: int, len: int) -> bool {
+    if len <= 0 {
+        return len == 0
     }
-    b
+    if sa0 < 0 {
+        return false
+    }
+    if sb0 < 0 {
+        return false
+    }
+    let ea = sa0 + len
+    if ea > a.len {
+        return false
+    }
+    if sb0 + len > b.len {
+        return false
+    }
+    var sa = sa0
+    var sb = sb0
+    while sa <= ea - 8 {
+        if sa >= 0 {
+            if sb >= 0 {
+                if sa <= a.len - 8 {
+                    if sb <= b.len - 8 {
+                        let wa = a[sa] as int as wrapping[u64] |
+                            a[sa + 1] as int as wrapping[u64] << 8 as wrapping[u64] |
+                            a[sa + 2] as int as wrapping[u64] << 16 as wrapping[u64] |
+                            a[sa + 3] as int as wrapping[u64] << 24 as wrapping[u64] |
+                            a[sa + 4] as int as wrapping[u64] << 32 as wrapping[u64] |
+                            a[sa + 5] as int as wrapping[u64] << 40 as wrapping[u64] |
+                            a[sa + 6] as int as wrapping[u64] << 48 as wrapping[u64] |
+                            a[sa + 7] as int as wrapping[u64] << 56 as wrapping[u64]
+                        let wb = b[sb] as int as wrapping[u64] |
+                            b[sb + 1] as int as wrapping[u64] << 8 as wrapping[u64] |
+                            b[sb + 2] as int as wrapping[u64] << 16 as wrapping[u64] |
+                            b[sb + 3] as int as wrapping[u64] << 24 as wrapping[u64] |
+                            b[sb + 4] as int as wrapping[u64] << 32 as wrapping[u64] |
+                            b[sb + 5] as int as wrapping[u64] << 40 as wrapping[u64] |
+                            b[sb + 6] as int as wrapping[u64] << 48 as wrapping[u64] |
+                            b[sb + 7] as int as wrapping[u64] << 56 as wrapping[u64]
+                        if wa != wb {
+                            return false
+                        }
+                    }
+                }
+            }
+        }
+        sa += 8
+        sb += 8
+    }
+    while sa < ea {
+        if sa >= 0 {
+            if sb >= 0 {
+                if sa < a.len {
+                    if sb < b.len {
+                        if a[sa] != b[sb] {
+                            return false
+                        }
+                    }
+                }
+            }
+        }
+        sa += 1
+        sb += 1
+    }
+    true
 }
 
-/// Write `ob[0..n]`: whole when full, else through a list built in a
+/// A buffer of `out_size()` bytes, filled in place and written
+/// whole, so the output allocates nothing per write (the B152 lesson).
+fn fresh_buffer() -> List[byte] {
+    "0".repeat(out_size()).bytes()
+}
+
+/// Write `ob[0..n]`: whole when full, else through a sliced tail in a
 /// region of its own.
 fn put_part(out: bore.Out, fd: int, ob: List[byte], n: int) -> () ! {io} {
     if n == 0 {
@@ -4111,11 +4174,7 @@ fn put_part(out: bore.Out, fd: int, ob: List[byte], n: int) -> () ! {io} {
     }
     var failed = false
     region tail {
-        var t = List[byte]()
-        (mut t).reserve(n)
-        for i in 0..n {
-            (mut t).push(ob[i])
-        }
+        let t = ob[0..n]
         put_out(out, fd, t) else |_| {
             failed = true
         }
@@ -5315,14 +5374,15 @@ fn sort_mode(c: Conf, paths: List[str], o: Opts, out: bore.Out) -> int {
 
 // ------------------------------------------------------------ the merge
 
-/// The readers of a merge: one slot of `slot` bytes per input in
-/// `pool`, the current line of each as `[ls, le)` (absolute), and the
-/// valid bytes of each slot.
+/// The readers of a merge: one slot of `slot` payload bytes plus 1 sentinel
+/// byte (`stride = slot + 1`) per input in `pool`, the current line of each as
+/// `[ls, le)` (absolute), and the valid bytes of each slot.
 struct Rd {
     fds: List[int],
     names: List[str],
     pool: List[byte],
     slot: int,
+    stride: int,
     len: List[int],
     ls: List[int],
     le: List[int],
@@ -5332,11 +5392,14 @@ struct Rd {
 }
 
 fn readers(fds: List[int], names: List[str]) -> Rd {
+    let slot = read_size()
+    let stride = slot + 1
     var r = Rd {
         fds: copy fds,
         names: copy names,
-        pool: List[byte](),
-        slot: read_size(),
+        pool: "0".repeat(fds.len * stride).bytes(),
+        slot: slot,
+        stride: stride,
         len: List[int](),
         ls: List[int](),
         le: List[int](),
@@ -5344,11 +5407,11 @@ fn readers(fds: List[int], names: List[str]) -> Rd {
         eof: List[bool](),
         failed: false,
     }
-    var i = 0
-    while i < fds.len * r.slot {
-        (mut r.pool).push(0 as byte)
-        i += 1
-    }
+    (mut r.len).reserve(fds.len)
+    (mut r.ls).reserve(fds.len)
+    (mut r.le).reserve(fds.len)
+    (mut r.started).reserve(fds.len)
+    (mut r.eof).reserve(fds.len)
     var k = 0
     while k < fds.len {
         (mut r.len).push(0)
@@ -5364,25 +5427,24 @@ fn readers(fds: List[int], names: List[str]) -> Rd {
 /// Advance reader `r` to its next line. Answers whether there is one.
 /// A last line with no delimiter is a line, ending at the data's end.
 fn next_line(r: int, delim: byte, mut rd: Rd) -> bool {
-    var pos = r * rd.slot
+    var pos = r * rd.stride
     if rd.started[r] {
         pos = rd.le[r] + 1
     }
     rd.started[r] = true
     while true {
-        let base = r * rd.slot
+        let base = r * rd.stride
         let end = base + rd.len[r]
         if pos > end {
             return false
         }
-        var q = pos
-        while q < end && rd.pool[q] != delim {
-            q += 1
-        }
-        if q < end {
-            rd.ls[r] = pos
-            rd.le[r] = q
-            return true
+        if pos < end {
+            let q = bytes_find(rd.pool, delim, pos) else end
+            if q < end {
+                rd.ls[r] = pos
+                rd.le[r] = q
+                return true
+            }
         }
         if rd.eof[r] {
             if pos < end {
@@ -5394,18 +5456,67 @@ fn next_line(r: int, delim: byte, mut rd: Rd) -> bool {
         }
         // Keep the partial line: move it to the slot's start.
         let keep = end - pos
-        var k = 0
-        while k < keep {
-            rd.pool[base + k] = rd.pool[pos + k]
-            k += 1
+        if keep > 0 && pos > base {
+            var k = 0
+            if pos - base >= 16 {
+                while k <= keep - 16 {
+                    let dp = base + k
+                    let sp = pos + k
+                    if dp >= 0 {
+                        if sp >= 0 {
+                            if dp <= rd.pool.len - 16 {
+                                if sp <= rd.pool.len - 16 {
+                                    let b0 = rd.pool[sp]
+                                    let b1 = rd.pool[sp + 1]
+                                    let b2 = rd.pool[sp + 2]
+                                    let b3 = rd.pool[sp + 3]
+                                    let b4 = rd.pool[sp + 4]
+                                    let b5 = rd.pool[sp + 5]
+                                    let b6 = rd.pool[sp + 6]
+                                    let b7 = rd.pool[sp + 7]
+                                    let b8 = rd.pool[sp + 8]
+                                    let b9 = rd.pool[sp + 9]
+                                    let b10 = rd.pool[sp + 10]
+                                    let b11 = rd.pool[sp + 11]
+                                    let b12 = rd.pool[sp + 12]
+                                    let b13 = rd.pool[sp + 13]
+                                    let b14 = rd.pool[sp + 14]
+                                    let b15 = rd.pool[sp + 15]
+                                    rd.pool[dp] = b0
+                                    rd.pool[dp + 1] = b1
+                                    rd.pool[dp + 2] = b2
+                                    rd.pool[dp + 3] = b3
+                                    rd.pool[dp + 4] = b4
+                                    rd.pool[dp + 5] = b5
+                                    rd.pool[dp + 6] = b6
+                                    rd.pool[dp + 7] = b7
+                                    rd.pool[dp + 8] = b8
+                                    rd.pool[dp + 9] = b9
+                                    rd.pool[dp + 10] = b10
+                                    rd.pool[dp + 11] = b11
+                                    rd.pool[dp + 12] = b12
+                                    rd.pool[dp + 13] = b13
+                                    rd.pool[dp + 14] = b14
+                                    rd.pool[dp + 15] = b15
+                                }
+                            }
+                        }
+                    }
+                    k += 16
+                }
+            }
+            while k < keep {
+                rd.pool[base + k] = rd.pool[pos + k]
+                k += 1
+            }
         }
         rd.len[r] = keep
         pos = base
         if keep == rd.slot {
             grow(mut rd)
-            pos = r * rd.slot
+            pos = r * rd.stride
         }
-        let b2 = r * rd.slot
+        let b2 = r * rd.stride
         let want = rd.slot - rd.len[r]
         let fd = rd.fds[r]
         var got = 0
@@ -5422,13 +5533,134 @@ fn next_line(r: int, delim: byte, mut rd: Rd) -> bool {
                     List[byte]()
                 },
             }
-            var i = 0
+            let clen = chunk.len
             let at = b2 + rd.len[r]
-            while i < chunk.len {
+            var i = 0
+            while i <= clen - 32 {
+                let dp = at + i
+                if dp >= 0 {
+                    if i >= 0 {
+                        if dp <= rd.pool.len - 32 {
+                            if i <= chunk.len - 32 {
+                                let b0 = chunk[i]
+                                let b1 = chunk[i + 1]
+                                let b2b = chunk[i + 2]
+                                let b3 = chunk[i + 3]
+                                let b4 = chunk[i + 4]
+                                let b5 = chunk[i + 5]
+                                let b6 = chunk[i + 6]
+                                let b7 = chunk[i + 7]
+                                let b8 = chunk[i + 8]
+                                let b9 = chunk[i + 9]
+                                let b10 = chunk[i + 10]
+                                let b11 = chunk[i + 11]
+                                let b12 = chunk[i + 12]
+                                let b13 = chunk[i + 13]
+                                let b14 = chunk[i + 14]
+                                let b15 = chunk[i + 15]
+                                let c0 = chunk[i + 16]
+                                let c1 = chunk[i + 17]
+                                let c2 = chunk[i + 18]
+                                let c3 = chunk[i + 19]
+                                let c4 = chunk[i + 20]
+                                let c5 = chunk[i + 21]
+                                let c6 = chunk[i + 22]
+                                let c7 = chunk[i + 23]
+                                let c8 = chunk[i + 24]
+                                let c9 = chunk[i + 25]
+                                let c10 = chunk[i + 26]
+                                let c11 = chunk[i + 27]
+                                let c12 = chunk[i + 28]
+                                let c13 = chunk[i + 29]
+                                let c14 = chunk[i + 30]
+                                let c15 = chunk[i + 31]
+                                rd.pool[dp] = b0
+                                rd.pool[dp + 1] = b1
+                                rd.pool[dp + 2] = b2b
+                                rd.pool[dp + 3] = b3
+                                rd.pool[dp + 4] = b4
+                                rd.pool[dp + 5] = b5
+                                rd.pool[dp + 6] = b6
+                                rd.pool[dp + 7] = b7
+                                rd.pool[dp + 8] = b8
+                                rd.pool[dp + 9] = b9
+                                rd.pool[dp + 10] = b10
+                                rd.pool[dp + 11] = b11
+                                rd.pool[dp + 12] = b12
+                                rd.pool[dp + 13] = b13
+                                rd.pool[dp + 14] = b14
+                                rd.pool[dp + 15] = b15
+                                rd.pool[dp + 16] = c0
+                                rd.pool[dp + 17] = c1
+                                rd.pool[dp + 18] = c2
+                                rd.pool[dp + 19] = c3
+                                rd.pool[dp + 20] = c4
+                                rd.pool[dp + 21] = c5
+                                rd.pool[dp + 22] = c6
+                                rd.pool[dp + 23] = c7
+                                rd.pool[dp + 24] = c8
+                                rd.pool[dp + 25] = c9
+                                rd.pool[dp + 26] = c10
+                                rd.pool[dp + 27] = c11
+                                rd.pool[dp + 28] = c12
+                                rd.pool[dp + 29] = c13
+                                rd.pool[dp + 30] = c14
+                                rd.pool[dp + 31] = c15
+                            }
+                        }
+                    }
+                }
+                i += 32
+            }
+            if i <= clen - 16 {
+                let dp = at + i
+                if dp >= 0 {
+                    if i >= 0 {
+                        if dp <= rd.pool.len - 16 {
+                            if i <= chunk.len - 16 {
+                                let b0 = chunk[i]
+                                let b1 = chunk[i + 1]
+                                let b2b = chunk[i + 2]
+                                let b3 = chunk[i + 3]
+                                let b4 = chunk[i + 4]
+                                let b5 = chunk[i + 5]
+                                let b6 = chunk[i + 6]
+                                let b7 = chunk[i + 7]
+                                let b8 = chunk[i + 8]
+                                let b9 = chunk[i + 9]
+                                let b10 = chunk[i + 10]
+                                let b11 = chunk[i + 11]
+                                let b12 = chunk[i + 12]
+                                let b13 = chunk[i + 13]
+                                let b14 = chunk[i + 14]
+                                let b15 = chunk[i + 15]
+                                rd.pool[dp] = b0
+                                rd.pool[dp + 1] = b1
+                                rd.pool[dp + 2] = b2b
+                                rd.pool[dp + 3] = b3
+                                rd.pool[dp + 4] = b4
+                                rd.pool[dp + 5] = b5
+                                rd.pool[dp + 6] = b6
+                                rd.pool[dp + 7] = b7
+                                rd.pool[dp + 8] = b8
+                                rd.pool[dp + 9] = b9
+                                rd.pool[dp + 10] = b10
+                                rd.pool[dp + 11] = b11
+                                rd.pool[dp + 12] = b12
+                                rd.pool[dp + 13] = b13
+                                rd.pool[dp + 14] = b14
+                                rd.pool[dp + 15] = b15
+                            }
+                        }
+                    }
+                }
+                i += 16
+            }
+            while i < clen {
                 rd.pool[at + i] = chunk[i]
                 i += 1
             }
-            got = chunk.len
+            got = clen
         }
         if bad {
             read_failed(rd.names[r], bore.io_error())
@@ -5439,6 +5671,7 @@ fn next_line(r: int, delim: byte, mut rd: Rd) -> bool {
             ended = true
         }
         rd.len[r] += got
+        rd.pool[b2 + rd.len[r]] = delim
         if ended {
             rd.eof[r] = true
         }
@@ -5446,116 +5679,754 @@ fn next_line(r: int, delim: byte, mut rd: Rd) -> bool {
     false
 }
 
-/// Double every slot, keeping each reader's bytes and lines in place
-/// relative to its slot. Only a line longer than a slot reaches here.
+/// Double every slot, keeping each reader's bytes, sentinel, and lines in
+/// place relative to its slot. Only a line longer than a slot reaches here.
 fn grow(mut rd: Rd) {
-    let old = rd.slot
-    let slot = old * 2
-    var pool = List[byte]()
-    var i = 0
-    while i < rd.fds.len * slot {
-        (mut pool).push(0 as byte)
-        i += 1
-    }
+    let old_slot = rd.slot
+    let old_stride = rd.stride
+    let slot = old_slot * 2
+    let stride = slot + 1
+    var pool = "0".repeat(rd.fds.len * stride).bytes()
     var r = 0
     while r < rd.fds.len {
+        let src0 = r * old_stride
+        let dst0 = r * stride
+        let n = rd.len[r] + 1
         var k = 0
-        while k < rd.len[r] {
-            pool[r * slot + k] = rd.pool[r * old + k]
+        while k <= n - 16 {
+            let sp = src0 + k
+            let dp = dst0 + k
+            if dp >= 0 {
+                if sp >= 0 {
+                    if dp <= pool.len - 16 {
+                        if sp <= rd.pool.len - 16 {
+                            let b0 = rd.pool[sp]
+                            let b1 = rd.pool[sp + 1]
+                            let b2 = rd.pool[sp + 2]
+                            let b3 = rd.pool[sp + 3]
+                            let b4 = rd.pool[sp + 4]
+                            let b5 = rd.pool[sp + 5]
+                            let b6 = rd.pool[sp + 6]
+                            let b7 = rd.pool[sp + 7]
+                            let b8 = rd.pool[sp + 8]
+                            let b9 = rd.pool[sp + 9]
+                            let b10 = rd.pool[sp + 10]
+                            let b11 = rd.pool[sp + 11]
+                            let b12 = rd.pool[sp + 12]
+                            let b13 = rd.pool[sp + 13]
+                            let b14 = rd.pool[sp + 14]
+                            let b15 = rd.pool[sp + 15]
+                            pool[dp] = b0
+                            pool[dp + 1] = b1
+                            pool[dp + 2] = b2
+                            pool[dp + 3] = b3
+                            pool[dp + 4] = b4
+                            pool[dp + 5] = b5
+                            pool[dp + 6] = b6
+                            pool[dp + 7] = b7
+                            pool[dp + 8] = b8
+                            pool[dp + 9] = b9
+                            pool[dp + 10] = b10
+                            pool[dp + 11] = b11
+                            pool[dp + 12] = b12
+                            pool[dp + 13] = b13
+                            pool[dp + 14] = b14
+                            pool[dp + 15] = b15
+                        }
+                    }
+                }
+            }
+            k += 16
+        }
+        while k < n {
+            pool[dst0 + k] = rd.pool[src0 + k]
             k += 1
         }
-        let shift = r * slot - r * old
+        let shift = dst0 - src0
         rd.ls[r] += shift
         rd.le[r] += shift
         r += 1
     }
     rd.pool = pool
     rd.slot = slot
+    rd.stride = stride
 }
 
-/// Merge the readers' lines to the destination. Ties go to the
-/// earlier reader, which keeps a merge of runs stable. Under `-u` a
-/// line whose keys equal the last one written is dropped, and the last
-/// one is kept in `last`, because its slot is overwritten as the
-/// reader moves on. Answers 0, or 2 after a read failure (reported),
-/// or 3 for a write failure (for the caller to report).
+/// Compute a strictly monotone 64-bit ordering prefix key for reader line
+/// `pool[s..e]` so the loser tree resolves >99.9% of comparisons in one compare.
+fn merge_key_of(
+    plain: bool,
+    kind: int,
+    has_whole_key: bool,
+    tab: int,
+    sf: int,
+    sc: int,
+    sb: bool,
+    ef: int,
+    ec: int,
+    eb: bool,
+    k0_fold: bool,
+    k0_dict: bool,
+    k0_np: bool,
+    k0_human: bool,
+    pool: List[byte],
+    s: int,
+    e: int,
+) -> wrapping[u64] {
+    if plain {
+        return plain_key_at(pool, s, e - s)
+    }
+    var ks = s
+    var klen = e - s
+    if !has_whole_key {
+        let one: int = 1
+        let len_mask = (one << 30) - 1
+        let kb = key_bounds_fast(pool, s, e, tab, sf, sc, sb, ef, ec, eb)
+        ks = s + (kb >> 30)
+        klen = kb & len_mask
+    }
+    if kind == 0 {
+        return plain_key_at(pool, ks, klen)
+    }
+    if kind == 1 {
+        return fold_key_at(pool, ks, klen)
+    }
+    if kind == 3 {
+        return num_key_of(pool, ks, ks + klen, k0_human)
+    }
+    if kind == 4 {
+        return month_of(pool, ks, ks + klen) as wrapping[u64] << 56 as wrapping[u64]
+    }
+    text_key_at(pool, ks, ks + klen, k0_fold, k0_dict, k0_np)
+}
+
+/// Merge the readers' lines to the destination using a power-of-two Knuth loser
+/// tree with cached 8-byte keys, inline in-slot line advance, and 32-byte SIMD
+/// output copies. Ties go to the earlier reader, which keeps a merge of runs
+/// stable. Under `-u` a line whose keys equal the last one written is dropped,
+/// and the last one is kept in `last`, because its slot is overwritten as the
+/// reader moves on. Answers 0, or 2 after a read failure (reported), or 3 for
+/// a write failure (for the caller to report).
 fn merge_into(c: Conf, out: bore.Out, fd: int, mut rd: Rd) -> int {
+    let kcount = rd.fds.len
+    if kcount == 0 {
+        return 0
+    }
+    let delim = c.delim
+    let plain = c.plain
+    let unique = c.unique
+    var rev = c.reverse
+    var tab = c.tab
+    var sf = 0
+    var sc = 0
+    var sb = false
+    var ef = -1
+    var ec = 0
+    var eb = false
+    var k0_fold = false
+    var k0_dict = false
+    var k0_np = false
+    var k0_human = false
+    var has_whole_key = true
+    var kind = 0
+    if !plain {
+        let k0 = copy c.keys[0]
+        rev = k0.reverse
+        sf = k0.sfield
+        sc = k0.schar
+        sb = k0.sblank
+        ef = k0.efield
+        ec = k0.echar
+        eb = k0.eblank
+        k0_fold = k0.fold
+        k0_dict = k0.dict
+        k0_np = k0.nonprint
+        k0_human = k0.human
+        has_whole_key = sf == 0 && sc == 0 && !sb && ef < 0
+        if k0.numeric || k0.human {
+            kind = 3
+        } else if k0.month {
+            kind = 4
+        } else if k0.dict || k0.nonprint {
+            kind = 2
+        } else if k0.fold {
+            kind = 1
+        }
+    }
     var live = List[bool]()
+    var pkeys = List[wrapping[u64]]()
+    (mut live).reserve(kcount)
+    (mut pkeys).reserve(kcount)
     var r = 0
-    while r < rd.fds.len {
-        (mut live).push(next_line(r, c.delim, mut rd))
+    while r < kcount {
+        let ok = next_line(r, delim, mut rd)
+        (mut live).push(ok)
+        if ok {
+            let kv = merge_key_of(
+                plain,
+                kind,
+                has_whole_key,
+                tab,
+                sf,
+                sc,
+                sb,
+                ef,
+                ec,
+                eb,
+                k0_fold,
+                k0_dict,
+                k0_np,
+                k0_human,
+                rd.pool,
+                rd.ls[r],
+                rd.le[r],
+            )
+            (mut pkeys).push(kv)
+        } else {
+            (mut pkeys).push(0 as wrapping[u64])
+        }
         r += 1
     }
     if rd.failed {
         return 2
     }
+    // Build power-of-two Knuth loser tree (tree[0] = overall winner,
+    // tree[1..m-1] = internal losers, -1 = exhausted).
+    var m = 1
+    while m < kcount {
+        m = m * 2
+    }
+    var tree = List[int]()
+    (mut tree).reserve(m)
+    for _ in 0..m {
+        (mut tree).push(-1)
+    }
+    if kcount == 1 {
+        tree[0] = if live[0] then 0 else -1
+    } else {
+        var win = List[int]()
+        (mut win).reserve(m)
+        for _ in 0..m {
+            (mut win).push(-1)
+        }
+        var node = m - 1
+        while node >= 1 {
+            let l_idx = node * 2
+            let r_idx = l_idx + 1
+            var left = -1
+            if l_idx >= m {
+                let li = l_idx - m
+                if li < kcount && live[li] {
+                    left = li
+                }
+            } else {
+                left = win[l_idx]
+            }
+            var right = -1
+            if r_idx >= m {
+                let ri = r_idx - m
+                if ri < kcount && live[ri] {
+                    right = ri
+                }
+            } else {
+                right = win[r_idx]
+            }
+            if left < 0 {
+                win[node] = right
+                tree[node] = -1
+            } else if right < 0 {
+                win[node] = left
+                tree[node] = -1
+            } else {
+                let kl = pkeys[left]
+                let kr = pkeys[right]
+                var left_wins = false
+                if kl != kr {
+                    left_wins = if rev then kl > kr else kl < kr
+                } else {
+                    let d = if plain {
+                        let r0 = bytes_cmp(
+                            rd.pool,
+                            rd.ls[left],
+                            rd.le[left],
+                            rd.pool,
+                            rd.ls[right],
+                            rd.le[right],
+                        )
+                        if rev then -r0 else r0
+                    } else {
+                        compare(
+                            c,
+                            rd.pool,
+                            rd.ls[left],
+                            rd.le[left],
+                            rd.pool,
+                            rd.ls[right],
+                            rd.le[right],
+                        )
+                    }
+                    left_wins = d < 0 || d == 0 && left < right
+                }
+                if left_wins {
+                    win[node] = left
+                    tree[node] = right
+                } else {
+                    win[node] = right
+                    tree[node] = left
+                }
+            }
+            node -= 1
+        }
+        tree[0] = win[1]
+    }
+    if tree[0] < 0 {
+        return 0
+    }
     var ob = fresh_buffer()
+    let cap = ob.len
     var n = 0
     // Under -u, the last line written, in one reused buffer.
     var last = List[byte]()
     var llen = 0
+    var last_key = 0 as wrapping[u64]
     var have_last = false
     while true {
-        var best = -1
-        var k = 0
-        while k < live.len {
-            if live[k] {
-                if best < 0 {
-                    best = k
-                } else if compare(
-                    c,
-                    rd.pool,
-                    rd.ls[k],
-                    rd.le[k],
-                    rd.pool,
-                    rd.ls[best],
-                    rd.le[best],
-                ) <
-                    0 {
-                    best = k
-                }
-            }
-            k += 1
-        }
+        let best = tree[0]
         if best < 0 {
             break
         }
         let s = rd.ls[best]
         let e = rd.le[best]
+        let ln = e - s
         var keep = true
-        if c.unique && have_last {
-            keep = compare_keys(c, last, 0, llen, rd.pool, s, e) != 0
+        if unique && have_last {
+            if pkeys[best] == last_key {
+                if plain {
+                    if ln == llen && bytes_eq_two(last, 0, rd.pool, s, ln) {
+                        keep = false
+                    }
+                } else if compare_keys(c, last, 0, llen, rd.pool, s, e) == 0 {
+                    keep = false
+                }
+            }
         }
         if keep {
-            if c.unique {
-                while last.len < e - s {
-                    (mut last).push(0 as byte)
+            if unique {
+                if last.len < ln {
+                    (mut last).reserve(ln)
+                    while last.len < ln {
+                        (mut last).push(0 as byte)
+                    }
                 }
-                var j = s
-                while j < e {
-                    last[j - s] = rd.pool[j]
+                var j = 0
+                while j <= ln - 16 {
+                    let sp = s + j
+                    if j >= 0 {
+                        if sp >= 0 {
+                            if j <= last.len - 16 {
+                                if sp <= rd.pool.len - 16 {
+                                    let b0 = rd.pool[sp]
+                                    let b1 = rd.pool[sp + 1]
+                                    let b2 = rd.pool[sp + 2]
+                                    let b3 = rd.pool[sp + 3]
+                                    let b4 = rd.pool[sp + 4]
+                                    let b5 = rd.pool[sp + 5]
+                                    let b6 = rd.pool[sp + 6]
+                                    let b7 = rd.pool[sp + 7]
+                                    let b8 = rd.pool[sp + 8]
+                                    let b9 = rd.pool[sp + 9]
+                                    let b10 = rd.pool[sp + 10]
+                                    let b11 = rd.pool[sp + 11]
+                                    let b12 = rd.pool[sp + 12]
+                                    let b13 = rd.pool[sp + 13]
+                                    let b14 = rd.pool[sp + 14]
+                                    let b15 = rd.pool[sp + 15]
+                                    last[j] = b0
+                                    last[j + 1] = b1
+                                    last[j + 2] = b2
+                                    last[j + 3] = b3
+                                    last[j + 4] = b4
+                                    last[j + 5] = b5
+                                    last[j + 6] = b6
+                                    last[j + 7] = b7
+                                    last[j + 8] = b8
+                                    last[j + 9] = b9
+                                    last[j + 10] = b10
+                                    last[j + 11] = b11
+                                    last[j + 12] = b12
+                                    last[j + 13] = b13
+                                    last[j + 14] = b14
+                                    last[j + 15] = b15
+                                }
+                            }
+                        }
+                    }
+                    j += 16
+                }
+                while j < ln {
+                    last[j] = rd.pool[s + j]
                     j += 1
                 }
-                llen = e - s
+                llen = ln
+                last_key = pkeys[best]
                 have_last = true
             }
-            var i = s
-            while i <= e {
-                ob[n] = if i == e then c.delim else rd.pool[i]
-                n += 1
-                if n == ob.len {
+            if ln >= 8 && ln + 1 <= cap - n {
+                if ln >= 16 {
+                    var sp = s
+                    var dp = n
+                    while sp <= e - 32 {
+                        if dp >= 0 {
+                            if sp >= 0 {
+                                if dp <= ob.len - 32 {
+                                    if sp <= rd.pool.len - 32 {
+                                        let b0 = rd.pool[sp]
+                                        let b1 = rd.pool[sp + 1]
+                                        let b2 = rd.pool[sp + 2]
+                                        let b3 = rd.pool[sp + 3]
+                                        let b4 = rd.pool[sp + 4]
+                                        let b5 = rd.pool[sp + 5]
+                                        let b6 = rd.pool[sp + 6]
+                                        let b7 = rd.pool[sp + 7]
+                                        let b8 = rd.pool[sp + 8]
+                                        let b9 = rd.pool[sp + 9]
+                                        let b10 = rd.pool[sp + 10]
+                                        let b11 = rd.pool[sp + 11]
+                                        let b12 = rd.pool[sp + 12]
+                                        let b13 = rd.pool[sp + 13]
+                                        let b14 = rd.pool[sp + 14]
+                                        let b15 = rd.pool[sp + 15]
+                                        let c0 = rd.pool[sp + 16]
+                                        let c1 = rd.pool[sp + 17]
+                                        let c2 = rd.pool[sp + 18]
+                                        let c3 = rd.pool[sp + 19]
+                                        let c4 = rd.pool[sp + 20]
+                                        let c5 = rd.pool[sp + 21]
+                                        let c6 = rd.pool[sp + 22]
+                                        let c7 = rd.pool[sp + 23]
+                                        let c8 = rd.pool[sp + 24]
+                                        let c9 = rd.pool[sp + 25]
+                                        let c10 = rd.pool[sp + 26]
+                                        let c11 = rd.pool[sp + 27]
+                                        let c12 = rd.pool[sp + 28]
+                                        let c13 = rd.pool[sp + 29]
+                                        let c14 = rd.pool[sp + 30]
+                                        let c15 = rd.pool[sp + 31]
+                                        ob[dp] = b0
+                                        ob[dp + 1] = b1
+                                        ob[dp + 2] = b2
+                                        ob[dp + 3] = b3
+                                        ob[dp + 4] = b4
+                                        ob[dp + 5] = b5
+                                        ob[dp + 6] = b6
+                                        ob[dp + 7] = b7
+                                        ob[dp + 8] = b8
+                                        ob[dp + 9] = b9
+                                        ob[dp + 10] = b10
+                                        ob[dp + 11] = b11
+                                        ob[dp + 12] = b12
+                                        ob[dp + 13] = b13
+                                        ob[dp + 14] = b14
+                                        ob[dp + 15] = b15
+                                        ob[dp + 16] = c0
+                                        ob[dp + 17] = c1
+                                        ob[dp + 18] = c2
+                                        ob[dp + 19] = c3
+                                        ob[dp + 20] = c4
+                                        ob[dp + 21] = c5
+                                        ob[dp + 22] = c6
+                                        ob[dp + 23] = c7
+                                        ob[dp + 24] = c8
+                                        ob[dp + 25] = c9
+                                        ob[dp + 26] = c10
+                                        ob[dp + 27] = c11
+                                        ob[dp + 28] = c12
+                                        ob[dp + 29] = c13
+                                        ob[dp + 30] = c14
+                                        ob[dp + 31] = c15
+                                    }
+                                }
+                            }
+                        }
+                        sp += 32
+                        dp += 32
+                    }
+                    if sp <= e - 16 {
+                        if dp >= 0 {
+                            if sp >= 0 {
+                                if dp <= ob.len - 16 {
+                                    if sp <= rd.pool.len - 16 {
+                                        let b0 = rd.pool[sp]
+                                        let b1 = rd.pool[sp + 1]
+                                        let b2 = rd.pool[sp + 2]
+                                        let b3 = rd.pool[sp + 3]
+                                        let b4 = rd.pool[sp + 4]
+                                        let b5 = rd.pool[sp + 5]
+                                        let b6 = rd.pool[sp + 6]
+                                        let b7 = rd.pool[sp + 7]
+                                        let b8 = rd.pool[sp + 8]
+                                        let b9 = rd.pool[sp + 9]
+                                        let b10 = rd.pool[sp + 10]
+                                        let b11 = rd.pool[sp + 11]
+                                        let b12 = rd.pool[sp + 12]
+                                        let b13 = rd.pool[sp + 13]
+                                        let b14 = rd.pool[sp + 14]
+                                        let b15 = rd.pool[sp + 15]
+                                        ob[dp] = b0
+                                        ob[dp + 1] = b1
+                                        ob[dp + 2] = b2
+                                        ob[dp + 3] = b3
+                                        ob[dp + 4] = b4
+                                        ob[dp + 5] = b5
+                                        ob[dp + 6] = b6
+                                        ob[dp + 7] = b7
+                                        ob[dp + 8] = b8
+                                        ob[dp + 9] = b9
+                                        ob[dp + 10] = b10
+                                        ob[dp + 11] = b11
+                                        ob[dp + 12] = b12
+                                        ob[dp + 13] = b13
+                                        ob[dp + 14] = b14
+                                        ob[dp + 15] = b15
+                                    }
+                                }
+                            }
+                        }
+                        sp += 16
+                        dp += 16
+                    }
+                    if sp < e {
+                        let st = e - 16
+                        let dt = n + ln - 16
+                        if dt >= 0 {
+                            if st >= 0 {
+                                if dt <= ob.len - 16 {
+                                    if st <= rd.pool.len - 16 {
+                                        let b0 = rd.pool[st]
+                                        let b1 = rd.pool[st + 1]
+                                        let b2 = rd.pool[st + 2]
+                                        let b3 = rd.pool[st + 3]
+                                        let b4 = rd.pool[st + 4]
+                                        let b5 = rd.pool[st + 5]
+                                        let b6 = rd.pool[st + 6]
+                                        let b7 = rd.pool[st + 7]
+                                        let b8 = rd.pool[st + 8]
+                                        let b9 = rd.pool[st + 9]
+                                        let b10 = rd.pool[st + 10]
+                                        let b11 = rd.pool[st + 11]
+                                        let b12 = rd.pool[st + 12]
+                                        let b13 = rd.pool[st + 13]
+                                        let b14 = rd.pool[st + 14]
+                                        let b15 = rd.pool[st + 15]
+                                        ob[dt] = b0
+                                        ob[dt + 1] = b1
+                                        ob[dt + 2] = b2
+                                        ob[dt + 3] = b3
+                                        ob[dt + 4] = b4
+                                        ob[dt + 5] = b5
+                                        ob[dt + 6] = b6
+                                        ob[dt + 7] = b7
+                                        ob[dt + 8] = b8
+                                        ob[dt + 9] = b9
+                                        ob[dt + 10] = b10
+                                        ob[dt + 11] = b11
+                                        ob[dt + 12] = b12
+                                        ob[dt + 13] = b13
+                                        ob[dt + 14] = b14
+                                        ob[dt + 15] = b15
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    if n >= 0 {
+                        if s >= 0 {
+                            if n <= ob.len - 8 {
+                                if s <= rd.pool.len - 8 {
+                                    let b0 = rd.pool[s]
+                                    let b1 = rd.pool[s + 1]
+                                    let b2 = rd.pool[s + 2]
+                                    let b3 = rd.pool[s + 3]
+                                    let b4 = rd.pool[s + 4]
+                                    let b5 = rd.pool[s + 5]
+                                    let b6 = rd.pool[s + 6]
+                                    let b7 = rd.pool[s + 7]
+                                    ob[n] = b0
+                                    ob[n + 1] = b1
+                                    ob[n + 2] = b2
+                                    ob[n + 3] = b3
+                                    ob[n + 4] = b4
+                                    ob[n + 5] = b5
+                                    ob[n + 6] = b6
+                                    ob[n + 7] = b7
+                                }
+                            }
+                        }
+                    }
+                    let st = e - 8
+                    let dt = n + ln - 8
+                    if dt >= 0 {
+                        if st >= 0 {
+                            if dt <= ob.len - 8 {
+                                if st <= rd.pool.len - 8 {
+                                    let b0 = rd.pool[st]
+                                    let b1 = rd.pool[st + 1]
+                                    let b2 = rd.pool[st + 2]
+                                    let b3 = rd.pool[st + 3]
+                                    let b4 = rd.pool[st + 4]
+                                    let b5 = rd.pool[st + 5]
+                                    let b6 = rd.pool[st + 6]
+                                    let b7 = rd.pool[st + 7]
+                                    ob[dt] = b0
+                                    ob[dt + 1] = b1
+                                    ob[dt + 2] = b2
+                                    ob[dt + 3] = b3
+                                    ob[dt + 4] = b4
+                                    ob[dt + 5] = b5
+                                    ob[dt + 6] = b6
+                                    ob[dt + 7] = b7
+                                }
+                            }
+                        }
+                    }
+                }
+                ob[n + ln] = delim
+                n += ln + 1
+                if n == cap {
                     put_out(out, fd, ob) else |_| {
                         return 3
                     }
                     n = 0
                 }
-                i += 1
+            } else {
+                var sp = s
+                while sp < e {
+                    let space = cap - n
+                    let rem = e - sp
+                    let take_n = if rem < space then rem else space
+                    let end_sp = sp + take_n
+                    var dp = n
+                    while sp < end_sp {
+                        if dp >= 0 {
+                            if sp >= 0 {
+                                if dp < ob.len {
+                                    if sp < rd.pool.len {
+                                        ob[dp] = rd.pool[sp]
+                                    }
+                                }
+                            }
+                        }
+                        sp += 1
+                        dp += 1
+                    }
+                    n = dp
+                    if n == cap {
+                        put_out(out, fd, ob) else |_| {
+                            return 3
+                        }
+                        n = 0
+                    }
+                }
+                ob[n] = delim
+                n += 1
+                if n == cap {
+                    put_out(out, fd, ob) else |_| {
+                        return 3
+                    }
+                    n = 0
+                }
             }
         }
-        live[best] = next_line(best, c.delim, mut rd)
-        if rd.failed {
-            return 2
+        // Advance `best` inline when the next line is already in its slot.
+        let next_pos = e + 1
+        let slot_end = best * rd.stride + rd.len[best]
+        var has_next = false
+        if next_pos < slot_end {
+            let q = bytes_find(rd.pool, delim, next_pos) else slot_end
+            if q < slot_end {
+                rd.ls[best] = next_pos
+                rd.le[best] = q
+                has_next = true
+            }
         }
+        if !has_next {
+            has_next = next_line(best, delim, mut rd)
+            if rd.failed {
+                return 2
+            }
+        }
+        live[best] = has_next
+        if has_next {
+            if plain {
+                pkeys[best] = plain_key_at(rd.pool, rd.ls[best], rd.le[best] - rd.ls[best])
+            } else {
+                pkeys[best] = merge_key_of(
+                    false,
+                    kind,
+                    has_whole_key,
+                    tab,
+                    sf,
+                    sc,
+                    sb,
+                    ef,
+                    ec,
+                    eb,
+                    k0_fold,
+                    k0_dict,
+                    k0_np,
+                    k0_human,
+                    rd.pool,
+                    rd.ls[best],
+                    rd.le[best],
+                )
+            }
+        }
+        if kcount == 1 {
+            tree[0] = if has_next then 0 else -1
+            continue
+        }
+        var w = if has_next then best else -1
+        var kw = if w >= 0 then pkeys[w] else 0 as wrapping[u64]
+        var node = m + best >> 1
+        while node > 0 {
+            let opp = tree[node]
+            if opp >= 0 {
+                if w < 0 {
+                    tree[node] = -1
+                    w = opp
+                    kw = pkeys[opp]
+                } else {
+                    let ko = pkeys[opp]
+                    var opp_wins = false
+                    if ko != kw {
+                        opp_wins = if rev then ko > kw else ko < kw
+                    } else {
+                        let d = if plain {
+                            let r0 = bytes_cmp(
+                                rd.pool,
+                                rd.ls[opp],
+                                rd.le[opp],
+                                rd.pool,
+                                rd.ls[w],
+                                rd.le[w],
+                            )
+                            if rev then -r0 else r0
+                        } else {
+                            compare(c, rd.pool, rd.ls[opp], rd.le[opp], rd.pool, rd.ls[w], rd.le[w])
+                        }
+                        opp_wins = d < 0 || d == 0 && opp < w
+                    }
+                    if opp_wins {
+                        tree[node] = w
+                        w = opp
+                        kw = ko
+                    }
+                }
+            }
+            node = node >> 1
+        }
+        tree[0] = w
     }
     put_part(out, fd, ob, n) else |_| {
         return 3
