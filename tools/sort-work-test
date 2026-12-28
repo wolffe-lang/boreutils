@@ -367,6 +367,35 @@ def main():
                 eq_ok = (ref_res.returncode == 0 and ref_res.stdout == out_val)
             report(name, eq_ok and ir_val <= limit, f"Ir={ir_val} limit={limit} eq={eq_ok}")
 
+        # 13. Stage 4 external merge (-S 64K) and 16-file -m instruction-count ceilings.
+        m_dir = work / "data" / "m16"
+        m_dir.mkdir(parents=True, exist_ok=True)
+        cg_lines = cg_big_data.splitlines()
+        per_run = (len(cg_lines) + 15) // 16
+        m_files = []
+        for idx in range(16):
+            part = sorted(cg_lines[idx * per_run:(idx + 1) * per_run])
+            mf = m_dir / f"r{idx:02d}.txt"
+            mf.write_bytes(b"\n".join(part) + b"\n")
+            m_files.append(str(mf))
+        ir_m16, out_m16 = callgrind_ir(binary, ["-m"] + m_files, env, work, work / "tmp" / "cg_m16.out")
+        limit_m16 = 18_000_000
+        ok_m16 = (out_m16 == exp_big) and (ir_m16 <= limit_m16)
+        report("sort-merge-insns-m16", ok_m16, f"Ir={ir_m16} limit={limit_m16} eq={out_m16 == exp_big}")
+
+        ext_tmp = work / "tmp" / "ext_runs"
+        ext_tmp.mkdir(parents=True, exist_ok=True)
+        ir_ext, out_ext = callgrind_ir(
+            binary,
+            ["-S", "64K", "-T", str(ext_tmp), str(cg_big)],
+            env,
+            work,
+            work / "tmp" / "cg_ext.out",
+        )
+        limit_ext = 55_000_000
+        ok_ext = (out_ext == exp_big) and (ir_ext <= limit_ext)
+        report("sort-merge-insns-ext", ok_ext, f"Ir={ir_ext} limit={limit_ext} eq={out_ext == exp_big}")
+
     # 10. Keyed sort retained allocation: scratch key/aux buffers live in a nested region.
     got = run_prog(probe, ["-t", " ", "-k2,2", str(f_idx)], env, work)
     ok = got.returncode == 0
@@ -422,6 +451,64 @@ def main():
             if (got.returncode, got.stdout, got.stderr) != (ref_res.returncode, ref_res.stdout, ref_res.stderr):
                 ke_bad.append(f"{name}:mismatch")
         report("sort-keyed-edges", not ke_bad, "ok" if not ke_bad else ",".join(ke_bad))
+
+        # 14. External merge & -m boundary cases (loser tree, stability, non-pow2, grow, -z, -u).
+        me_dir = work / "data" / "merge_edges"
+        me_tmp = work / "tmp" / "merge_edges_tmp"
+        me_dir.mkdir(parents=True, exist_ok=True)
+        me_tmp.mkdir(parents=True, exist_ok=True)
+        me_bad = []
+        # 256 KiB deterministic corpus -> ~4 runs at -S 64K (multi-level at --batch-size=3).
+        me_text = make_text_corpus(0x5EED4, 48, 256 * 1024)
+        me_file = me_dir / "ext_256k.txt"
+        me_file.write_bytes(me_text)
+        ext_cases = [
+            ("ext-plain", ["-S", "64K", "-T", str(me_tmp), str(me_file)]),
+            ("ext-rev", ["-r", "-S", "64K", "-T", str(me_tmp), str(me_file)]),
+            ("ext-uniq", ["-u", "-S", "64K", "-T", str(me_tmp), str(me_file)]),
+            ("ext-batch3", ["-S", "64K", "--batch-size=3", "-T", str(me_tmp), str(me_file)]),
+            ("ext-tk22", ["-t", " ", "-k2,2", "-S", "64K", "-T", str(me_tmp), str(me_file)]),
+            ("ext-sk11", ["-s", "-k1,1", "-S", "64K", "-T", str(me_tmp), str(me_file)]),
+            ("ext-fold", ["-f", "-S", "64K", "-T", str(me_tmp), str(me_file)]),
+            ("ext-num", ["-n", "-S", "64K", "-T", str(me_tmp), str(me_file)]),
+        ]
+        for name, opts in ext_cases:
+            got = run_prog(binary, opts, env, work)
+            ref_res = run_prog(ref, opts, env, work)
+            if (got.returncode, got.stdout, got.stderr) != (ref_res.returncode, ref_res.stdout, ref_res.stderr):
+                me_bad.append(f"{name}:mismatch")
+
+        # NUL-delimited multi-run merge (-z -S 64K).
+        me_z_file = me_dir / "ext_z.bin"
+        me_z_file.write_bytes(me_text.replace(b"\n", b"\x00"))
+        z_opts = ["-z", "-S", "64K", "-T", str(me_tmp), str(me_z_file)]
+        got_z = run_prog(binary, z_opts, env, work)
+        ref_z = run_prog(ref, z_opts, env, work)
+        if (got_z.returncode, got_z.stdout, got_z.stderr) != (ref_z.returncode, ref_z.stdout, ref_z.stderr):
+            me_bad.append("ext-z:mismatch")
+
+        # -m with non-power-of-two inputs, empty files, duplicates, and >64 KiB line (triggers grow).
+        f_a = me_dir / "m_a.txt"
+        f_b = me_dir / "m_b.txt"
+        f_c = me_dir / "m_c.txt"
+        f_e = me_dir / "m_empty.txt"
+        f_long = me_dir / "m_long.txt"
+        f_a.write_bytes(b"a 1\nb 1\nd 1\ne 1\n")
+        f_b.write_bytes(b"a 2\nc 2\nd 2\n")
+        f_c.write_bytes(b"b 3\nd 3\nf 3")  # no trailing newline
+        f_e.write_bytes(b"")
+        f_long.write_bytes(b"a " + b"x" * 70000 + b"\nz " + b"y" * 70000 + b"\n")
+        m_cases = [
+            ("m-5files-empty-long", ["-m", str(f_e), str(f_a), str(f_b), str(f_c), str(f_long)]),
+            ("m-stable-k11", ["-m", "-s", "-k1,1", str(f_a), str(f_b), str(f_c)]),
+            ("m-unique-k11", ["-m", "-u", "-k1,1", str(f_a), str(f_b), str(f_c)]),
+        ]
+        for name, opts in m_cases:
+            got = run_prog(binary, opts, env, work)
+            ref_res = run_prog(ref, opts, env, work)
+            if (got.returncode, got.stdout, got.stderr) != (ref_res.returncode, ref_res.stdout, ref_res.stderr):
+                me_bad.append(f"{name}:mismatch")
+        report("sort-merge-edges", not me_bad, "ok" if not me_bad else ",".join(me_bad))
 
     return int(bool(failures))
 
