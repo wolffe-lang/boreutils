@@ -175,6 +175,18 @@ def main():
     else:
         report("sort-read-bytes-stdin", False, err)
 
+    # 2b. Non-seekable pipe stdin read allocation: same 1 MiB+ input over a pipe.
+    # Doubling a single flat buffer allocates ~4 MiB; chunked read stays near 1.0x.
+    got = run_prog(probe, [], env, work, stdin_data=body_1m)
+    ok, err = check_output(got, exp_1m, ref, [], env, work, stdin_data=body_1m)
+    if ok:
+        ph = parse_phase(got.stderr)
+        limit = int(len(body_1m) * 1.25) + 4096
+        ok = ph["read_bytes"] <= limit
+        report("sort-read-bytes-pipe", ok, f"read_bytes={ph['read_bytes']} limit={limit} size={len(body_1m)}")
+    else:
+        report("sort-read-bytes-pipe", False, err)
+
     # 3. No trailing newline: must not reallocate/double buf to append a newline.
     body_nonl, exp_nonl = make_lines(16385, width=65, trailing_nl=False)
     f_nonl = work / "data" / "file_1m_nonl.txt"
@@ -206,6 +218,7 @@ def main():
 
     # 5. Output buffer boundary edge cases (lines spanning 64 KiB, exact fit, NULs, -z, -u).
     edge_cases = [
+        ("long-line-over-128k", [], [b"b" * 135000, b"a" * 122879, b"a" * 122880, b"a" * 122881, b""], b"\n"),
         ("long-line-over-64k", [], [b"b" * 70000, b"a" * 65535, b"a" * 65536, b"a" * 65537, b""], b"\n"),
         ("exact-64k-boundary", [], [b"x" * 65535, b"y" * 65535, b"a" * 65534, b"z"], b"\n"),
         ("nul-bytes-in-lines", [], [b"b\x00a", b"b", b"b\x00", b"a\x00\x00c", b""], b"\n"),
@@ -392,9 +405,28 @@ def main():
             work,
             work / "tmp" / "cg_ext.out",
         )
-        limit_ext = 55_000_000
+        limit_ext = 38_000_000
         ok_ext = (out_ext == exp_big) and (ir_ext <= limit_ext)
         report("sort-merge-insns-ext", ok_ext, f"Ir={ir_ext} limit={limit_ext} eq={out_ext == exp_big}")
+
+        # 13b. Stage 5 pipe stdin instruction-count ceiling on 1 MiB text corpus.
+        pipe_out_file = work / "tmp" / "cg_pipe.out"
+        pipe_res = subprocess.run(
+            ["valgrind", "--tool=callgrind", f"--callgrind-out-file={pipe_out_file}", str(binary)],
+            input=cg_big_data,
+            env=env,
+            cwd=work,
+            capture_output=True,
+            timeout=180,
+        )
+        if pipe_res.returncode == 0:
+            m_p = re.search(r"^summary:\s*(\d+)", pipe_out_file.read_text(errors="replace"), re.M)
+            ir_pipe = int(m_p.group(1)) if m_p else -1
+            limit_pipe = 14_000_000
+            ok_pipe = (pipe_res.stdout == exp_big) and (0 <= ir_pipe <= limit_pipe)
+            report("sort-pipe-insns", ok_pipe, f"Ir={ir_pipe} limit={limit_pipe} eq={pipe_res.stdout == exp_big}")
+        else:
+            report("sort-pipe-insns", False, f"exit={pipe_res.returncode}")
 
     # 10. Keyed sort retained allocation: scratch key/aux buffers live in a nested region.
     got = run_prog(probe, ["-t", " ", "-k2,2", str(f_idx)], env, work)
@@ -509,6 +541,67 @@ def main():
             if (got.returncode, got.stdout, got.stderr) != (ref_res.returncode, ref_res.stdout, ref_res.stderr):
                 me_bad.append(f"{name}:mismatch")
         report("sort-merge-edges", not me_bad, "ok" if not me_bad else ",".join(me_bad))
+
+        # 15. Stage 5 chunk-boundary, straddling-line, multi-file, and pipe edge cases.
+        ce_dir = work / "data" / "chunk_edges"
+        ce_dir.mkdir(parents=True, exist_ok=True)
+        ce_bad = []
+        # Exact 122,880-byte chunk boundary straddles (line crossing 1, 2, and 3 chunks).
+        straddle_lines = [
+            b"z " + b"x" * 122870,
+            b"m " + b"y" * 20,  # straddles 122880 boundary
+            b"a " + b"p" * 300000,  # spans 3 chunks
+            b"b " + b"q" * 122878,
+            b"c " + b"r" * 122879,
+            b"d " + b"s" * 122880,
+            b"e " + b"t" * 122881,
+            b"",
+            b"k short",
+        ]
+        f_str = ce_dir / "straddle.txt"
+        f_str.write_bytes(b"\n".join(straddle_lines) + b"\n")
+        for name, opts in [
+            ("chunk-straddle-plain", [str(f_str)]),
+            ("chunk-straddle-rev", ["-r", str(f_str)]),
+            ("chunk-straddle-uniq", ["-u", str(f_str)]),
+            ("chunk-straddle-tk22", ["-t", " ", "-k2,2", str(f_str)]),
+            ("chunk-straddle-sk11", ["-s", "-k1,1", str(f_str)]),
+        ]:
+            got = run_prog(binary, opts, env, work)
+            ref_res = run_prog(ref, opts, env, work)
+            if (got.returncode, got.stdout, got.stderr) != (ref_res.returncode, ref_res.stdout, ref_res.stderr):
+                ce_bad.append(f"{name}:mismatch")
+
+        # Multi-file >120 KiB where file 1 lacks a trailing newline (must not join file 2).
+        f_mf1 = ce_dir / "mf1.txt"
+        f_mf2 = ce_dir / "mf2.txt"
+        f_mf1.write_bytes(make_text_corpus(0xAA11, 64, 150000).rstrip(b"\n"))
+        f_mf2.write_bytes(b"first_of_f2 line\n" + make_text_corpus(0xBB22, 64, 150000))
+        for name, opts in [
+            ("chunk-multifile-plain", [str(f_mf1), str(f_mf2)]),
+            ("chunk-multifile-k2", ["-k2", str(f_mf1), str(f_mf2)]),
+        ]:
+            got = run_prog(binary, opts, env, work)
+            ref_res = run_prog(ref, opts, env, work)
+            if (got.returncode, got.stdout, got.stderr) != (ref_res.returncode, ref_res.stdout, ref_res.stderr):
+                ce_bad.append(f"{name}:mismatch")
+
+        # Pipe >256 KiB across plain, keyed, -f, -n, -u, -r, -z.
+        pipe_256k = make_text_corpus(0xCC33, 64, 280000)
+        for name, opts, data in [
+            ("pipe-256k-plain", [], pipe_256k),
+            ("pipe-256k-rev-uniq", ["-r", "-u"], pipe_256k),
+            ("pipe-256k-tk22", ["-t", " ", "-k2,2"], pipe_256k),
+            ("pipe-256k-sk11", ["-s", "-k1,1"], pipe_256k),
+            ("pipe-256k-fold", ["-f"], pipe_256k),
+            ("pipe-256k-num", ["-n"], pipe_256k),
+            ("pipe-256k-zero", ["-z"], pipe_256k.replace(b"\n", b"\x00")),
+        ]:
+            got = run_prog(binary, opts, env, work, stdin_data=data)
+            ref_res = run_prog(ref, opts, env, work, stdin_data=data)
+            if (got.returncode, got.stdout, got.stderr) != (ref_res.returncode, ref_res.stdout, ref_res.stderr):
+                ce_bad.append(f"{name}:mismatch")
+        report("sort-chunk-edges", not ce_bad, "ok" if not ce_bad else ",".join(ce_bad))
 
     return int(bool(failures))
 
