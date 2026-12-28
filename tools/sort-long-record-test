@@ -10,6 +10,8 @@ than the baseline (5d49bfa):
   5. Many ~1 MiB unsorted records (100 x 1,100,000 B)
   6. A 20 MiB record longer than -S 10M (plain external sort + merge)
   7. A 20 MiB record longer than -S 10M (keyed -k1,1 external sort + merge)
+  8. Short 2-byte first record + unterminated record just over 2^26 (67,108,865 B)
+     and just under 2^26 (67,108,848 B), with and without -z and -S 10M
 
 Base 5d49bfa peak RSS ceilings (measured on x86_64 Linux, KiB) plus 512 KiB
 page-accounting margin so the base itself passes cleanly without flakiness;
@@ -190,6 +192,31 @@ def gen_gt_s10m(path):
     return total, h.hexdigest()
 
 
+def make_short_plus_unterm(delim, long_len):
+    def gen(path):
+        # 2-byte first record ("z" + delim) followed by an unterminated long
+        # record of 'b' bytes, so sorting must reorder the long record first
+        # and supply the missing trailing delimiter.
+        blk = b"b" * (1 << 20)
+        h = hashlib.sha256()
+        with open(path, "wb") as fh:
+            fh.write(b"z" + delim)
+            rem = long_len
+            while rem >= len(blk):
+                fh.write(blk)
+                h.update(blk)
+                rem -= len(blk)
+            if rem > 0:
+                tail = b"b" * rem
+                fh.write(tail)
+                h.update(tail)
+        h.update(delim)
+        h.update(b"z" + delim)
+        return long_len + 3, h.hexdigest()
+
+    return gen
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--binary", type=Path, required=True)
@@ -230,6 +257,62 @@ def main():
         ("sort-long-100x1m", gen_100x1m, [], 512, 241_776 + 512),
         ("sort-long-gt-s10m-plain", gen_gt_s10m, ["-S", "10M"], 512, 267_368 + 512),
         ("sort-long-gt-s10m-keyed", gen_gt_s10m, ["-S", "10M", "-k1,1"], 512, 267_368 + 512),
+        (
+            "sort-long-over26-z-s10m",
+            make_short_plus_unterm(b"\x00", (1 << 26) + 1),
+            ["-z", "-S", "10M"],
+            512,
+            199_808 + 512,
+        ),
+        (
+            "sort-long-over26-z-mem",
+            make_short_plus_unterm(b"\x00", (1 << 26) + 1),
+            ["-z"],
+            512,
+            199_808 + 512,
+        ),
+        (
+            "sort-long-over26-nl-s10m",
+            make_short_plus_unterm(b"\n", (1 << 26) + 1),
+            ["-S", "10M"],
+            512,
+            199_808 + 512,
+        ),
+        (
+            "sort-long-over26-nl-mem",
+            make_short_plus_unterm(b"\n", (1 << 26) + 1),
+            [],
+            512,
+            199_808 + 512,
+        ),
+        (
+            "sort-long-under26-z-s10m",
+            make_short_plus_unterm(b"\x00", (1 << 26) - 16),
+            ["-z", "-S", "10M"],
+            512,
+            134_400 + 512,
+        ),
+        (
+            "sort-long-under26-z-mem",
+            make_short_plus_unterm(b"\x00", (1 << 26) - 16),
+            ["-z"],
+            512,
+            134_400 + 512,
+        ),
+        (
+            "sort-long-under26-nl-s10m",
+            make_short_plus_unterm(b"\n", (1 << 26) - 16),
+            ["-S", "10M"],
+            512,
+            134_400 + 512,
+        ),
+        (
+            "sort-long-under26-nl-mem",
+            make_short_plus_unterm(b"\n", (1 << 26) - 16),
+            [],
+            512,
+            134_400 + 512,
+        ),
     ]
 
     failures = []
