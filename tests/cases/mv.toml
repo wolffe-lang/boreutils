@@ -1056,3 +1056,59 @@ scratch = { a = "new", b = "old", "b.~9999999999999999999999999~" = "version" }
 name = "bu36 mv version 2 numbered"
 args = ["--backup=numbered", "a", "b"]
 scratch = { a = "new", b = "old", "b.~9999999999999999999999999~" = "version" }
+
+# Slash-symlink tree controls: all named operands and link targets stay in scratch.
+
+[[case]]
+name = "slash-symlink: rename source, link to file"
+args = ["l/", "out"]
+scratch = { f = "file sentinel\n", s = "source\n", "d/child" = "child sentinel\n" }
+scratch_links = { l = "f" }
+scratch_times = { f = 1000000000, s = 1000000000, d = 1000000000, "d/child" = 1000000000 }
+times = true
+observe = "rename"
+
+[[case]]
+name = "slash-symlink witness: a link to a directory, with a slash"
+args = ["l/", "out"]
+scratch = { f = "file sentinel\n", s = "source\n", "d/child" = "child sentinel\n" }
+scratch_links = { l = "d" }
+scratch_times = { f = 1000000000, s = 1000000000, d = 1000000000, "d/child" = 1000000000 }
+times = true
+observe = "rename"
+
+[[case]]
+name = "slash-symlink: strip source, link to file"
+args = ["--strip-trailing-slashes", "l/", "out"]
+scratch = { f = "file sentinel\n", s = "source\n", "d/child" = "child sentinel\n" }
+scratch_links = { l = "f" }
+scratch_times = { f = 1000000000, s = 1000000000, d = 1000000000, "d/child" = 1000000000 }
+times = true
+observe = "pair"
+
+[[case]]
+name = "slash-symlink witness: --strip-trailing-slashes: a link to a directory"
+args = ["--strip-trailing-slashes", "l/", "out"]
+scratch = { f = "file sentinel\n", s = "source\n", "d/child" = "child sentinel\n" }
+scratch_links = { l = "d" }
+scratch_times = { f = 1000000000, s = 1000000000, d = 1000000000, "d/child" = 1000000000 }
+times = true
+observe = "pair"
+
+[[case]]
+name = "slash-symlink: rename destination, link to file"
+args = ["s", "l/"]
+scratch = { f = "file sentinel\n", s = "source\n", "d/child" = "child sentinel\n" }
+scratch_links = { l = "f" }
+scratch_times = { f = 1000000000, s = 1000000000, d = 1000000000, "d/child" = 1000000000 }
+times = true
+observe = "pair"
+
+[[case]]
+name = "slash-symlink: rename destination, link to directory"
+args = ["s", "l/"]
+scratch = { f = "file sentinel\n", s = "source\n", "d/child" = "child sentinel\n" }
+scratch_links = { l = "d" }
+scratch_times = { f = 1000000000, s = 1000000000, d = 1000000000, "d/child" = 1000000000 }
+times = true
+observe = "pair"
