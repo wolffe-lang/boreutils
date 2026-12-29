@@ -40,7 +40,10 @@ pub fn main(args: List[str]) -> int {
     }
     let a = p.operands[0]
     let b = p.operands[1]
-    if bore.slash_symlink_to_nondirectory(a) || bore.slash_symlink_to_nondirectory(b) {
+    // Linux reports the existing destination before rejecting its slash.
+    // Keep the explicit refusal on hosts that need the slash guard.
+    if bore.slash_symlink_to_nondirectory(a) ||
+        !bore.built_for_linux() && bore.slash_symlink_to_nondirectory(b) {
         bore.warn(
             "link",
             "cannot create link {bore.quote_always(b)} to {bore.quote_always(a)}: Not a directory",

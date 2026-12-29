@@ -284,7 +284,9 @@ fn one(mut out: bore.Out, c: Cfg, src: str, name: str) -> bool {
     } else if c.relative {
         from = relative_to(src, name)
     }
-    if !c.symbolic && bore.slash_symlink_to_nondirectory(name) {
+    // Keep Linux's native EEXIST and the plain existing-destination
+    // diagnostic. macOS still needs the slash guard before making a link.
+    if !c.symbolic && !bore.built_for_linux() && bore.slash_symlink_to_nondirectory(name) {
         bore.warn(
             "ln",
             "failed to create hard link {bore.quote_always(name)} => {bore.quote_always(src)}: Not a directory",
