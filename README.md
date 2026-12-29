@@ -1580,6 +1580,14 @@ collisions below. Named-difference cases have independent witnesses; no
 expected output is rewritten to silence an oracle disagreement. Other
 refusals are identified in each utility's row above.
 
+- **`mv` of a slash-suffixed symbolic link to a directory** (#173).
+  `mv l/ out` and `mv --strip-trailing-slashes l/ out` refuse the move,
+  exit 1, and leave the link and directory intact. This agrees with GNU
+  9.11 on Linux and macOS 15.5. On macOS 26, GNU 9.11 moves the target
+  directory and leaves `l` dangling; boreutils deliberately refuses there
+  too. The two differential cases compare both resulting trees. An
+  ordinary destination directory named through a link is unaffected.
+
 - **A streaming filter appended onto its own input** (boreutils#37,
   ruling #87). `tail -c +1 f >> f`, and `nl`, `cut`, `tr`, `fold`,
   `expand` and `head -c` the same way, read what they have just written:

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Prevent slash-suffixed symbolic links from unexpectedly removing, moving, replacing, hard-linking, or changing the referenced file on macOS (#172, #173). `mv` refuses a slash-suffixed link as a source rather than moving its target directory and leaving the link dangling.
+
 - Release archives carry `THIRD-PARTY-NOTICES`: the licences of the code every program built with wolf contains. It also has Unicode's, for the character widths.
 
 ## 0.1.2 — 2026-12-18
