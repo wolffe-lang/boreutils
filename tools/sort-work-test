@@ -62,7 +62,7 @@ def run_prog(binary, options, env, cwd, stdin_data=None, stdin_path=None):
 PIPE_BURSTS = (1, 511, 4096, 65536)
 
 
-def run_uneven(binary, options, env, cwd, payload):
+def run_paced_pipe(binary, options, env, cwd, payload, sizes=PIPE_BURSTS):
     # Observe the input queue on our duplicate of the consumer's read fd.
     # Do not send the next burst until the previous one has been consumed.
     # Kernel capacity may split a burst, but cannot coalesce adjacent bursts.
@@ -77,7 +77,7 @@ def run_uneven(binary, options, env, cwd, payload):
                 start = steps = 0
                 try:
                     while start < len(data):
-                        stop = min(start + PIPE_BURSTS[steps % len(PIPE_BURSTS)], len(data))
+                        stop = min(start + sizes[steps % len(sizes)], len(data))
                         steps += 1
                         sent = start
                         while sent < stop:
@@ -257,30 +257,30 @@ def main():
     else:
         report("sort-read-bytes-pipe", False, err)
 
-    # 2c. Kernel pipe capacities vary. Force short/uneven reads without
-    # timing the application. Keep the byte ceiling above; additionally bound
-    # retained chunks, so Linux detects retaining one per physical read even
-    # when the added allocation is below that ceiling.
-    try:
-        got, bursts = run_uneven(probe, [], env, work, body_1m)
-        ok, err = check_output(got, exp_1m, None, [], env, work)
-        if ok and ref is not None:
-            oracle, _ = run_uneven(ref, [], env, work, body_1m)
-            ok = oracle.returncode == 0 and oracle.stdout == got.stdout and not oracle.stderr
-            err = "uneven GNU pipe mismatch"
-        if ok:
-            ph = parse_phase(got.stderr)
-            limit = int(len(body_1m) * 1.25) + 4096
-            # A logical chunk is 512 KiB; a boundary may add one joined row.
-            chunks_limit = 2 * ((len(body_1m) + 524287) // 524288) + 1
-            ok = ph["read_bytes"] <= limit and 0 < ph["read_chunks"] <= chunks_limit
-            report("sort-read-bytes-uneven-pipe", ok,
-                   f"read_bytes={ph['read_bytes']} limit={limit} size={len(body_1m)} "
-                   f"chunks={ph['read_chunks']} chunks_limit={chunks_limit} bursts={bursts}")
-        else:
-            report("sort-read-bytes-uneven-pipe", False, err)
-    except (OSError, RuntimeError, TimeoutError, subprocess.TimeoutExpired) as exc:
-        report("sort-read-bytes-uneven-pipe", False, str(exc))
+    # 2c. Drain each write burst before the next. A 512-byte writer makes
+    # the charge red on either host; uneven bursts also guard against
+    # retaining one chunk per read when still below the charge ceiling.
+    for label, sizes in (("small", (512,)), ("uneven", PIPE_BURSTS)):
+        name = f"sort-read-bytes-{label}-pipe"
+        try:
+            got, bursts = run_paced_pipe(probe, [], env, work, body_1m, sizes)
+            ok, err = check_output(got, exp_1m, None, [], env, work)
+            if ok and ref is not None:
+                oracle, _ = run_paced_pipe(ref, [], env, work, body_1m, sizes)
+                ok = oracle.returncode == 0 and oracle.stdout == got.stdout and not oracle.stderr
+                err = f"{label} GNU pipe mismatch"
+            if ok:
+                ph = parse_phase(got.stderr)
+                limit = int(len(body_1m) * 1.25) + 4096
+                # A logical chunk is 512 KiB; a boundary may add one joined row.
+                chunks_limit = 2 * ((len(body_1m) + 524287) // 524288) + 1
+                ok = ph["read_bytes"] <= limit and 0 < ph["read_chunks"] <= chunks_limit
+                report(name, ok, f"read_bytes={ph['read_bytes']} limit={limit} size={len(body_1m)} "
+                       f"chunks={ph['read_chunks']} chunks_limit={chunks_limit} bursts={bursts}")
+            else:
+                report(name, False, err)
+        except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
+            report(name, False, str(exc))
 
     # 3. No trailing newline: must not reallocate/double buf to append a newline.
     body_nonl, exp_nonl = make_lines(16385, width=65, trailing_nl=False)
