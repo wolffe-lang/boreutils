@@ -286,12 +286,19 @@ fn one(mut out: bore.Out, c: Cfg, src: str, name: str) -> bool {
     }
     // Keep Linux's native EEXIST and the plain existing-destination
     // diagnostic. macOS still needs the slash guard before making a link.
-    if !c.symbolic && !bore.built_for_linux() && bore.slash_symlink_to_nondirectory(name) {
-        bore.warn(
-            "ln",
-            "failed to create hard link {bore.quote_always(name)} => {bore.quote_always(src)}: Not a directory",
-        )
-        return false
+    if !c.symbolic && !bore.built_for_linux() {
+        let why = if bore.slash_symlink_to_nondirectory(name) {
+            "Not a directory"
+        } else {
+            bore.darwin_dangling_slash_reason(name)
+        }
+        if why.len > 0 {
+            bore.warn(
+                "ln",
+                "failed to create hard link {bore.quote_always(name)} => {bore.quote_always(src)}: {why}",
+            )
+            return false
+        }
     }
     var there = true
     let have = fs_lstat(name) else |_| {

@@ -340,6 +340,14 @@ fn rename_one(mut out: bore.Out, c: Cfg, src: str, dst: str, typed: str) -> bool
         bore.warn("mv", "cannot stat {bore.quote_always(dst)}: Not a directory")
         return false
     }
+    let dangling = bore.darwin_dangling_slash_reason(dst)
+    if dangling.len > 0 {
+        bore.warn(
+            "mv",
+            "cannot move {bore.quote_always(src)} to {bore.quote_always(dst)}: {dangling}",
+        )
+        return false
+    }
     var there = true
     let to = fs_lstat(if dst.len == 0 then "." else dst) else |_| {
         there = false

@@ -155,6 +155,20 @@ pub fn slash_symlink_to_nondirectory(path: str) -> bool {
     rec_kind(target) != kind_dir()
 }
 
+/// Darwin can follow a slash-suffixed dangling link when creating a
+/// file entry. Refuse before creation with the missing-target lookup
+/// error. Linux and names without a trailing slash do no new lookup.
+pub fn darwin_dangling_slash_reason(path: str) -> str {
+    if built_for_linux() || !slash_final_is_symlink(path) {
+        return ""
+    }
+    let _ = fs_stat(without_slashes(path)) else |_| {
+        // The harmless lookups report ENOENT on macOS 15.5 and 26.
+        return if host_code() == 2 then no_such_file() else ""
+    }
+    ""
+}
+
 /// The last component of `path`, trailing slashes dropped: what `mv`
 /// and `cp` call a source inside a directory it is moved or copied to.
 /// `a/b/` is `b`; `/` is `/`; `.` is `.`.

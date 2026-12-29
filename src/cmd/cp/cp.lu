@@ -510,6 +510,11 @@ fn any(
         bore.warn("cp", "cannot stat {bore.quote_always(dst)}: Not a directory")
         return failed()
     }
+    let dangling = bore.darwin_dangling_slash_reason(dst)
+    if dangling.len > 0 {
+        bore.warn("cp", "cannot create regular file {bore.quote_always(dst)}: {dangling}")
+        return failed()
+    }
     let kind = bore.rec_kind(rec)
     if kind == bore.kind_dir() {
         if !c.recursive {

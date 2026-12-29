@@ -176,6 +176,17 @@ pub fn main(args: List[str]) -> int {
     if p.operands.len == 0 { return bore.usage_error("truncate", "missing file operand") }
     var status = 0
     for name in p.operands {
+        let dangling = bore.darwin_dangling_slash_reason(name)
+        if dangling.len > 0 {
+            if !nocreate {
+                bore.warn(
+                    "truncate",
+                    "cannot open {bore.quote_always(name)} for writing: {dangling}",
+                )
+                status = 1
+            }
+            continue
+        }
         if nocreate {
             let _ = fs_stat(name) else |e| {
                 match e {
