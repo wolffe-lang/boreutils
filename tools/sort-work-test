@@ -4,6 +4,7 @@
 Uses tools/make-sort-probe's PHASE region-byte counters (read_bytes,
 index_bytes, sort_bytes, emit_bytes) and byte-exact output checks.
 When --reference is given, also asserts identical output against GNU 9.11.
+Set BORE_REQUIRE_CALLGRIND=1 to refuse missing Valgrind before running rows.
 """
 import argparse
 import array
@@ -149,9 +150,9 @@ def make_lines(count, width=65, trailing_nl=True):
     return body, expected
 
 
-def callgrind_ir(binary, options, env, cwd, out_file):
+def callgrind_ir(valgrind, binary, options, env, cwd, out_file):
     cmd = [
-        "valgrind", "--tool=callgrind",
+        valgrind, "--tool=callgrind",
         f"--callgrind-out-file={out_file}",
         str(binary),
     ] + options
@@ -160,8 +161,8 @@ def callgrind_ir(binary, options, env, cwd, out_file):
         raise RuntimeError(f"callgrind run failed with exit={res.returncode}")
     text = Path(out_file).read_text(errors="replace")
     m = re.search(r"^summary:\s*(\d+)", text, re.M)
-    if not m:
-        raise RuntimeError("missing callgrind summary line")
+    if not m or int(m.group(1)) <= 0:
+        raise RuntimeError("missing positive Callgrind summary")
     return int(m.group(1)), res.stdout
 
 
@@ -185,6 +186,11 @@ def main():
     p.add_argument("--reference", type=Path)
     p.add_argument("--work", type=Path, required=True)
     args = p.parse_args()
+    valgrind = shutil.which("valgrind")
+    if valgrind is not None:
+        valgrind = os.path.abspath(valgrind)
+    elif os.environ.get("BORE_REQUIRE_CALLGRIND") == "1":
+        raise ValueError("Valgrind is required for the sort instruction gates but is not on PATH")
 
     work = args.work.resolve()
     if work in (Path("/"), Path.home()):
@@ -424,11 +430,11 @@ def main():
     report("sort-plain-radix-edges", not plain_bad, "ok" if not plain_bad else ",".join(plain_bad))
 
     # 9. Deterministic instruction counts via callgrind Ir (when valgrind is available).
-    if shutil.which("valgrind"):
+    if valgrind is not None:
         cg_big = work / "data" / "cg_big.txt"
         cg_big_data = make_text_corpus(0xB0BE, 64, 1024 * 1024)
         cg_big.write_bytes(cg_big_data)
-        ir_big, out_big = callgrind_ir(binary, [str(cg_big)], env, work, work / "tmp" / "cg_big.out")
+        ir_big, out_big = callgrind_ir(valgrind, binary, [str(cg_big)], env, work, work / "tmp" / "cg_big.out")
         exp_big = b"\n".join(sorted(cg_big_data.splitlines())) + b"\n"
         # Full 64-bit parallel `lens` (no narrow length field) costs +1.22M Ir vs 26-bit packed len.
         limit_big = 12_000_000
@@ -438,7 +444,7 @@ def main():
         cg_short = work / "data" / "cg_short.txt"
         cg_short_data = make_text_corpus(0x11E5, 4, 65536)
         cg_short.write_bytes(cg_short_data)
-        ir_short, out_short = callgrind_ir(binary, [str(cg_short)], env, work, work / "tmp" / "cg_short.out")
+        ir_short, out_short = callgrind_ir(valgrind, binary, [str(cg_short)], env, work, work / "tmp" / "cg_short.out")
         exp_short = b"\n".join(sorted(cg_short_data.splitlines())) + b"\n"
         limit_short = 8_000_000
         ok_short = (out_short == exp_short) and (ir_short <= limit_short)
@@ -478,7 +484,7 @@ def main():
         keyed_cg.append(("sort-keyed-insns-n-real", ["-n"], cg_num, 24_000_000))
 
         for name, opts, fpath, limit in keyed_cg:
-            ir_val, out_val = callgrind_ir(binary, opts + [str(fpath)], env, work, work / "tmp" / f"{name}.out")
+            ir_val, out_val = callgrind_ir(valgrind, binary, opts + [str(fpath)], env, work, work / "tmp" / f"{name}.out")
             eq_ok = True
             if ref is not None:
                 ref_res = run_prog(ref, opts + [str(fpath)], env, work)
@@ -496,7 +502,7 @@ def main():
             mf = m_dir / f"r{idx:02d}.txt"
             mf.write_bytes(b"\n".join(part) + b"\n")
             m_files.append(str(mf))
-        ir_m16, out_m16 = callgrind_ir(binary, ["-m"] + m_files, env, work, work / "tmp" / "cg_m16.out")
+        ir_m16, out_m16 = callgrind_ir(valgrind, binary, ["-m"] + m_files, env, work, work / "tmp" / "cg_m16.out")
         limit_m16 = 18_000_000
         ok_m16 = (out_m16 == exp_big) and (ir_m16 <= limit_m16)
         report("sort-merge-insns-m16", ok_m16, f"Ir={ir_m16} limit={limit_m16} eq={out_m16 == exp_big}")
@@ -504,6 +510,7 @@ def main():
         ext_tmp = work / "tmp" / "ext_runs"
         ext_tmp.mkdir(parents=True, exist_ok=True)
         ir_ext, out_ext = callgrind_ir(
+            valgrind,
             binary,
             ["-S", "64K", "-T", str(ext_tmp), str(cg_big)],
             env,
@@ -517,7 +524,7 @@ def main():
         # 13b. Stage 5 pipe stdin instruction-count ceiling on 1 MiB text corpus.
         pipe_out_file = work / "tmp" / "cg_pipe.out"
         pipe_res = subprocess.run(
-            ["valgrind", "--tool=callgrind", f"--callgrind-out-file={pipe_out_file}", str(binary)],
+            [valgrind, "--tool=callgrind", f"--callgrind-out-file={pipe_out_file}", str(binary)],
             input=cg_big_data,
             env=env,
             cwd=work,
@@ -528,7 +535,7 @@ def main():
             m_p = re.search(r"^summary:\s*(\d+)", pipe_out_file.read_text(errors="replace"), re.M)
             ir_pipe = int(m_p.group(1)) if m_p else -1
             limit_pipe = 14_000_000
-            ok_pipe = (pipe_res.stdout == exp_big) and (0 <= ir_pipe <= limit_pipe)
+            ok_pipe = (pipe_res.stdout == exp_big) and (0 < ir_pipe <= limit_pipe)
             report("sort-pipe-insns", ok_pipe, f"Ir={ir_pipe} limit={limit_pipe} eq={pipe_res.stdout == exp_big}")
         else:
             report("sort-pipe-insns", False, f"exit={pipe_res.returncode}")
@@ -734,6 +741,6 @@ def main():
 if __name__ == "__main__":
     try:
         raise SystemExit(main())
-    except (OSError, ValueError, subprocess.SubprocessError) as error:
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
         print(f"FAIL sort-work-test {error}", flush=True)
         raise SystemExit(1)
