@@ -307,12 +307,6 @@ scratch = { "a" = "A\n", "b" = "B\n", "d/c" = "c\n", "d/sub/s" = "s\n" }
 scratch_links = { "l" = "a" }
 
 [[case]]
-name = "a link to a directory, with a slash"
-args = ["l/", "x"]
-scratch = { "d/c" = "c\n", "d/sub/s" = "s\n" }
-scratch_links = { "l" = "d" }
-
-[[case]]
 name = "-T: a file over a link to a directory"
 args = ["-T", "a", "l"]
 scratch = { "a" = "A\n", "b" = "B\n", "d/c" = "c\n", "d/sub/s" = "s\n" }
@@ -640,12 +634,6 @@ scratch_dirs = ["e"]
 name = "--strip-trailing-slashes"
 args = ["--strip-trailing-slashes", "d/", "x"]
 scratch = { "d/c" = "c\n", "d/sub/s" = "s\n" }
-
-[[case]]
-name = "--strip-trailing-slashes: a link to a directory"
-args = ["--strip-trailing-slashes", "l/", "x"]
-scratch = { "d/c" = "c\n", "d/sub/s" = "s\n" }
-scratch_links = { "l" = "d" }
 
 [[case]]
 name = "--strip-trailing-slashes: a file"
@@ -1076,6 +1064,7 @@ scratch_links = { l = "d" }
 scratch_times = { f = 1000000000, s = 1000000000, d = 1000000000, "d/child" = 1000000000 }
 times = true
 observe = "rename"
+reviewed_mv = "macOS 26 GNU follows the slash and moves the referent; boreutils preserves the tree instead (#173)."
 
 [[case]]
 name = "slash-symlink: strip source, link to file"
@@ -1093,7 +1082,8 @@ scratch = { f = "file sentinel\n", s = "source\n", "d/child" = "child sentinel\n
 scratch_links = { l = "d" }
 scratch_times = { f = 1000000000, s = 1000000000, d = 1000000000, "d/child" = 1000000000 }
 times = true
-observe = "pair"
+observe = "rename"
+reviewed_mv = "macOS 26 GNU follows the slash and moves the referent; boreutils preserves the tree instead (#173)."
 
 [[case]]
 name = "slash-symlink: rename destination, link to file"

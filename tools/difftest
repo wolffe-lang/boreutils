@@ -263,6 +263,8 @@ Case file (TOML, one file per utility, any number of [[case]] tables):
   observe = "pair"               # print both side results, even on equality.
   observe = "rename"             # the `mv l/ out` scratch link fixture also
                                  # prints the native rename answer first.
+  reviewed_mv = "reason"          # named macOS 26 difference for that fixture:
+                                 # compare both exact trees to separate expectations.
   skip = "reason"                # optional: reported, not run
   timeout = 10                   # optional, seconds
   gnu_min = "9.11"               # optional: run only when the GNU oracle
@@ -428,7 +430,7 @@ KEYS = {"name", "args", "stdin", "stdin_file", "stdin_offset", "requires",
         "scratch_hardlinks", "scratch_atimes", "scratch_time_all",
         "scratch_keep", "mask", "scratch_sizes", "accounts", "host_id", "umask",
         "times", "skip_on", "gnu_keep", "oracle_build_differs", "temp_shape", "tty_stdin", "tty_name", "shuf_shape",
-        "observe"}
+        "observe", "reviewed_mv"}
 # Naming any of these gives a case a scratch directory and a `files` field.
 SCRATCH = ("scratch", "scratch_dirs", "scratch_links", "scratch_modes",
            "scratch_times", "cwd", "scratch_fifos", "scratch_sockets",
@@ -1495,6 +1497,19 @@ def prog_lines(out, argv0, util=None):
     return out
 
 
+def reviewed_mv_result(case, bore, gnu, first, native, host, version):
+    """Check the refusal and, on macOS 26, a separately observed GNU move."""
+    source = b"l" if case["args"][0] == "--strip-trailing-slashes" else b"l/"
+    error = b"PROG: cannot move '" + source + b"' to 'out': Not a directory\n"
+    ours = (bore is not None and bore["exit"] == 1 and bore["stdout"] == b""
+            and bore["stderr"] == error and all(bore[k] == first[k] for k in first))
+    permits = (ours and host == "Darwin" and version.split(".", 1)[0] == "26"
+               and native is not None and gnu is not None and gnu["exit"] == 0
+               and gnu["stdout"] == gnu["stderr"] == b""
+               and all(gnu[k] == native[k] for k in native) and native["files"] != first["files"])
+    return ours, permits
+
+
 def oracle_unavailable(host, util, against, result):
     """The macOS loader stopped the pinned stdbuf child before it ran."""
     if host != "Darwin" or util != "stdbuf" or against is not None or result is None or result["exit"] != 134:
@@ -1599,10 +1614,16 @@ def load(path, util=None):
     for c in cases:
         if "observe" in c and c["observe"] not in ("pair", "rename"):
             die(f"{path}: observe takes pair or rename")
+        slash_rename = c.get("args") in (["l/", "out"], ["--strip-trailing-slashes", "l/", "out"])
         if c.get("observe") == "rename" and not (
-                util == "mv" and c.get("args") == ["l/", "out"] and not c.get("scratch_keep")
+                util == "mv" and slash_rename and not c.get("scratch_keep")
                 and c.get("cwd", ".") == "." and c.get("scratch_links") in ({"l": "f"}, {"l": "d"})):
             die(f"{path}: observe=rename requires the fresh mv l/ out scratch link fixture")
+        if "reviewed_mv" in c and not (
+                c.get("observe") == "rename" and c.get("scratch_links") == {"l": "d"}
+                and isinstance(c["reviewed_mv"], str) and c["reviewed_mv"].strip()
+                and "compare" not in c and c.get("times") is True):
+            die(f"{path}: reviewed_mv requires the directory-link rename fixture with full tree and time checks")
         if c.get("tty_name") and not c.get("tty_stdin"):
             die(f"{path}: tty_name requires tty_stdin")
         if "shuf_shape" in c:
@@ -1886,16 +1907,24 @@ def main(argv):
             case = dict(case)
             case["_util"] = oracle
             case["_root"] = root
+            first = native = None
             try:
                 if against is None and case.get("observe") == "rename":
+                    from_time = time.time_ns() - 20_000_000
                     populate(case, top, now)
                     guard(top, root)
+                    first = {"files": snapshot(top), "tree": tree(top, now),
+                             "times": stamps(top, from_time, time.time_ns() + 20_000_000)}
                     outcome = "exit=0"
                     try:
                         os.rename(os.path.join(top, "l/"), os.path.join(top, "out"))
                     except OSError as e:
                         outcome = f"errno={e.errno} {e.strerror}"
-                    print(f"OBSERVE {label}: native rename {outcome}; files={snapshot(top)!r}")
+                    observed = snapshot(top)
+                    if outcome == "exit=0":
+                        native = {"files": observed, "tree": tree(top, now),
+                                  "times": stamps(top, from_time, time.time_ns() + 20_000_000)}
+                    print(f"OBSERVE {label}: native rename {outcome}; files={observed!r}")
                 if keep:
                     laid = lay_kept(case, top, now, root, label)
                 if multicall is not None:
@@ -1933,6 +1962,11 @@ def main(argv):
                   and not b.get("shape_error") and not g.get("shape_error")
                   and not b.get("tty_error") and not g.get("tty_error")
                   and all(b[f] == g[f] for f in fields))
+            if against is None and "reviewed_mv" in case:
+                ours, reviewed = reviewed_mv_result(case, b, g, first, native, host, host_version)
+                ok = ours and (ok or reviewed)
+                if reviewed:
+                    print(f"REVIEWED {label}: {case['reviewed_mv']}")
             if ok:
                 passed += 1
                 print(f"ok   {label}")
