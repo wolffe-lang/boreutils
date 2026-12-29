@@ -41,6 +41,7 @@ jobs:
       macos_covered: ${{ steps.plan.outputs.macos_covered }}
       matrix_gauntlet: ${{ steps.plan.outputs.matrix_gauntlet }}
       matrix_links: ${{ steps.plan.outputs.matrix_links }}
+      tested_tree: ${{ steps.tree.outputs.tree }}
     steps:
       - uses: actions/checkout@v4
         if: ${{ github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-matrix') || contains(github.event.pull_request.labels.*.name, 'ci') || contains(github.event.pull_request.labels.*.name, 'release-matrix') }}
@@ -77,12 +78,15 @@ jobs:
       - name: local gate wiring proof
         if: ${{ github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-matrix') || contains(github.event.pull_request.labels.*.name, 'ci') || contains(github.event.pull_request.labels.*.name, 'release-matrix') }}
         run: python3 -I ci/local-gate-test.py
+      - name: Linux artifact and verdict proof
+        if: ${{ github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-matrix') || contains(github.event.pull_request.labels.*.name, 'ci') || contains(github.event.pull_request.labels.*.name, 'release-matrix') }}
+        run: python3 -I ci/linux-gauntlet-test.py
       - name: local evidence gate
         if: ${{ !(github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-matrix') || contains(github.event.pull_request.labels.*.name, 'ci') || contains(github.event.pull_request.labels.*.name, 'release-matrix')) }}
         run: echo 'Local gauntlet evidence is the gate; request ci or full-matrix for CI.'
   gauntlet:
     needs: plan
-    if: ${{ (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-matrix') || contains(github.event.pull_request.labels.*.name, 'ci') || contains(github.event.pull_request.labels.*.name, 'release-matrix')) && (contains(fromJSON(needs.plan.outputs.jobs || '[]'), 'gauntlet')) }}
+    if: ${{ (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-matrix') || contains(github.event.pull_request.labels.*.name, 'ci') || contains(github.event.pull_request.labels.*.name, 'release-matrix')) && (contains(fromJSON(needs.plan.outputs.jobs || '[]'), 'gauntlet') && (needs.plan.outputs.matrix_gauntlet || '[]') != '[]') }}
     strategy:
       fail-fast: false
       matrix:
@@ -326,6 +330,341 @@ jobs:
           tools/inouttest-selftest --engine none --gnu .gnu-bin/bin
           tools/inouttest --engine none --gnu .gnu-bin/bin
 
+      - name: smoke bench
+        run: tools/bench --scale 0.0005 --runs 3
+
+  linux-build-a:
+    needs: plan
+    if: ${{ (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-matrix') || contains(github.event.pull_request.labels.*.name, 'ci') || contains(github.event.pull_request.labels.*.name, 'release-matrix')) && (contains(fromJSON(needs.plan.outputs.jobs || '[]'), 'linux-build-a')) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 65
+    outputs:
+      digest: ${{ steps.bundle.outputs.digest }}
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: the pinned toolchain, by digest
+        run: tools/fetch-toolchain
+      - name: wolf fmt --check
+        run: tools/check-fmt
+      - name: build release shard a and the static and development fixtures
+        run: bash ci/linux-gauntlet-build.sh a
+      - name: seal release shard a
+        id: bundle
+        shell: bash
+        env:
+          PLANNED_TREE: ${{ needs.plan.outputs.tested_tree || '' }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse 'HEAD^{tree}')" = "$PLANNED_TREE"
+          digest=$(python3 -I ci/linux-gauntlet-artifact.py pack a \
+            --archive "$RUNNER_TEMP/gauntlet-a.tgz" --commit "$GITHUB_SHA" --tree "$PLANNED_TREE")
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        id: upload
+        with:
+          name: linux-gauntlet-a-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/gauntlet-a.tgz
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 7
+
+  linux-build-b:
+    needs: plan
+    if: ${{ (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-matrix') || contains(github.event.pull_request.labels.*.name, 'ci') || contains(github.event.pull_request.labels.*.name, 'release-matrix')) && (contains(fromJSON(needs.plan.outputs.jobs || '[]'), 'linux-build-b')) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 65
+    outputs:
+      digest: ${{ steps.bundle.outputs.digest }}
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: the oracle of record, cached
+        uses: actions/cache@v4
+        with:
+          path: .gnu-bin
+          key: gnu-oracle-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('gnu-oracle.toml') }}
+      - name: the oracle of record, by digest
+        shell: bash
+        run: |
+          set -euo pipefail
+          dir=$(BORE_GNU_PREFIX= tools/fetch-oracle)
+          test "$dir" = "$PWD/.gnu-bin/bin"
+          echo "$dir" >> "$GITHUB_PATH"
+          echo "BORE_GNU_PREFIX=" >> "$GITHUB_ENV"
+      - name: the pinned toolchain, by digest
+        run: tools/fetch-toolchain
+      - name: build release shard b
+        run: bash ci/linux-gauntlet-build.sh b
+      - name: wolf test
+        run: tools/check-test
+      - name: Checksum vectors, interoperability and bounded memory (bu32)
+        run: tools/checksumtest
+      - name: seal release shard b
+        id: bundle
+        shell: bash
+        env:
+          PLANNED_TREE: ${{ needs.plan.outputs.tested_tree || '' }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse 'HEAD^{tree}')" = "$PLANNED_TREE"
+          digest=$(python3 -I ci/linux-gauntlet-artifact.py pack b \
+            --archive "$RUNNER_TEMP/gauntlet-b.tgz" --commit "$GITHUB_SHA" --tree "$PLANNED_TREE")
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        id: upload
+        with:
+          name: linux-gauntlet-b-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/gauntlet-b.tgz
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 7
+
+  linux-text-files:
+    needs: [plan, linux-build-a, linux-build-b]
+    if: ${{ (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-matrix') || contains(github.event.pull_request.labels.*.name, 'ci') || contains(github.event.pull_request.labels.*.name, 'release-matrix')) && (contains(fromJSON(needs.plan.outputs.jobs || '[]'), 'linux-text-files')) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 65
+    steps:
+      - uses: actions/checkout@v4
+      - name: download release shard a from this run
+        uses: actions/download-artifact@v4
+        with:
+          artifact-ids: ${{ needs.linux-build-a.outputs.artifact-id }}
+          path: ${{ runner.temp }}/gauntlet-a
+          merge-multiple: true
+      - name: download release shard b from this run
+        uses: actions/download-artifact@v4
+        with:
+          artifact-ids: ${{ needs.linux-build-b.outputs.artifact-id }}
+          path: ${{ runner.temp }}/gauntlet-b
+          merge-multiple: true
+      - name: verify release shards before using any program
+        shell: bash
+        env:
+          PLANNED_TREE: ${{ needs.plan.outputs.tested_tree || '' }}
+          DIGEST_A: ${{ needs.linux-build-a.outputs.digest }}
+          DIGEST_B: ${{ needs.linux-build-b.outputs.digest }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse 'HEAD^{tree}')" = "$PLANNED_TREE"
+          python3 -I ci/linux-gauntlet-artifact.py unpack a --archive "$RUNNER_TEMP/gauntlet-a/gauntlet-a.tgz" \
+            --digest "$DIGEST_A" --commit "$GITHUB_SHA" --tree "$PLANNED_TREE"
+          python3 -I ci/linux-gauntlet-artifact.py unpack b --archive "$RUNNER_TEMP/gauntlet-b/gauntlet-b.tgz" \
+            --digest "$DIGEST_B" --commit "$GITHUB_SHA" --tree "$PLANNED_TREE"
+          echo "$PWD/.gnu-bin/bin" >> "$GITHUB_PATH"
+          echo "BORE_GNU_PREFIX=" >> "$GITHUB_ENV"
+      - uses: actions/checkout@v4
+        with:
+          repository: wolffe-lang/homebrew-wolf
+          ref: 3c268d737dc3080707638f54740cc941df4c654e
+          path: release-infrastructure
+          persist-credentials: false
+      - name: check archived utility versions
+        run: python3 -I tools/check-release-versions release-infrastructure/tools/tool-release
+      - name: test release version gate
+        run: python3 -I ci/release-version-test.py release-infrastructure/tools/tool-release
+      - name: Text-tool shape plants and bounded codecs
+        run: tools/texttest
+      - name: the terminal read keeps a quick child's output (boreutils#27)
+        run: tools/ttyprobe --trials 100 --settle 0,5 --bytes 24,1000 --readers harness --gate
+      - name: kill -l and -t of every number, against GNU (boreutils#34, #41)
+        run: |
+          tools/killprobe --table --gnu .gnu-bin/bin/kill target/release/kill target/dev/kill
+
+  linux-containers:
+    needs: [plan, linux-build-a, linux-build-b]
+    if: ${{ (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-matrix') || contains(github.event.pull_request.labels.*.name, 'ci') || contains(github.event.pull_request.labels.*.name, 'release-matrix')) && (contains(fromJSON(needs.plan.outputs.jobs || '[]'), 'linux-containers')) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 65
+    steps:
+      - uses: actions/checkout@v4
+      - name: download release shard a from this run
+        uses: actions/download-artifact@v4
+        with:
+          artifact-ids: ${{ needs.linux-build-a.outputs.artifact-id }}
+          path: ${{ runner.temp }}/gauntlet-a
+          merge-multiple: true
+      - name: download release shard b from this run
+        uses: actions/download-artifact@v4
+        with:
+          artifact-ids: ${{ needs.linux-build-b.outputs.artifact-id }}
+          path: ${{ runner.temp }}/gauntlet-b
+          merge-multiple: true
+      - name: verify release shards before using any program
+        shell: bash
+        env:
+          PLANNED_TREE: ${{ needs.plan.outputs.tested_tree || '' }}
+          DIGEST_A: ${{ needs.linux-build-a.outputs.digest }}
+          DIGEST_B: ${{ needs.linux-build-b.outputs.digest }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse 'HEAD^{tree}')" = "$PLANNED_TREE"
+          python3 -I ci/linux-gauntlet-artifact.py unpack a --archive "$RUNNER_TEMP/gauntlet-a/gauntlet-a.tgz" \
+            --digest "$DIGEST_A" --commit "$GITHUB_SHA" --tree "$PLANNED_TREE"
+          python3 -I ci/linux-gauntlet-artifact.py unpack b --archive "$RUNNER_TEMP/gauntlet-b/gauntlet-b.tgz" \
+            --digest "$DIGEST_B" --commit "$GITHUB_SHA" --tree "$PLANNED_TREE"
+          echo "$PWD/.gnu-bin/bin" >> "$GITHUB_PATH"
+          echo "BORE_GNU_PREFIX=" >> "$GITHUB_ENV"
+      - name: the Linux rows' image is held by one digest (ci/image-pin-test.py)
+        shell: bash
+        run: python3 -I ci/image-pin-test.py
+      - name: df where its figures cannot move (dftest)
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "$RUNNER_OS" = macOS ]; then engine=none; else engine=docker; fi
+          tools/dftest-selftest --engine "$engine"
+          tools/dftest --engine "$engine" --bin target/ci-static
+      - name: Identity and terminal state in a disposable container (bu35)
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker run --rm --memory 4g -e BORE_UTMP_CONTAINER=1 \
+            -v "$PWD:/lane:ro" -w /lane ubuntu:24.04@sha256:534baea6a22c03a63003dbc8dbe78fe34bc0d7e595d9a9dc9834884ff530eb55 bash -c '
+              set -euo pipefail
+              ulimit -c 0
+              apt-get update -qq
+              apt-get install -y -qq python3 util-linux acl
+              taskset -c 0-3 python3 -I tests/identity-terminal/check.py
+              taskset -c 0-3 python3 -I tests/identity-terminal/selinux-field.py
+              taskset -c 0-3 python3 -I tests/identity-terminal/access-not-yet.py
+            '
+      - name: rm, mv and cp where / is disposable (a throwaway container)
+        run: tools/roottest --bin target/ci-static --engine docker --image ubuntu:24.04@sha256:534baea6a22c03a63003dbc8dbe78fe34bc0d7e595d9a9dc9834884ff530eb55 --gnu .gnu-bin/bin
+      - name: kill where it sends (a throwaway container a case)
+        run: |
+          tools/killtest-selftest --engine docker --image ubuntu:24.04@sha256:534baea6a22c03a63003dbc8dbe78fe34bc0d7e595d9a9dc9834884ff530eb55 --gnu .gnu-bin/bin
+          tools/killtest --bin target/ci-static --engine docker --image ubuntu:24.04@sha256:534baea6a22c03a63003dbc8dbe78fe34bc0d7e595d9a9dc9834884ff530eb55 --gnu .gnu-bin/bin
+      - name: timeout where it runs a command (a throwaway container a case)
+        run: |
+          echo "the runner's core pattern: $(cat /proc/sys/kernel/core_pattern)"
+          sudo sysctl -w kernel.core_pattern=core.%p
+          export BORE_CORE_REQUIRE=1
+          tools/timeouttest-selftest --engine docker --image ubuntu:24.04@sha256:534baea6a22c03a63003dbc8dbe78fe34bc0d7e595d9a9dc9834884ff530eb55 --gnu .gnu-bin/bin
+          tools/timeouttest --bin target/ci-static --engine docker --image ubuntu:24.04@sha256:534baea6a22c03a63003dbc8dbe78fe34bc0d7e595d9a9dc9834884ff530eb55 --gnu .gnu-bin/bin
+      - name: the identity tools as root and as users (a throwaway container a case)
+        run: |
+          tools/idtest-selftest --bin target/ci-static --engine docker --image ubuntu:24.04@sha256:534baea6a22c03a63003dbc8dbe78fe34bc0d7e595d9a9dc9834884ff530eb55 --gnu .gnu-bin/bin
+          tools/idtest --bin target/ci-static --engine docker --image ubuntu:24.04@sha256:534baea6a22c03a63003dbc8dbe78fe34bc0d7e595d9a9dc9834884ff530eb55 --gnu .gnu-bin/bin
+      - name: cat where its input is its output (a throwaway container a case)
+        run: |
+          tools/inouttest-selftest --bin target/ci-static --engine docker --image ubuntu:24.04@sha256:534baea6a22c03a63003dbc8dbe78fe34bc0d7e595d9a9dc9834884ff530eb55 --gnu .gnu-bin/bin
+          tools/inouttest --bin target/ci-static --engine docker --image ubuntu:24.04@sha256:534baea6a22c03a63003dbc8dbe78fe34bc0d7e595d9a9dc9834884ff530eb55 --gnu .gnu-bin/bin
+
+  linux-diff-multicall:
+    needs: [plan, linux-build-a, linux-build-b]
+    if: ${{ (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-matrix') || contains(github.event.pull_request.labels.*.name, 'ci') || contains(github.event.pull_request.labels.*.name, 'release-matrix')) && (contains(fromJSON(needs.plan.outputs.jobs || '[]'), 'linux-diff-multicall')) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 65
+    steps:
+      - uses: actions/checkout@v4
+      - name: download release shard a from this run
+        uses: actions/download-artifact@v4
+        with:
+          artifact-ids: ${{ needs.linux-build-a.outputs.artifact-id }}
+          path: ${{ runner.temp }}/gauntlet-a
+          merge-multiple: true
+      - name: download release shard b from this run
+        uses: actions/download-artifact@v4
+        with:
+          artifact-ids: ${{ needs.linux-build-b.outputs.artifact-id }}
+          path: ${{ runner.temp }}/gauntlet-b
+          merge-multiple: true
+      - name: verify release shards before using any program
+        shell: bash
+        env:
+          PLANNED_TREE: ${{ needs.plan.outputs.tested_tree || '' }}
+          DIGEST_A: ${{ needs.linux-build-a.outputs.digest }}
+          DIGEST_B: ${{ needs.linux-build-b.outputs.digest }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse 'HEAD^{tree}')" = "$PLANNED_TREE"
+          python3 -I ci/linux-gauntlet-artifact.py unpack a --archive "$RUNNER_TEMP/gauntlet-a/gauntlet-a.tgz" \
+            --digest "$DIGEST_A" --commit "$GITHUB_SHA" --tree "$PLANNED_TREE"
+          python3 -I ci/linux-gauntlet-artifact.py unpack b --archive "$RUNNER_TEMP/gauntlet-b/gauntlet-b.tgz" \
+            --digest "$DIGEST_B" --commit "$GITHUB_SHA" --tree "$PLANNED_TREE"
+          echo "$PWD/.gnu-bin/bin" >> "$GITHUB_PATH"
+          echo "BORE_GNU_PREFIX=" >> "$GITHUB_ENV"
+      - name: the bench tool, and macOS's GNU
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "$RUNNER_OS" = "macOS" ]; then
+            brew install --quiet coreutils hyperfine
+          else
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq hyperfine || {
+              echo "::notice::no hyperfine package; taking the release binary"
+              v=1.19.0
+              url="https://github.com/sharkdp/hyperfine/releases/download/v$v/hyperfine_${v}_amd64.deb"
+              curl -sSfL -o /tmp/hyperfine.deb "$url"
+              sudo dpkg -i /tmp/hyperfine.deb
+            }
+          fi
+          hyperfine --version
+      - name: the differential suite against the oracle of record
+        run: tools/difftest
+      - name: the harness sees a difference (the planted red)
+        run: tools/difftest-selftest
+      - name: the toolchain fetch survives a refused download
+        run: tools/fetch-toolchain-selftest
+      - name: the multicall harness sees its plants
+        shell: bash
+        run: |
+          set -euo pipefail
+          v=1.19.0
+          case "$RUNNER_OS-$RUNNER_ARCH" in
+            Linux-X64) t=x86_64-unknown-linux-musl; sum=825287143f397774093539ca2458854ab3735c0e8a1aaf075c22edce7d261556 ;;
+            macOS-ARM64) t=aarch64-apple-darwin; sum=502e7c7f99e7e1919321eaa23a4a694c34b1b92d99cbd773a4a2497e100e088f ;;
+            *) echo "::error::no pinned hyperfine for $RUNNER_OS-$RUNNER_ARCH"; exit 1 ;;
+          esac
+          a="hyperfine-v$v-$t.tar.gz"
+          curl -sSfL -o "$RUNNER_TEMP/$a" "https://github.com/sharkdp/hyperfine/releases/download/v$v/$a"
+          have=$(python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$RUNNER_TEMP/$a")
+          [ "$have" = "$sum" ] || { echo "::error::$a has sha256 $have, not the pinned $sum"; exit 1; }
+          tar -xzf "$RUNNER_TEMP/$a" -C "$RUNNER_TEMP"
+          export PATH="$RUNNER_TEMP/hyperfine-v$v-$t:$PATH"
+          echo "$RUNNER_TEMP/hyperfine-v$v-$t" >> "$GITHUB_PATH"
+          hyperfine --version
+          [ -x /usr/bin/time ] || { sudo apt-get install -y -qq time; }
+          BORE_SYMBOLS_PLANT="$PWD/target/ci-support/symbols-plant" tools/multicalltest-selftest
+      - name: the multicall program against the separate programs
+        shell: bash
+        run: |
+          set -euo pipefail
+          rc=0
+          wall=
+          if [ "$RUNNER_OS" = macOS ]; then wall=--wall-information; fi
+          tools/multicalltest $wall || rc=1
+          links="$RUNNER_TEMP/bore-links"
+          mkdir -p "$links"
+          for f in target/release/*; do
+            n=${f##*/}
+            case $n in *.*|bore) continue ;; esac
+            [ -f "$f" ] || continue
+            case " dd shred sleep sync tail timeout " in
+              *" $n "*) ln -s "$PWD/$f" "$links/$n" ;;
+              *) ln -s "$PWD/target/release/bore" "$links/$n" ;;
+            esac
+          done
+          slice=
+          if [ "$RUNNER_OS" = macOS ]; then
+            slice="cat echo ls dir vdir true sha256sum [ test base64 chown"
+          fi
+          set -f
+          tools/difftest --against target/release --bin "$links" $slice || rc=1
+          tools/difftest --against target/release --multicall target/release/bore $slice || rc=1
+          exit "$rc"
+      - name: the report survives the process (boreutils#10)
+        run: tools/difftest-evidence
+      - name: a death on the field leg is loud (B98)
+        run: tools/field-verdict-selftest
       - name: smoke bench
         run: tools/bench --scale 0.0005 --runs 3
 
@@ -677,6 +1016,11 @@ jobs:
     needs:
       - plan
       - gauntlet
+      - linux-build-a
+      - linux-build-b
+      - linux-text-files
+      - linux-containers
+      - linux-diff-multicall
       - links
       - field
       - ttyprobe
