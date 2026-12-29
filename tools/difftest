@@ -265,6 +265,10 @@ Case file (TOML, one file per utility, any number of [[case]] tables):
                                  # prints the native rename answer first.
   reviewed_mv = "reason"          # named macOS 26 difference for that fixture:
                                  # compare both exact trees to separate expectations.
+  reviewed_dangling = {kind = "words", bore = "…", gnu = "…", reason = "…"}
+                                 # exact macOS 15.5 exception for a dangling l/
+                                 # fixture: words, cp-created, or quiet-no-create.
+                                 # Check all output, status, and both full trees.
   skip = "reason"                # optional: reported, not run
   timeout = 10                   # optional, seconds
   gnu_min = "9.11"               # optional: run only when the GNU oracle
@@ -430,7 +434,7 @@ KEYS = {"name", "args", "stdin", "stdin_file", "stdin_offset", "requires",
         "scratch_hardlinks", "scratch_atimes", "scratch_time_all",
         "scratch_keep", "mask", "scratch_sizes", "accounts", "host_id", "umask",
         "times", "skip_on", "gnu_keep", "oracle_build_differs", "temp_shape", "tty_stdin", "tty_name", "shuf_shape",
-        "observe", "reviewed_mv"}
+        "observe", "reviewed_mv", "reviewed_dangling"}
 # Naming any of these gives a case a scratch directory and a `files` field.
 SCRATCH = ("scratch", "scratch_dirs", "scratch_links", "scratch_modes",
            "scratch_times", "cwd", "scratch_fifos", "scratch_sockets",
@@ -1510,6 +1514,31 @@ def reviewed_mv_result(case, bore, gnu, first, native, host, version):
     return ours, permits
 
 
+def reviewed_dangling_result(case, bore, gnu, first, host, version):
+    """Do not turn a different diagnostic into permission to mutate a tree."""
+    if host != "Darwin" or version != "15.5" or first is None or bore is None or gnu is None:
+        return False
+    words = case["reviewed_dangling"]
+    quiet = words["kind"] == "quiet-no-create"
+    ours_err = b"" if quiet else words["bore"].encode() + b"\n"
+    if not (bore["exit"] == (0 if quiet else 1) and bore["stdout"] == b""
+            and bore["stderr"] == ours_err and all(bore[k] == v for k, v in first.items())
+            and gnu["exit"] == 1 and gnu["stdout"] == b"" and gnu["stderr"] == words["gnu"].encode() + b"\n"):
+        return False
+    expected = first
+    if words["kind"] == "cp-created":
+        # On 15.5 GNU first creates the missing file, copying the fixture
+        # source including its times, and only then fails. Require exactly
+        # that addition, rather than waiving GNU's tree comparison.
+        expected = {}
+        for k, entries in first.items():
+            source = [r for r in entries if r[0] == "s"]
+            if len(source) != 1 or any(r[0] == "missing" for r in entries):
+                return False
+            expected[k] = sorted([*entries, ("missing", *source[0][1:])])
+    return all(gnu[k] == v for k, v in expected.items())
+
+
 def oracle_unavailable(host, util, against, result):
     """The macOS loader stopped the pinned stdbuf child before it ran."""
     if host != "Darwin" or util != "stdbuf" or against is not None or result is None or result["exit"] != 134:
@@ -1624,6 +1653,22 @@ def load(path, util=None):
                 and isinstance(c["reviewed_mv"], str) and c["reviewed_mv"].strip()
                 and "compare" not in c and c.get("times") is True):
             die(f"{path}: reviewed_mv requires the directory-link rename fixture with full tree and time checks")
+        if "reviewed_dangling" in c:
+            words = c["reviewed_dangling"]
+            if not (util in CHANGERS and isinstance(words, dict) and set(words) == {"kind", "bore", "gnu", "reason"}
+                    and all(isinstance(v, str) and "\n" not in v for v in words.values())
+                    and words["gnu"] and words["reason"].strip() and words["bore"] != words["gnu"]
+                    and "l/" in c.get("args", []) and c.get("scratch_links") == {"l": "missing"}
+                    and c.get("cwd", ".") == "." and c.get("observe") == "pair" and c.get("times") is True
+                    and not {"compare", "mask", "skip", "skip_on", "oracle_build_differs", "scratch_keep"} & c.keys()):
+                die(f"{path}: reviewed_dangling requires a fresh dangling l/ fixture and explicit outcomes")
+            kind, args = words["kind"], c["args"]
+            if not ((kind == "words" and words["bore"])
+                    or (kind == "cp-created" and util == "cp" and words["bore"]
+                        and args in (["s", "l/"], ["--remove-destination", "s", "l/"]))
+                    or (kind == "quiet-no-create" and util == "truncate" and not words["bore"]
+                        and args == ["-c", "-s", "1", "l/"])):
+                die(f"{path}: reviewed_dangling kind does not match its exact fixture and outcomes")
         if c.get("tty_name") and not c.get("tty_stdin"):
             die(f"{path}: tty_name requires tty_stdin")
         if "shuf_shape" in c:
@@ -1909,12 +1954,16 @@ def main(argv):
             case["_root"] = root
             first = native = None
             try:
-                if against is None and case.get("observe") == "rename":
+                observe_rename = case.get("observe") == "rename"
+                review_dangling = ("reviewed_dangling" in case and host == "Darwin"
+                                   and platform.mac_ver()[0] == "15.5" and not loose)
+                if against is None and (observe_rename or review_dangling):
                     from_time = time.time_ns() - 20_000_000
                     populate(case, top, now)
                     guard(top, root)
                     first = {"files": snapshot(top), "tree": tree(top, now),
                              "times": stamps(top, from_time, time.time_ns() + 20_000_000)}
+                if against is None and observe_rename:
                     outcome = "exit=0"
                     try:
                         os.rename(os.path.join(top, "l/"), os.path.join(top, "out"))
@@ -1967,6 +2016,10 @@ def main(argv):
                 ok = ours and (ok or reviewed)
                 if reviewed:
                     print(f"REVIEWED {label}: {case['reviewed_mv']}")
+            if against is None and review_dangling:
+                ok = reviewed_dangling_result(case, b, g, first, host, host_version)
+                if ok:
+                    print(f"REVIEWED DANGLING {label}: {case['reviewed_dangling']['reason']}")
             if ok:
                 passed += 1
                 print(f"ok   {label}")
