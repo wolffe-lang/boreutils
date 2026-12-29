@@ -139,7 +139,9 @@ class Workflow(unittest.TestCase):
                         self.assertIn(f'DIGEST_{key}: ${{{{ needs.linux-build-{part}.outputs.digest }}}}', pre)
                         self.assertIn(f'ci/linux-gauntlet-artifact.py unpack {part}', pre)
                         self.assertIn(f'--digest "$DIGEST_{key}" --commit "$GITHUB_SHA" --tree "$PLANNED_TREE"', pre)
-                    self.assertNotRegex(checks, r'(?m)^[^\n]*(?:tools/build|tools/check-test|tools/checksumtest|tools/fetch-oracle|wolf build)')
+                    if name == 'linux-text-files':
+                        self.assertIn('run: tools/checksumtest Checksums\n', checks)
+                    self.assertNotRegex(checks, r'(?m)^[^\n]*(?:tools/build|tools/check-test|tools/checksumtest(?! Checksums$)|tools/fetch-oracle|wolf build)')
 
 
 if __name__ == '__main__':

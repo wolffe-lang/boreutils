@@ -4,6 +4,8 @@
 No GNU or other implementation source is used. hashlib is an independent
 executable oracle for message answers; CLI answers come from GNU 9.11.
 Run --measure for 256 MiB, three-run median speed and peak-RSS rows.
+The default runs both suites. WorkProbe needs a compiler but no installed
+utilities; Checksums needs the release programs and oracle but never builds.
 """
 import hashlib
 import errno
@@ -60,7 +62,7 @@ def gnu(tool):
     return Path(shutil.which(("g" if os.uname().sysname == "Darwin" else "") + tool) or "/missing-gnu")
 
 
-class Checksums(unittest.TestCase):
+class WorkProbe(unittest.TestCase):
     def test_sha256_full_block_direct(self):
         # Count the actual stores to pending data and updates of the input
         # byte counter, excluding initialization and padding. Keep this
@@ -116,6 +118,8 @@ fn main() {
                 with self.subTest(bits=bits, case=case, row="sha256-full-block-direct"):
                     self.assertEqual(got, want)
 
+
+class Checksums(unittest.TestCase):
     def test_sha256_family_gnu_boundaries(self):
         rng = random.Random(0x256224)
         with tempfile.TemporaryDirectory(prefix="bore-sha2-boundaries.") as td:

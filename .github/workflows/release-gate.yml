@@ -78,9 +78,11 @@ jobs:
       - name: local gate wiring proof
         if: ${{ github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-matrix') || contains(github.event.pull_request.labels.*.name, 'ci') || contains(github.event.pull_request.labels.*.name, 'release-matrix') }}
         run: python3 -I ci/local-gate-test.py
-      - name: Linux artifact and verdict proof
+      - name: Linux artifact, producer and verdict proof
         if: ${{ github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-matrix') || contains(github.event.pull_request.labels.*.name, 'ci') || contains(github.event.pull_request.labels.*.name, 'release-matrix') }}
-        run: python3 -I ci/linux-gauntlet-test.py
+        run: |
+          python3 -I ci/linux-gauntlet-test.py
+          python3 -I ci/linux-gauntlet-producer-test.py
       - name: local evidence gate
         if: ${{ !(github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-matrix') || contains(github.event.pull_request.labels.*.name, 'ci') || contains(github.event.pull_request.labels.*.name, 'release-matrix')) }}
         run: echo 'Local gauntlet evidence is the gate; request ci or full-matrix for CI.'
@@ -399,8 +401,8 @@ jobs:
         run: bash ci/linux-gauntlet-build.sh b
       - name: wolf test
         run: tools/check-test
-      - name: Checksum vectors, interoperability and bounded memory (bu32)
-        run: tools/checksumtest
+      - name: Checksum full-block work probe (bu32)
+        run: tools/checksumtest WorkProbe
       - name: seal release shard b
         id: bundle
         shell: bash
@@ -469,6 +471,8 @@ jobs:
         run: python3 -I ci/release-version-test.py release-infrastructure/tools/tool-release
       - name: Text-tool shape plants and bounded codecs
         run: tools/texttest
+      - name: Checksum vectors, interoperability and bounded memory (bu32)
+        run: tools/checksumtest Checksums
       - name: the terminal read keeps a quick child's output (boreutils#27)
         run: tools/ttyprobe --trials 100 --settle 0,5 --bytes 24,1000 --readers harness --gate
       - name: kill -l and -t of every number, against GNU (boreutils#34, #41)
