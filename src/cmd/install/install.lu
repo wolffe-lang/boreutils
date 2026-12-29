@@ -136,7 +136,14 @@ fn copy_file(src: str, dst: str, c: Config, mut out: bore.Out) -> bool {
         bore.warn("install", "cannot stat {bore.quote_always(dst)}: Not a directory")
         return false
     }
-    let dangling = bore.darwin_dangling_slash_reason(dst)
+    // On Linux the exclusive open reports EISDIR for this spelling even
+    // though GNU rejects the dangling destination as ENOTDIR. The same
+    // missing-target check preserves the measured Darwin diagnostic.
+    let dangling = if bore.built_for_linux() && bore.slash_symlink_target_missing(dst) {
+        "Not a directory"
+    } else {
+        bore.darwin_dangling_slash_reason(dst)
+    }
     if dangling.len > 0 {
         bore.warn("install", "cannot create regular file {bore.quote_always(dst)}: {dangling}")
         return false

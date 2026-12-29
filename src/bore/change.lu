@@ -155,16 +155,22 @@ pub fn slash_symlink_to_nondirectory(path: str) -> bool {
     rec_kind(target) != kind_dir()
 }
 
+/// Whether a final slash-suffixed symbolic link has a missing target.
+/// This is a lookup only, with no system call for a name without a slash.
+pub fn slash_symlink_target_missing(path: str) -> bool {
+    if !slash_final_is_symlink(path) {
+        return false
+    }
+    let _ = fs_stat(without_slashes(path)) else |_| { return host_code() == 2 }
+    false
+}
+
 /// Darwin can follow a slash-suffixed dangling link when creating a
 /// file entry. Refuse before creation with the missing-target lookup
-/// error. Linux and names without a trailing slash do no new lookup.
+/// error. The harmless lookups report ENOENT on macOS 15.5 and 26.
 pub fn darwin_dangling_slash_reason(path: str) -> str {
-    if built_for_linux() || !slash_final_is_symlink(path) {
-        return ""
-    }
-    let _ = fs_stat(without_slashes(path)) else |_| {
-        // The harmless lookups report ENOENT on macOS 15.5 and 26.
-        return if host_code() == 2 then no_such_file() else ""
+    if !built_for_linux() && slash_symlink_target_missing(path) {
+        return no_such_file()
     }
     ""
 }
