@@ -1588,6 +1588,15 @@ refusals are identified in each utility's row above.
   too. The two differential cases compare both resulting trees. An
   ordinary destination directory named through a link is unaffected.
 
+- **A trailing slash on a dangling symbolic link** (#172, #173). On
+  macOS 15.5, GNU 9.11 can create the missing target with `cp`, including
+  `cp --remove-destination`, before reporting a failure. Boreutils refuses
+  before creating the file, as GNU does on macOS 26. `truncate -c` leaves
+  the missing file alone and succeeds silently; GNU on macOS 15.5 instead
+  reports an error. Some other refusals use `No such file or directory`
+  where the older GNU build uses different words. The differential cases
+  check those messages, exit statuses, and both complete file trees.
+
 - **A streaming filter appended onto its own input** (boreutils#37,
   ruling #87). `tail -c +1 f >> f`, and `nl`, `cut`, `tr`, `fold`,
   `expand` and `head -c` the same way, read what they have just written:
