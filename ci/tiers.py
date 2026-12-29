@@ -94,14 +94,12 @@ def special(a, every, log):
     return None
 
 # --- this repository's ---------------------------------------------------------
-# Every leg of every matrix job, in the workflow's order (the gauntlet's two
-# hosts and their GNU prefixes, as before tl28). The full tier runs them all;
-# every other tier the legs PR_LEG keeps.
+# Linux is two build producers and three build-free consumers. Keep the
+# Mac matrix job so the same-tree lookup still sees its existing job name.
+LINUX_GAUNTLET = ("linux-build-a", "linux-build-b", "linux-text-files",
+                  "linux-containers", "linux-diff-multicall")
 MATRIX = {
-    "gauntlet": [
-        {"os": "ubuntu-24.04", "gnu_prefix": ""},
-        {"os": "macos-latest", "gnu_prefix": "g"},
-    ],
+    "gauntlet": [{"os": "macos-latest", "gnu_prefix": "g"}],
     # bu37: the behaviour tests through bore's links, on both hosts.
     "links": [
         {"os": "ubuntu-24.04", "gnu_prefix": ""},
@@ -149,7 +147,7 @@ def special(a, every, log):
     return None
 
 
-GAUNTLET = ("gauntlet", "field")
+GAUNTLET = (*LINUX_GAUNTLET, "field")
 PROSE = ()
 FULL = "FULL"
 # A changed path's targets: the first rule that matches decides. `*` stays
@@ -225,7 +223,7 @@ def jobs_of(tier, every):
     """The jobs a tier runs, of `every` selectable job, in order. (The pr
     tier's are the paths' choice: every job is the most it may run.)"""
     if tier in ("full", "pr"):
-        return [j for j in every if j not in ON_REQUEST]
+        return [j for j in every if j not in ON_REQUEST and (tier == "full" or j != "gauntlet")]
     if tier in EXTRA_TIERS:
         return [j for j in every if j in EXTRA_TIERS[tier][0](every)]
     return []
@@ -237,8 +235,8 @@ def output_name(job):
 
 def matrix_of(tier):
     """{output name: the legs a matrix job runs in this tier}. A job the tier
-    does not choose still gets its pull-request legs, so no matrix is ever
-    empty (the job is skipped by its `if:` either way)."""
+    does not choose still gets its pull-request legs. The Mac-only gauntlet
+    has no PR leg and its job-level condition skips an empty matrix."""
     out = {}
     for job, legs in MATRIX.items():
         every_leg = tier == "full" or (tier in EXTRA_TIERS and EXTRA_TIERS[tier][1])
@@ -282,9 +280,9 @@ def branch_paths(repo):
 def plan(a):
     needs = workflow_jobs()
     every = [j for j in needs if j not in NOT_SELECTABLE]
-    for j in MATRIX:
+    for j in (*MATRIX, *LINUX_GAUNTLET):
         if j not in every:
-            die("MATRIX names %s, which is no job of %s" % (j, WORKFLOW))
+            die("required job %s is missing from %s" % (j, WORKFLOW))
     for _, targets in RULES:
         if targets != FULL:
             for j in targets:
@@ -407,7 +405,20 @@ def verdict(needs):
         print("tier: the plan chose %s; tier %s is %s" % (
             " ".join(chosen) or "nothing", tier, " ".join(want_jobs) or "nothing"))
         bad += 1
-    for name, legs in sorted(less_covered(matrix_of(tier), covered).items()):
+    if tier in ("full", "pr", "nightly"):
+        for job in LINUX_GAUNTLET:
+            got = (needs.get(job) or {}).get("result")
+            if job not in every:
+                print("linux gauntlet: %s missing" % job)
+                bad += 1
+            elif job not in chosen:
+                print("linux gauntlet: %s omitted from the plan" % job)
+                bad += 1
+            elif got != "success":
+                print("linux gauntlet: %s %s; expected success" % (job, got))
+                bad += 1
+    matrices = less_covered(matrix_of(tier), covered)
+    for name, legs in sorted(matrices.items()):
         try:
             got = json.loads(out.get(name, "null"))
         except ValueError:
@@ -419,7 +430,7 @@ def verdict(needs):
     for name, c in sorted(covered.items()):
         print("covered %s: green in %s run %d at %s, tree %s" % (name, c["event"], c["run"], c["sha"], c["tree"]))
     for job in every:
-        want = "success" if job in chosen else "skipped"
+        want = "success" if job in chosen and matrices.get(output_name(job), True) else "skipped"
         got = (needs[job] or {}).get("result")
         if job == "field":
             print("  %-18s %-9s informational" % (job, got))
@@ -447,8 +458,9 @@ def verdict(needs):
 # latest attempt, that job once, green, on its macOS runner. Anything else runs
 # it: no such run, a lookup that fails, times out, redirects or answers oddly, a
 # jobs listing short of its count, no token, a checkout that is not the pushed
-# commit. A matrix job keeps at least one leg, and a job another chosen job needs
-# is never left. The plan writes `macos_covered=` (each leg or job it left, with
+# commit. Only the Mac-only gauntlet can be left with an empty matrix; it
+# is skipped by its job condition. A job another chosen job needs is never
+# left. The plan writes `macos_covered=` (each leg or job it left, with
 # the run, event, commit and tree it relied on) and logs one line a kind; the
 # verdict accepts exactly those in place of a green job and names the run.
 EVIDENCE_EVENTS = ("pull_request", "workflow_dispatch")
@@ -654,7 +666,7 @@ def trunk_cover(r, a):
             continue
         if leg is not None:
             left = [l for l in r["matrix"][output_name(job)] if leg_name(job, l) not in found]
-            if not left:
+            if not left and job != "gauntlet":
                 why[name] = "green in %s run %d, but %s would be left no leg" % (x["event"], int(x["id"]), job)
                 continue
         elif [j for j in r["jobs"] if j != job and job in needs.get(j, [])]:

@@ -3,6 +3,7 @@
 import json
 import os
 from pathlib import Path
+import re
 import runpy
 import subprocess
 import sys
@@ -71,12 +72,11 @@ class Verdict(unittest.TestCase):
     def run_of(self, mac=True):
         linux = {'os':'ubuntu-24.04','gnu_prefix':''}
         macos = {'os':'macos-latest','gnu_prefix':'g'}
-        matrix = [linux, macos] if mac else [linux]
-        picked = ['gauntlet','links','field'] if mac else ['gauntlet','field']
+        link_matrix = [linux, macos] if mac else [linux]
+        picked = ['gauntlet', *LINUX, 'links', 'field'] if mac else [*LINUX, 'field']
         return {
             'plan': {'result':'success', 'outputs': {'tier':'full' if mac else 'pr', 'jobs':json.dumps(picked),
-                     'matrix_gauntlet':json.dumps(matrix), 'matrix_links':json.dumps(matrix),
-                     'macos_gauntlet':json.dumps([macos] if mac else [])}},
+                     'matrix_gauntlet':json.dumps([macos] if mac else []), 'matrix_links':json.dumps(link_matrix)}},
             'field': {'result':'success'}, 'gauntlet': {'result':'success' if mac else 'skipped'},
             'links': {'result':'success' if mac else 'skipped'},
             **{n:{'result':'success'} for n in LINUX},
@@ -105,10 +105,41 @@ class Verdict(unittest.TestCase):
     def test_each_skipped_linux_job_is_red(self):
         for name in LINUX:
             with self.subTest(name=name):
-                needs=self.run_of(); needs[name]['result']='skipped'
+                needs=self.run_of(False); needs[name]['result']='skipped'
                 p=self.verify(needs)
                 self.assertEqual(p.returncode,1,p.stdout+p.stderr)
                 self.assertIn(f'linux gauntlet: {name} skipped; expected success',p.stdout)
+
+    def test_pr_cannot_omit_a_consumer_from_its_plan(self):
+        needs = self.run_of(False)
+        names = needs['plan']['outputs']
+        job = 'linux-text-files'
+        names['jobs'] = json.dumps([n for n in json.loads(names['jobs']) if n != job])
+        needs[job]['result'] = 'skipped'
+        p = self.verify(needs)
+        self.assertEqual(p.returncode, 1, p.stdout+p.stderr)
+        self.assertIn(f'linux gauntlet: {job} omitted from the plan', p.stdout)
+
+
+class Workflow(unittest.TestCase):
+    def test_each_consumer_verifies_both_producer_artifacts_before_testing(self):
+        for workflow in ('ci.yml', 'release-gate.yml'):
+            text = (ROOT / '.github/workflows' / workflow).read_text().split('\njobs:\n', 1)[1]
+            jobs = dict(re.findall(r'^  ([-\w]+):\n(.*?)(?=^  [-\w]+:\n|\Z)', text, re.M | re.S))
+            for name in LINUX[2:]:
+                with self.subTest(workflow=workflow, job=name):
+                    body = jobs[name]
+                    self.assertIn('    needs: [plan, linux-build-a, linux-build-b]\n', body)
+                    self.assertEqual(body.count('actions/download-artifact@v4'), 2)
+                    pre, checks = body.split('          echo "BORE_GNU_PREFIX=" >> "$GITHUB_ENV"', 1)
+                    self.assertEqual(pre.count('run: |'), 1)
+                    for part in ('a', 'b'):
+                        key = part.upper()
+                        self.assertIn(f'artifact-ids: ${{{{ needs.linux-build-{part}.outputs.artifact-id }}}}', pre)
+                        self.assertIn(f'DIGEST_{key}: ${{{{ needs.linux-build-{part}.outputs.digest }}}}', pre)
+                        self.assertIn(f'ci/linux-gauntlet-artifact.py unpack {part}', pre)
+                        self.assertIn(f'--digest "$DIGEST_{key}" --commit "$GITHUB_SHA" --tree "$PLANNED_TREE"', pre)
+                    self.assertNotRegex(checks, r'(?m)^[^\n]*(?:tools/build|tools/check-test|tools/checksumtest|tools/fetch-oracle|wolf build)')
 
 
 if __name__ == '__main__':

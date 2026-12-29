@@ -102,22 +102,23 @@ NIGHTLY = None            # (its tier, its jobs); None: the full tier
 FULL_LEG_TIERS = ("full",)  # the tiers that run every leg
 WORKFLOW_FILE = "ci.yml"
 WORKFLOW_NAME = "ci"
-WORKFLOW_JOBS = ["plan", "gauntlet", "links", "field", "ttyprobe", "macos-suite", "inout", "kill", "timeout", "tier",
-                 "nightly-red"]
+LINUX_JOBS = ["linux-build-a", "linux-build-b", "linux-text-files", "linux-containers", "linux-diff-multicall"]
+WORKFLOW_JOBS = ["plan", "gauntlet", *LINUX_JOBS, "links", "field", "ttyprobe", "macos-suite", "inout",
+                 "kill", "timeout", "tier", "nightly-red"]
 # `links` (bu37): the behaviour tests through bore's links, on both hosts, in
 # the full tier and the nightly; never in a pull request's tier.
-FULL_JOBS = ["gauntlet", "links", "field"]
-NIGHTLY = ("nightly", ["gauntlet", "links", "field", "ttyprobe"])
+FULL_JOBS = ["gauntlet", *LINUX_JOBS, "links", "field"]
+NIGHTLY = ("nightly", [*FULL_JOBS, "ttyprobe"])
 FULL_LEG_TIERS = ("full", "nightly")
 PUSH_BRANCHES = "trunk"
 OTHER_HOST_JOBS = ("ttyprobe", "macos-suite", "kill", "timeout")
-# The gauntlet's two legs before tl28 (.github/workflows/ci.yml at trunk 43ee185).
-BEFORE_HOSTS = {"matrix_gauntlet": [{"os": "ubuntu-24.04", "gnu_prefix": ""}, {"os": "macos-latest", "gnu_prefix": "g"}]}
+# The Mac leg keeps its original host, oracle prefix and check name.
+BEFORE_HOSTS = {"matrix_gauntlet": [{"os": "macos-latest", "gnu_prefix": "g"}]}
 ALL_HOSTS = dict(BEFORE_HOSTS, matrix_links=[{"os": "ubuntu-24.04", "gnu_prefix": ""}, {"os": "macos-latest", "gnu_prefix": "g"}])
-PR_HOSTS = {"matrix_gauntlet": [{"os": "ubuntu-24.04", "gnu_prefix": ""}],
+PR_HOSTS = {"matrix_gauntlet": [],
             "matrix_links": [{"os": "ubuntu-24.04", "gnu_prefix": ""}]}
-CODE_PATH = ("src/ls/ls.lu", ["gauntlet", "field"])
-PR_PATHS = [(p, ["gauntlet", "field"]) for p in [
+CODE_PATH = ("src/ls/ls.lu", [*LINUX_JOBS, "field"])
+PR_PATHS = [(p, CODE_PATH[1]) for p in [
     "src/ls/ls.lu", "src/kill/kill.lu", "tests/ls/cases.toml", "tests/kill/cases.toml", "tools/difftest",
     "tools/ttyprobe", "tools/killtest", "tools/lib-toolchain.sh", "wolf-toolchain.toml", "gnu-oracle.toml",
     ".github/workflows/ci.yml", "ci/tiers.py", "ci/tiers-test.py", "ci/nightly-red.sh", "LICENSE",
@@ -139,7 +140,7 @@ RULED = {}  # {prose root: {regex of a line that names something else: why}}
 
 def extra_t5(files, cls, say):
     code = [p for p in files if p.startswith(("src/", "tests/", "tools/"))]
-    say(len(code) >= 200 and all(cls.get(p) == "gauntlet field" for p in code),
+    say(len(code) >= 200 and all(cls.get(p) == " ".join(CODE_PATH[1]) for p in code),
         "T5 every tracked path under src/, tests/ and tools/ is the gauntlet's and the field's (%d paths)" % len(code))
 
 
@@ -164,7 +165,7 @@ def extra_checks(say, plan, expect, blocks, wf):
         "T4 the only input includes the field witness")
     say("          IN_ONLY: ${{ inputs.only }}\n" in blocks["plan"], "T4 the plan reads the only input")
     say("    runs-on: macos-latest\n" in blocks["ttyprobe"], "T4 the terminal read is measured on macOS, as before")
-    night = ["gauntlet", "links", "field", "ttyprobe"]
+    night = NIGHTLY[1]
     vexpect("a green nightly", run_of("nightly", night, hosts=ALL_HOSTS), 0)
     vexpect("a nightly without the terminal read", run_of("nightly", [j for j in night if j != "ttyprobe"], hosts=ALL_HOSTS), 1)
     vexpect("a nightly without the links", run_of("nightly", [j for j in night if j != "links"], hosts=ALL_HOSTS), 1)
@@ -179,7 +180,7 @@ def extra_checks(say, plan, expect, blocks, wf):
 T13_REPO = "wolffe-lang/boreutils"
 T13_MAC = {"gauntlet (macos-latest, g)": "macos-latest", "links (macos-latest, g)": "macos-latest"}
 T13_WHOLE = []
-T13_LINUX = ["gauntlet (ubuntu-24.04, )", "links (ubuntu-24.04, )", "the field's GNU (information, not a verdict)"]
+T13_LINUX = [*LINUX_JOBS, "links (ubuntu-24.04, )", "the field's GNU (information, not a verdict)"]
 
 
 # --- end of this repository's ------------------------------------------------------
@@ -337,7 +338,8 @@ for j in EVERY:
     b = blocks[j]
     nd = re.search(r"^    needs: (plan|\[plan(, [A-Za-z0-9_-]+)*\])$", b, re.M)
     ok = nd is not None
-    ok = ok and ("    if: ${{ (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-matrix') || contains(github.event.pull_request.labels.*.name, 'ci') || contains(github.event.pull_request.labels.*.name, 'release-matrix')) && (contains(fromJSON(needs.plan.outputs.jobs || '[]'), '%s')) }}\n" % j) in b
+    mac = " && (needs.plan.outputs.matrix_gauntlet || '[]') != '[]'" if j == "gauntlet" else ""
+    ok = ok and ("    if: ${{ (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-matrix') || contains(github.event.pull_request.labels.*.name, 'ci') || contains(github.event.pull_request.labels.*.name, 'release-matrix')) && (contains(fromJSON(needs.plan.outputs.jobs || '[]'), '%s')%s) }}\n" % (j, mac)) in b
     say(ok, "T4 %s needs the plan and runs only when the plan names it" % j)
     out = "matrix_" + j.replace("-", "_")
     if out in ALL_HOSTS:
@@ -938,9 +940,9 @@ if rest:
     api = T13API([t11_wrun(7011), t11_wrun(7012, event="workflow_dispatch")], {7011: t11_green(drop=[first]), 7012: t11_green(drop=rest)})
     t11_row("two green runs, each with some legs: each leg relies on a run that has it", api, list(T13_MAC))
     api.close()
-api = T13API([t11_wrun(7013)], {7013: t11_green()}, page_cap=2)
+api = T13API([t11_wrun(7013)], {7013: t11_green()}, page_cap=3)
 t11_row("a jobs listing over several pages is read to its count", api, list(T13_MAC))
-pages = math.ceil(len(t11_green()) / 2)
+pages = math.ceil(len(t11_green()) / 3)
 say(pages >= 2 and len([p for p, _ in api.requests if "/jobs" in p]) == pages, "T13 the planner read every page (%d)" % pages)
 api.close()
 api = T13API([t11_wrun(7014)], {7014: t11_green()}, totals={7014: 999})
@@ -1002,7 +1004,8 @@ def t11_needs(plan_, covered, ran=()):
         outs[k] = json.dumps(v, separators=(",", ":"))
     n = {"plan": {"result": "success", "outputs": outs}}
     for j in EVERY:
-        n[j] = {"result": "success" if j in plan_["jobs"] or j in ran else "skipped", "outputs": {}}
+        has_leg = plan_["matrix"].get("matrix_" + j.replace("-", "_"), True)
+        n[j] = {"result": "success" if (j in plan_["jobs"] and has_leg) or j in ran else "skipped", "outputs": {}}
     return n
 
 
@@ -1158,8 +1161,9 @@ got, err, skipped = t14_row("a green scheduled run at the commit and tree, finis
 say(got.get("covered") and all((c["run"], c["event"], c["sha"], c["tree"]) == (8001, "schedule", T14_SHA, T14_TREE) for c in got["covered"].values())
     and all(("green in schedule run 8001 at %s, tree %s" % (T14_SHA, T14_TREE)) in why for why in skipped.values()),
     "T14 each skip names the scheduled run it relied on, the commit and the tree")
-say(all(j in got.get("jobs", []) for j in ("gauntlet", "links", "field"))
-    and all(any(l["os"] == "ubuntu-24.04" for l in got.get("matrix", {}).get(k, [])) for k in ("matrix_gauntlet", "matrix_links")),
+say(all(j in got.get("jobs", []) for j in (*LINUX_JOBS, "links", "field"))
+    and got["matrix"]["matrix_gauntlet"] == []
+    and got["matrix"]["matrix_links"] == PR_HOSTS["matrix_links"],
     "T14 the Linux legs and the field run on a covered night")
 api.close()
 api = T13API([t14_tonight(), t14_wrun(8002, hours=143)], {8002: t14_green()})
