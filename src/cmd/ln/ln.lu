@@ -257,6 +257,11 @@ fn one(mut out: bore.Out, c: Cfg, src: str, name: str) -> bool {
                 List[int]()
             }
         }
+        if why.len == 0 &&
+            bore.rec_kind(rec) != bore.kind_dir() &&
+            bore.slash_final_is_symlink(src) {
+            why = "Not a directory"
+        }
         if why.len > 0 {
             bore.warn("ln", "failed to access {bore.quote_always(src)}: {why}")
             return false
@@ -278,6 +283,13 @@ fn one(mut out: bore.Out, c: Cfg, src: str, name: str) -> bool {
         }
     } else if c.relative {
         from = relative_to(src, name)
+    }
+    if !c.symbolic && bore.slash_symlink_to_nondirectory(name) {
+        bore.warn(
+            "ln",
+            "failed to create hard link {bore.quote_always(name)} => {bore.quote_always(src)}: Not a directory",
+        )
+        return false
     }
     var there = true
     let have = fs_lstat(name) else |_| {

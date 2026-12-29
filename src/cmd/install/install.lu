@@ -132,6 +132,10 @@ fn copy_file(src: str, dst: str, c: Config, mut out: bore.Out) -> bool {
         bore.warn("install", "unsupported source type: {bore.quote_always(src)}")
         return false
     }
+    if bore.slash_symlink_to_nondirectory(dst) {
+        bore.warn("install", "cannot stat {bore.quote_always(dst)}: Not a directory")
+        return false
+    }
     let old = fs_lstat(dst) else |_| { List[int]() }
     if old.len > 0 {
         if bore.same_file(r, old) {

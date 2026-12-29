@@ -145,6 +145,16 @@ pub fn slash_final_is_symlink(path: str) -> bool {
     rec_kind(own) == kind_link()
 }
 
+/// A slash-suffixed final link whose referent exists but is not a directory.
+/// Share the final-entry check; callers decide the operation and diagnostic.
+pub fn slash_symlink_to_nondirectory(path: str) -> bool {
+    if !slash_final_is_symlink(path) {
+        return false
+    }
+    let target = fs_stat(without_slashes(path)) else |_| { return false }
+    rec_kind(target) != kind_dir()
+}
+
 /// The last component of `path`, trailing slashes dropped: what `mv`
 /// and `cp` call a source inside a directory it is moved or copied to.
 /// `a/b/` is `b`; `/` is `/`; `.` is `.`.

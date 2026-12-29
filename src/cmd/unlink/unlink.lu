@@ -35,6 +35,10 @@ pub fn main(args: List[str]) -> int {
         return bore.usage_error("unlink", "extra operand {bore.quote_always(p.operands[1])}")
     }
     let name = p.operands[0]
+    if bore.slash_symlink_to_nondirectory(name) {
+        bore.warn("unlink", "cannot unlink {bore.quote_always(name)}: Not a directory")
+        return 1
+    }
     let r = fs_lstat(name) else |_| {
         bore.warn("unlink", "cannot unlink {bore.quote_always(name)}: {bore.io_error()}")
         return 1

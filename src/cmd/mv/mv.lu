@@ -171,13 +171,9 @@ pub fn main(args: List[str]) -> int {
         )
     }
     var names = List[str]()
-    // A SOURCE as it was typed, when `--strip-trailing-slashes` took
-    // slashes from it: renamed to a DEST (not moved into a directory)
-    // it is still HANDED TO THE HOST with them, and only looked at and
-    // named without (measured: `mv --strip-trailing-slashes file/ x`
-    // is `cannot move 'file' to 'x': Not a directory` on both hosts,
-    // and `link-to-dir/` is that on linux and moves the DIRECTORY on
-    // macOS, as the host's own rename of `link/` does).
+    // Preserve the original spelling for the two-operand rename check.
+    // The stripped spelling is still used in diagnostics and when moving
+    // an ordinary source into a target directory.
     var typed = List[str]()
     for n in p.operands {
         if strip {
@@ -308,6 +304,21 @@ fn rename_one(mut out: bore.Out, c: Cfg, src: str, dst: str, typed: str) -> bool
         return true
     }
     var why = ""
+    let given = if typed.len > 0 then typed else src
+    if bore.slash_final_is_symlink(given) {
+        let target = fs_stat(bore.without_slashes(given)) else |_| List[int]()
+        if target.len > 0 {
+            if typed.len == 0 && bore.rec_kind(target) != bore.kind_dir() {
+                bore.warn("mv", "cannot stat {bore.quote_always(src)}: Not a directory")
+            } else {
+                bore.warn(
+                    "mv",
+                    "cannot move {bore.quote_always(src)} to {bore.quote_always(dst)}: Not a directory",
+                )
+            }
+            return false
+        }
+    }
     let from = fs_lstat(src) else |_| {
         why = bore.io_error()
         List[int]()
@@ -325,9 +336,9 @@ fn rename_one(mut out: bore.Out, c: Cfg, src: str, dst: str, typed: str) -> bool
     if dst.len == 0 {
         handed = "."
     }
-    var given = src
-    if typed.len > 0 {
-        given = typed
+    if bore.slash_symlink_to_nondirectory(dst) {
+        bore.warn("mv", "cannot stat {bore.quote_always(dst)}: Not a directory")
+        return false
     }
     var there = true
     let to = fs_lstat(if dst.len == 0 then "." else dst) else |_| {
