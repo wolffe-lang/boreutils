@@ -260,6 +260,9 @@ Case file (TOML, one file per utility, any number of [[case]] tables):
                                  #   by name, a list by appending), so one
                                  #   fixture tree serves a hundred cases
                                  #   without being written a hundred times
+  observe = "pair"               # print both side results, even on equality.
+  observe = "rename"             # the `mv l/ out` scratch link fixture also
+                                 # prints the native rename answer first.
   skip = "reason"                # optional: reported, not run
   timeout = 10                   # optional, seconds
   gnu_min = "9.11"               # optional: run only when the GNU oracle
@@ -415,7 +418,7 @@ FIXTURES = os.path.join(ROOT, "tests", "fixtures")
 ALL = ("stdout", "stderr", "exit")
 FIELDS = ALL + ("files", "offset", "tree", "times")
 # The utilities that change the file system (bu21): see the docstring.
-CHANGERS = ("mkdir", "rmdir", "rm", "mv", "cp", "touch", "ln", "chmod", "mkfifo", "link", "unlink", "truncate", "sync", "mktemp", "shuf")
+CHANGERS = ("mkdir", "rmdir", "rm", "mv", "cp", "touch", "ln", "chmod", "mkfifo", "link", "unlink", "truncate", "sync", "mktemp", "shuf", "install", "shred")
 KEYS = {"name", "args", "stdin", "stdin_file", "stdin_offset", "requires",
         "stdin_repeat", "env",
         "compare", "stdout_bytes", "stdout_closed", "stdout_file", "skip",
@@ -424,7 +427,8 @@ KEYS = {"name", "args", "stdin", "stdin_file", "stdin_offset", "requires",
         "cwd", "tree", "tty", "scratch_fifos", "scratch_sockets",
         "scratch_hardlinks", "scratch_atimes", "scratch_time_all",
         "scratch_keep", "mask", "scratch_sizes", "accounts", "host_id", "umask",
-        "times", "skip_on", "gnu_keep", "oracle_build_differs", "temp_shape", "tty_stdin", "tty_name", "shuf_shape"}
+        "times", "skip_on", "gnu_keep", "oracle_build_differs", "temp_shape", "tty_stdin", "tty_name", "shuf_shape",
+        "observe"}
 # Naming any of these gives a case a scratch directory and a `files` field.
 SCRATCH = ("scratch", "scratch_dirs", "scratch_links", "scratch_modes",
            "scratch_times", "cwd", "scratch_fifos", "scratch_sockets",
@@ -1581,6 +1585,12 @@ def load(path, util=None):
                     f"({util} changes an owner: such a case belongs to "
                     f"tools/idtest, in a container)")
     for c in cases:
+        if "observe" in c and c["observe"] not in ("pair", "rename"):
+            die(f"{path}: observe takes pair or rename")
+        if c.get("observe") == "rename" and not (
+                util == "mv" and c.get("args") == ["l/", "out"] and not c.get("scratch_keep")
+                and c.get("cwd", ".") == "." and c.get("scratch_links") in ({"l": "f"}, {"l": "d"})):
+            die(f"{path}: observe=rename requires the fresh mv l/ out scratch link fixture")
         if c.get("tty_name") and not c.get("tty_stdin"):
             die(f"{path}: tty_name requires tty_stdin")
         if "shuf_shape" in c:
@@ -1865,6 +1875,15 @@ def main(argv):
             case["_util"] = oracle
             case["_root"] = root
             try:
+                if against is None and case.get("observe") == "rename":
+                    populate(case, top, now)
+                    guard(top, root)
+                    outcome = "exit=0"
+                    try:
+                        os.rename(os.path.join(top, "l/"), os.path.join(top, "out"))
+                    except OSError as e:
+                        outcome = f"errno={e.errno} {e.strerror}"
+                    print(f"OBSERVE {label}: native rename {outcome}; files={snapshot(top)!r}")
                 if keep:
                     laid = lay_kept(case, top, now, root, label)
                 if multicall is not None:
@@ -1887,6 +1906,11 @@ def main(argv):
                 g["stdout"] = b"".join(
                     line for line in g["stdout"].splitlines(keepends=True)
                     if keep.search(line.rstrip(b"\n")))
+            if against is None and case.get("observe"):
+                host_version = platform.mac_ver()[0] if host == "Darwin" else platform.release()
+                print(f"OBSERVE {label}: {host} {host_version}")
+                print(show("bore", b, fields))
+                print(show("gnu ", g, fields))
             ok = (b is not None and g is not None
                   and not b.get("shape_error") and not g.get("shape_error")
                   and not b.get("tty_error") and not g.get("tty_error")

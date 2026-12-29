@@ -342,6 +342,12 @@ fn operand(mut out: bore.Out, c: Cfg, typed: str) -> int {
         why = bore.io_error()
         List[int]()
     }
+    // A slash is not permission to unlink the referent of a file link.
+    // Some hosts accept both lstat and unlink on this spelling. GNU
+    // refuses it as ENOTDIR. Do not change the directory traversal case.
+    if why.len == 0 && bore.rec_kind(rec) != bore.kind_dir() && bore.slash_final_is_symlink(name) {
+        why = "Not a directory"
+    }
     if why.len == 0 && c.all_roots {
         let bare = bore.without_slashes(name)
         let cut = bare.rfind("/") else -1

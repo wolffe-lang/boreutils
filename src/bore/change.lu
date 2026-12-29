@@ -129,6 +129,22 @@ pub fn without_slashes(path: str) -> str {
     path[0..end]
 }
 
+/// Whether a slash-suffixed operand names a symbolic link at its last
+/// component. Removing the slash lets lstat see the entry, not its target.
+/// Names without a trailing slash make no system call here. This is a
+/// pathname observation, not a lock against concurrent renames.
+pub fn slash_final_is_symlink(path: str) -> bool {
+    if !path.ends_with("/") {
+        return false
+    }
+    let bare = without_slashes(path)
+    if bare == "/" {
+        return false
+    }
+    let own = fs_lstat(bare) else |_| { return false }
+    rec_kind(own) == kind_link()
+}
+
 /// The last component of `path`, trailing slashes dropped: what `mv`
 /// and `cp` call a source inside a directory it is moved or copied to.
 /// `a/b/` is `b`; `/` is `/`; `.` is `.`.
