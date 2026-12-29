@@ -1495,6 +1495,18 @@ def prog_lines(out, argv0, util=None):
     return out
 
 
+def oracle_unavailable(host, util, against, result):
+    """The macOS loader stopped the pinned stdbuf child before it ran."""
+    if host != "Darwin" or util != "stdbuf" or against is not None or result is None or result["exit"] != 134:
+        return None
+    err = result["stderr"]
+    if (re.match(rb"^dyld\[\d+\]: terminating because inserted dylib ", err)
+            and b"libstdbuf.so" in err and b"incompatible architecture" in err
+            and b"have 'arm64', need 'arm64e'" in err):
+        return "the child loader cannot load GNU stdbuf's arm64 library into an arm64e process"
+    return None
+
+
 def show(side, result, fields):
     if result is None:
         return f"    {side}: TIMED OUT"
@@ -1760,7 +1772,7 @@ def main(argv):
     loaded = {util: load(os.path.join(cases, util + ".toml"), util)
               for util in utils}
 
-    passed = failed = skipped = 0
+    passed = failed = skipped = unavailable = 0
     told_host_id = False
     for util in utils:
         entries = loaded[util]
@@ -1906,6 +1918,12 @@ def main(argv):
                 g["stdout"] = b"".join(
                     line for line in g["stdout"].splitlines(keepends=True)
                     if keep.search(line.rstrip(b"\n")))
+            unavailable_reason = oracle_unavailable(host, util, against, g)
+            if unavailable_reason is not None:
+                unavailable += 1
+                print(f"ORACLE UNAVAILABLE {label}: oracle cannot run here ({unavailable_reason})")
+                print(show("gnu ", g, fields))
+                continue
             if against is None and case.get("observe"):
                 host_version = platform.mac_ver()[0] if host == "Darwin" else platform.release()
                 print(f"OBSERVE {label}: {host} {host_version}")
@@ -1928,6 +1946,11 @@ def main(argv):
                 print(show("bore", b, fields))
                 print(show("gnu " if against is None else "sep ", g, fields))
     print(f"difftest: {passed} passed, {failed} failed, {skipped} skipped")
+    if unavailable:
+        # A child that never ran is neither a pass nor a parity failure.
+        # A gate still has no complete verdict (exit 2, including field).
+        print(f"difftest: {unavailable} oracle unavailable; incomplete comparison")
+        return 2
     return 1 if failed else 0
 
 
