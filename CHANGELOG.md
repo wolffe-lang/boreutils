@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Pin wolf 0.2.49 and lupin 0.1.64. The standard-library and GNU oracle pins are unchanged.
+
 - Release archives carry `THIRD-PARTY-NOTICES`: the licences of the code every program built with wolf contains. It also has Unicode's, for the character widths.
 
 ## 0.1.2 — 2026-12-18
