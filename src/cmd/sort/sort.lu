@@ -10214,13 +10214,21 @@ fn join_two(a: List[byte], b: List[byte], b_len: int, delim: byte) -> List[byte]
     dst
 }
 
-/// Fill one logical chunk from an unseekable descriptor. A short kernel
-/// read is progress, not a chunk boundary: its temporary copy dies inside
-/// `read_chunk_into` instead of being retained in the sort run. Callers
-/// keep the scratch buffer in a short-lived region and retain only its
-/// populated prefix (the last chunk need not be full).
-fn fill_sort_pipe(fd: int, want: int, mut flat: List[byte]) -> int {
-    var filled = 0
+/// Large reads already occupy useful slots: keep them exactly where
+/// `fs_read_chunk` put them. Batch tiny reads only when the logical chunk
+/// has plenty of space left, so near-budget reads need no scratch buffer.
+fn sort_pipe_read_is_short(got: int, want: int) -> bool {
+    got > 0 && got < 8192 && got <= want / 16
+}
+
+/// Fill the unused space in a short-read slab. The native repeat/bytes
+/// constructor gives the slab its length in bulk (no push per zero byte).
+/// The first read is already in its slot; later reads die inside the SIMD
+/// copy helper. Callers retain only the populated prefix in the run.
+fn fill_sort_pipe(fd: int, first: List[byte], mut flat: List[byte]) -> int {
+    let want = flat.len
+    var filled = first.len
+    copy_bytes_1d(first, 0, filled, mut flat, 0)
     while filled < want {
         let got = read_chunk_into(fd, want - filled, mut flat, filled)
         if got == -2 {
@@ -10922,34 +10930,32 @@ fn sort_mode(c: Conf, paths: List[str], o: Opts, out: bore.Out) -> int {
                     }
                     let had_straddle = straddle.len > 0
                     let mcid = if had_straddle then n_chunks + 1 else n_chunks
-                    var got = 0
-                    if stream {
+                    chunks[mcid] = fs_read_chunk(fd, want) else |e| match e {
+                        eof => {
+                            at_end = true
+                            List[byte]()
+                        },
+                        io => {
+                            read_failed(paths[cur], bore.io_error())
+                            status = 2
+                            List[byte]()
+                        },
+                    }
+                    var got = chunks[mcid].len
+                    if stream && sort_pipe_read_is_short(got, want) {
                         region fill {
-                            var slab = alloc_flat_buf(want)
-                            let read = fill_sort_pipe(fd, want, mut slab)
-                            if read == -2 {
+                            var slab = fresh_buffer_cap(want)
+                            let read = fill_sort_pipe(fd, chunks[mcid], mut slab)
+                            if read < 0 {
                                 read_failed(paths[cur], bore.io_error())
                                 status = 2
-                            } else if read > 0 {
+                            } else {
                                 in run {
                                     chunks[mcid] = sort_pipe_prefix(slab, read)
                                 }
                                 got = read
                             }
                         }
-                    } else {
-                        chunks[mcid] = fs_read_chunk(fd, want) else |e| match e {
-                            eof => {
-                                at_end = true
-                                List[byte]()
-                            },
-                            io => {
-                                read_failed(paths[cur], bore.io_error())
-                                status = 2
-                                List[byte]()
-                            },
-                        }
-                        got = chunks[mcid].len
                     }
                     if got == 0 {
                         at_end = true
@@ -11129,35 +11135,33 @@ fn sort_mode(c: Conf, paths: List[str], o: Opts, out: bore.Out) -> int {
                             while !at_end && status == 0 {
                                 (mut parts).push(List[byte]())
                                 let pi = parts.len - 1
-                                var pgot = 0
-                                if stream {
+                                let size = chunk_size()
+                                parts[pi] = fs_read_chunk(fd, size) else |e| match e {
+                                    eof => {
+                                        at_end = true
+                                        List[byte]()
+                                    },
+                                    io => {
+                                        read_failed(paths[cur], bore.io_error())
+                                        status = 2
+                                        List[byte]()
+                                    },
+                                }
+                                var pgot = parts[pi].len
+                                if stream && sort_pipe_read_is_short(pgot, size) {
                                     region fill {
-                                        let size = chunk_size()
-                                        var slab = alloc_flat_buf(size)
-                                        let read = fill_sort_pipe(fd, size, mut slab)
-                                        if read == -2 {
+                                        var slab = fresh_buffer_cap(size)
+                                        let read = fill_sort_pipe(fd, parts[pi], mut slab)
+                                        if read < 0 {
                                             read_failed(paths[cur], bore.io_error())
                                             status = 2
-                                        } else if read > 0 {
+                                        } else {
                                             in gather {
                                                 parts[pi] = sort_pipe_prefix(slab, read)
                                             }
                                             pgot = read
                                         }
                                     }
-                                } else {
-                                    parts[pi] = fs_read_chunk(fd, chunk_size()) else |e| match e {
-                                        eof => {
-                                            at_end = true
-                                            List[byte]()
-                                        },
-                                        io => {
-                                            read_failed(paths[cur], bore.io_error())
-                                            status = 2
-                                            List[byte]()
-                                        },
-                                    }
-                                    pgot = parts[pi].len
                                 }
                                 if pgot == 0 {
                                     let _ = (mut parts).pop()
