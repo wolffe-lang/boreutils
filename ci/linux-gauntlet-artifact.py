@@ -49,9 +49,10 @@ def is_oracle(name):
 
 
 def check_names(root, part, names):
+    names = set(names)
     for n in names:
         p = PurePosixPath(n)
-        if p.is_absolute() or '..' in p.parts or str(p) != n:
+        if p.is_absolute() or '..' in p.parts or str(p) != n or any(str(a) in names for a in p.parents):
             raise ValueError(f'unsafe bundle path: {n}')
     wanted = fixed_files(root, part)
     actual = {n for n in names if not is_oracle(n)}
@@ -72,17 +73,19 @@ def pack(root, part, archive, commit, tree):
                 continue
             names.add(p.relative_to(root).as_posix())
     check_names(root, part, names)
-    # The manifest is the first member. No symlink or path outside this root
-    # is written into the archive; a non-executable required product is red.
-    with tarfile.open(archive, 'w:gz', dereference=True) as tar:
+    # The manifest is first. A GNU installation may have aliases; copy the
+    # bytes of an alias inside that installation, without transporting a link.
+    with tarfile.open(archive, 'w:gz', dereference=True, compresslevel=1) as tar:
         data = json.dumps(dict(schema=SCHEMA, part=part, commit=commit, tree=tree)).encode()
         manifest = tarfile.TarInfo('manifest.json')
         manifest.size = len(data)
         tar.addfile(manifest, io.BytesIO(data))
         for n in sorted(names):
             path = root / n
-            if not path.is_file() or path.resolve() != path:
-                raise ValueError(f'not a regular file inside checkout: {n}')
+            source = path.resolve()
+            if not path.is_file() or (source != path and not (
+                    is_oracle(n) and source.is_relative_to(root / '.gnu-bin'))):
+                raise ValueError(f'not a regular file inside its build stage: {n}')
             info = tar.gettarinfo(path, arcname=n)
             if not info.isfile() or (n.startswith('target/') and not info.mode & 0o111):
                 raise ValueError(f'not a built executable: {n}')

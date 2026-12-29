@@ -7,7 +7,8 @@ export BORE_ROOT
 cd "$BORE_ROOT"
 [[ $part == a || $part == b ]]
 names=$(python3 -I ci/linux-gauntlet-artifact.py names "$part")
-mapfile -t release <<< "$names"
+release=()
+while IFS= read -r name; do release+=("$name"); done <<< "$names"
 tools/build "${release[@]}"
 if [[ $part == b ]]; then exit 0; fi
 

@@ -391,9 +391,14 @@ mt --bore "$bin/true" symbols
 must 0 "symbols with the separate true as bore"
 if [ "$(uname -s)" = Linux ]; then
     seen "ok   bore-symbols: no pthread_create, pthread_getattr_np or scanf in "
-    plant=$work/symbols-plant
-    if ! out=$(${CC:-cc} -O0 -pthread -o "$plant" tools/multicalltest-symbols-plant.c 2>&1); then
-        refuse "${CC:-cc} could not build tools/multicalltest-symbols-plant.c"
+    if [ "${BORE_SYMBOLS_PLANT+x}" ]; then
+        plant=$BORE_SYMBOLS_PLANT
+        [ -f "$plant" ] && [ -x "$plant" ] || refuse 'BORE_SYMBOLS_PLANT is not a built executable'
+    else
+        plant=$work/symbols-plant
+        if ! out=$(${CC:-cc} -O0 -pthread -o "$plant" tools/multicalltest-symbols-plant.c 2>&1); then
+            refuse "${CC:-cc} could not build tools/multicalltest-symbols-plant.c"
+        fi
     fi
     mt --bore "$plant" symbols
     must 1 "symbols with the pthread plant as bore"
