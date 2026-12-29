@@ -6,18 +6,24 @@ index_bytes, sort_bytes, emit_bytes) and byte-exact output checks.
 When --reference is given, also asserts identical output against GNU 9.11.
 """
 import argparse
+import array
+import fcntl
 import os
 from pathlib import Path
 import random
 import re
+import select
 import shutil
 import subprocess
 import sys
+import tempfile
+import termios
+import time
 
 
 PHASE_RE = re.compile(
     rb"PHASE read_ns=(\d+) index_ns=(\d+) sort_ns=(\d+) emit_ns=(\d+) "
-    rb"read_bytes=(\d+) index_bytes=(\d+) sort_bytes=(\d+) emit_bytes=(\d+)"
+    rb"read_bytes=(\d+) index_bytes=(\d+) sort_bytes=(\d+) emit_bytes=(\d+) read_chunks=(\d+)"
 )
 
 
@@ -27,7 +33,7 @@ def parse_phase(stderr):
         raise ValueError(f"missing PHASE line in probe stderr: {stderr[:300]!r}")
     keys = (
         "read_ns", "index_ns", "sort_ns", "emit_ns",
-        "read_bytes", "index_bytes", "sort_bytes", "emit_bytes",
+        "read_bytes", "index_bytes", "sort_bytes", "emit_bytes", "read_chunks",
     )
     return {k: int(v) for k, v in zip(keys, m.groups())}
 
@@ -51,6 +57,67 @@ def run_prog(binary, options, env, cwd, stdin_data=None, stdin_path=None):
         capture_output=True,
         timeout=120,
     )
+
+
+PIPE_BURSTS = (1, 511, 4096, 65536)
+
+
+def run_uneven(binary, options, env, cwd, payload):
+    # Observe the input queue on our duplicate of the consumer's read fd.
+    # Do not send the next burst until the previous one has been consumed.
+    # Kernel capacity may split a burst, but cannot coalesce adjacent bursts.
+    with tempfile.TemporaryFile(dir=cwd) as stdout, tempfile.TemporaryFile(dir=cwd) as stderr:
+        reader, writer = os.pipe()
+        try:
+            with subprocess.Popen([str(binary), *options], stdin=reader, stdout=stdout,
+                                  stderr=stderr, env=env, cwd=cwd) as child:
+                os.set_blocking(writer, False)
+                end = time.monotonic() + 45
+                data = memoryview(payload)
+                start = steps = 0
+                try:
+                    while start < len(data):
+                        stop = min(start + PIPE_BURSTS[steps % len(PIPE_BURSTS)], len(data))
+                        steps += 1
+                        sent = start
+                        while sent < stop:
+                            if child.poll() is not None:
+                                raise RuntimeError(f'pipe reader exited with {child.returncode}')
+                            left = end - time.monotonic()
+                            if left <= 0:
+                                raise TimeoutError('pipe writer deadline')
+                            if select.select([], [writer], [], min(left, .05))[1]:
+                                try:
+                                    sent += os.write(writer, data[sent:stop])
+                                except BlockingIOError:
+                                    pass
+                        while True:
+                            count = array.array('i', [0])
+                            fcntl.ioctl(reader, termios.FIONREAD, count, True)
+                            if not count[0]:
+                                break
+                            if child.poll() is not None:
+                                raise RuntimeError(f'pipe reader exited with {child.returncode}')
+                            if time.monotonic() >= end:
+                                raise TimeoutError('pipe drain deadline')
+                            time.sleep(.0005)
+                        start = stop
+                    os.close(writer)
+                    writer = None
+                    rc = child.wait(timeout=max(1, end - time.monotonic()))
+                except BaseException:
+                    if child.poll() is None:
+                        child.kill()
+                        child.wait()
+                    raise
+                stdout.seek(0)
+                stderr.seek(0)
+                return subprocess.CompletedProcess(child.args, rc, stdout.read(), stderr.read()), steps
+        finally:
+            if writer is not None:
+                os.close(writer)
+            os.close(reader)
+
 
 
 def check_output(got, expected, binary_ref, options, env, cwd, stdin_data=None, stdin_path=None):
@@ -189,6 +256,31 @@ def main():
         report("sort-read-bytes-pipe", ok, f"read_bytes={ph['read_bytes']} limit={limit} size={len(body_1m)}")
     else:
         report("sort-read-bytes-pipe", False, err)
+
+    # 2c. Kernel pipe capacities vary. Force short/uneven reads without
+    # timing the application. Keep the byte ceiling above; additionally bound
+    # retained chunks, so Linux detects retaining one per physical read even
+    # when the added allocation is below that ceiling.
+    try:
+        got, bursts = run_uneven(probe, [], env, work, body_1m)
+        ok, err = check_output(got, exp_1m, None, [], env, work)
+        if ok and ref is not None:
+            oracle, _ = run_uneven(ref, [], env, work, body_1m)
+            ok = oracle.returncode == 0 and oracle.stdout == got.stdout and not oracle.stderr
+            err = "uneven GNU pipe mismatch"
+        if ok:
+            ph = parse_phase(got.stderr)
+            limit = int(len(body_1m) * 1.25) + 4096
+            # A logical chunk is 512 KiB; a boundary may add one joined row.
+            chunks_limit = 2 * ((len(body_1m) + 524287) // 524288) + 1
+            ok = ph["read_bytes"] <= limit and 0 < ph["read_chunks"] <= chunks_limit
+            report("sort-read-bytes-uneven-pipe", ok,
+                   f"read_bytes={ph['read_bytes']} limit={limit} size={len(body_1m)} "
+                   f"chunks={ph['read_chunks']} chunks_limit={chunks_limit} bursts={bursts}")
+        else:
+            report("sort-read-bytes-uneven-pipe", False, err)
+    except (OSError, RuntimeError, TimeoutError, subprocess.TimeoutExpired) as exc:
+        report("sort-read-bytes-uneven-pipe", False, str(exc))
 
     # 3. No trailing newline: must not reallocate/double buf to append a newline.
     body_nonl, exp_nonl = make_lines(16385, width=65, trailing_nl=False)
