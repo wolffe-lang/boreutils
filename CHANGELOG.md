@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.3 — 2026-12-29
+## 0.1.3 — 2026-12-30
 
 - On macOS 15.5, a trailing slash on a symbolic link to a file could make an operation affect the file instead of refusing. `rm`, `unlink`, `mv`, `cp`, `install`, `shred`, `truncate`, `ln`, `link`, and `touch` now reject the unsafe forms before they change the target (#172, #173).
 - `mv l/ out` and `mv --strip-trailing-slashes l/ out` refuse when `l` points to a directory. This leaves both the link and directory intact, including on macOS 26, where GNU 9.11 moves the directory and leaves the link dangling (#173). Moving an ordinary file into a target directory named through a link still works.
