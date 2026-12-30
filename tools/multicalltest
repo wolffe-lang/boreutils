@@ -84,6 +84,8 @@ usage: tools/multicalltest [--bore PATH] [--bin DIR] [--cases FILE]
   --cases FILE  the refusal cases (default tests/multicall/cases.toml)
   --size FILE   the size ceilings (default tests/multicall/size.toml)
   --src DIR     the sources the census and no-hub read (default src)
+  --standin-inventory   print the separate table, carried table and help names
+                        (three lines for multicalltest-selftest)
 """
 
 import collections
@@ -146,6 +148,12 @@ def utilities(src):
 def in_bore(src):
     """The utilities `bore` carries: all of them but SEPARATE_ONLY."""
     return [n for n in utilities(src) if n not in SEPARATE_ONLY]
+
+
+def separate_help_names():
+    if len(SEPARATE_ONLY) < 2:
+        return ' '.join(SEPARATE_ONLY)
+    return ', '.join(SEPARATE_ONLY[:-1]) + ' and ' + SEPARATE_ONLY[-1]
 
 
 def run(argv, executable=None, env=None, timeout=30):
@@ -224,7 +232,8 @@ def step_census(o):
         red = 1
     if not red:
         print(f"ok   bore-census: `bore --list` names the {len(want)} utilities it carries; "
-              f"those and the seven ({', '.join(SEPARATE_ONLY)}) are the {len(every)} .github/release.json ships")
+              f"those and the {len(SEPARATE_ONLY)} separate programs ({', '.join(SEPARATE_ONLY)}) "
+              f"are the {len(every)} .github/release.json ships")
     return red
 
 
@@ -614,7 +623,7 @@ def step_no_hub(o):
             print(f"FAIL bore-no-hub: src/{rel}:{line} names {name}, which {what}")
             red = 1
     if not red:
-        print(f"ok   bore-no-hub: none of the seven separate programs is in the table "
+        print(f"ok   bore-no-hub: none of the {len(SEPARATE_ONLY)} separate programs is in the table "
               f"({', '.join(SEPARATE_ONLY)}), and none of the {len(files)} files under src/ (all but "
               f"their entries and the tests) names a call that makes the signal hub or the readiness "
               f"set or links the runtime's thread path")
@@ -850,8 +859,9 @@ def step_siblings(o):
                 print(f"FAIL bore-siblings: {n} absent: {have!r}, not {want!r}")
         code, out, err = run(["bore", "--help"], executable=os.path.join(alone, "bore"), env=env)
         said = b" ".join(out.split())
-        if code == 0 and b"csplit, dd, shred, sleep, sync, tail and timeout are separate programs" in said:
-            print("ok   bore-siblings: --help says csplit, dd, shred, sleep, sync, tail and timeout are separate programs")
+        help_line = f"{separate_help_names()} are separate programs"
+        if code == 0 and help_line.encode() in said:
+            print(f"ok   bore-siblings: --help says {help_line}")
         else:
             red = 1
             print(f"FAIL bore-siblings: --help: status {code}, it does not list the separate programs")
@@ -864,6 +874,11 @@ def main(argv):
          "cases": os.path.join(ROOT, "tests", "multicall", "cases.toml"),
          "size": os.path.join(ROOT, "tests", "multicall", "size.toml"),
          "src": os.path.join(ROOT, "src")}
+    if argv == ["--standin-inventory"]:
+        print(" ".join(SEPARATE_ONLY))
+        print(" ".join(in_bore(o["src"])))
+        print(separate_help_names())
+        return 0
     if "--wall-information" in argv:
         argv = [a for a in argv if a != "--wall-information"]
         if os.environ.get("GITHUB_ACTIONS") != "true":
