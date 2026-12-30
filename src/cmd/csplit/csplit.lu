@@ -175,21 +175,31 @@ fn write_piece(mut out: bore.Out, mut s: Sink, bytes: List[byte], a: int, z: int
     let name = filename(s)
     if name.len == 0 { bore.warn("csplit", "invalid suffix format"); return false }
     if s.watch < 0 { s.watch = piece_watch() }
-    piece_interrupt(s)
     let fd = pieceio.open("csplit", name, s.source, true)
     if fd < 0 { return false }
     (mut s.names).push(name)
-    piece_interrupt(s)
     s.serial += 1
-    var chunk = List[byte]()
-    for k in a..z { (mut chunk).push(bytes[k]) }
     var good = true
-    fs_write_chunk(fd, chunk) else |_| {
-        bore.warn("csplit", "write error: {bore.io_error()}")
-        good = false
+    var at = a
+    while at < z && good {
+        // An ordinary small piece needs one write. Check after every
+        // four MiB of a large piece so a signal does not await its end.
+        let end = if s.watch > 0 && z - at > 4194304 then at + 4194304 else z
+        region io {
+            var chunk = List[byte]()
+            for k in at..end { (mut chunk).push(bytes[k]) }
+            fs_write_chunk(fd, chunk) else |_| {
+                bore.warn("csplit", "write error: {bore.io_error()}")
+                good = false
+            }
+        }
+        at = end
+        if at < z { piece_interrupt(s) }
     }
     fs_close(fd) else |_| { good = false }
-    piece_interrupt(s)
+    // The runtime uses three mask calls per exact poll. Poll at a
+    // pair boundary for small pieces, and unconditionally at exit.
+    if s.serial % 2 == 0 { piece_interrupt(s) }
     if !s.quiet { bore.put(mut out, "{z - a}\n") else |_| { good = false } }
     good
 }
@@ -295,6 +305,8 @@ pub fn main(args: List[str]) -> int {
     }
     defer bore.close_input(src)
     sink.source = pieceio.from_fd(src.fd)
+    // No output exists yet, so a blocking input read still has the
+    // inherited disposition rather than our output-cleanup listener.
     var bytes = List[byte](), done = false
     while !done {
         let chunk = bore.read_chunk(src, 65536) else |e| match e {
