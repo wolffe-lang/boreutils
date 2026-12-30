@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- `csplit` removes its output pieces when interrupted, unless `-k` was given. It leaves inherited ignored signals alone. `bore csplit` uses the separate program beside `bore` (#178).
 - `timeout` preserves signals it inherited as ignored, so closing a terminal no longer ends work started under `nohup timeout`. Default signals still reach the command, and its deadline still applies (#177).
 
 ## 0.1.3 — 2026-12-30
