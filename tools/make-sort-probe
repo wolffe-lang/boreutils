@@ -24,7 +24,8 @@ def instrument(text):
                         "            if status == 0 {\n                let measure_read = os_clock_ns()\n                let measure_read_bytes = region_bytes(run)\n                var starts = List[int]()")
     text = replace_once(text, "                let perm = sort_index(c, buf, starts)\n",
                         "                let measure_index = os_clock_ns()\n                let measure_index_bytes = region_bytes(run)\n                let perm = sort_index(c, buf, starts)\n                let measure_sort = os_clock_ns()\n                let measure_sort_bytes = region_bytes(run)\n")
-    text = replace_once(text, "                    done = true\n                } else {\n                    var tfd = -1",
+    # Take the snapshot after in-memory emission, before the spill branch.
+    text = replace_once(text, "                    done = true\n                } else {\n",
                         "                    let measure_emit = os_clock_ns()\n"
                         "                    let measure_emit_bytes = region_bytes(run)\n"
                         "                    let read_ns = measure_read - measure_begin\n"
@@ -37,7 +38,7 @@ def instrument(text):
                         "                    let sort_bytes = measure_sort_bytes - measure_index_bytes\n"
                         "                    let emit_bytes = measure_emit_bytes - measure_sort_bytes\n"
                         '                    eprint("PHASE read_ns={read_ns} index_ns={index_ns} sort_ns={sort_ns} emit_ns={emit_ns} read_bytes={read_bytes} index_bytes={index_bytes} sort_bytes={sort_bytes} emit_bytes={emit_bytes} read_chunks={read_chunks}")\n'
-                        "                    done = true\n                } else {\n                    var tfd = -1")
+                        "                    done = true\n                } else {\n")
     anchor = "fn prefix_keys(buf: List[byte], starts: List[int]) -> List[wrapping[u64]] {\n"
     if anchor in text:
         text = replace_once(text, anchor, anchor + '    eprint("CACHE prefix")\n')

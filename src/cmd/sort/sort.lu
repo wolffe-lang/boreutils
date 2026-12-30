@@ -8205,10 +8205,59 @@ fn create_temp(dir: str, id: int) -> int {
     fd
 }
 
-/// Remove every temporary file in `ids`. A failure is not reportable.
-fn remove_temps(dir: str, ids: List[int]) {
-    for id in ids {
-        fs_remove(temp_path(dir, id)) else |_| {}
+// There is no name to clean once a spool has been opened and unlinked.
+// The exclusive create still uses sortXXXXXX under the requested directory;
+// only an interruption between create and unlink can strand that name.
+struct Spool { fd: int, id: int }
+
+fn no_spool() -> Spool { Spool { fd: -1, id: -1 } }
+
+fn open_spool(dir: str) -> Spool {
+    loop {
+        let id = temp_id()
+        let fd = create_temp(dir, id)
+        if fd == -1 { continue }
+        if fd < 0 { return no_spool() }
+        let path = temp_path(dir, id)
+        fs_remove(path) else |_| {
+            bore.warn(
+                "sort",
+                "cannot remove temporary file {bore.quote_name(path)}: {bore.io_error()}",
+            )
+            fs_close(fd) else |_| {}
+            return no_spool()
+        }
+        return Spool { fd: fd, id: id }
+    }
+    no_spool()
+}
+
+fn finish_spills(
+    c: Conf,
+    dir: str,
+    o: Opts,
+    spool: Spool,
+    ends: List[int],
+    out: bore.Out,
+    status: int,
+) -> int {
+    if spool.fd < 0 { return status }
+    let code = if status != 0 || ends.len == 0 {
+        status
+    } else {
+        merge_spills(c, dir, o, spool, ends, out)
+    }
+    fs_close(spool.fd) else |_| {}
+    code
+}
+
+fn spool_end(dir: str, spool: Spool) -> int {
+    fs_tell(spool.fd) else |_| {
+        bore.warn(
+            "sort",
+            "write failed: {bore.quote_name(temp_path(dir, spool.id))}: {bore.io_error()}",
+        )
+        -1
     }
 }
 
@@ -8716,6 +8765,7 @@ fn sort_mode(c: Conf, paths: List[str], o: Opts, out: bore.Out) -> int {
     var carry = List[byte]()
     var carry_len = 0
     var runs = List[int]()
+    var spool = no_spool()
     var cur = 0
     var fd = -1
     var stream = false
@@ -9216,18 +9266,12 @@ fn sort_mode(c: Conf, paths: List[str], o: Opts, out: bore.Out) -> int {
                     }
                     done = true
                 } else {
-                    var tfd = -1
-                    var id = temp_id()
-                    while tfd == -1 {
-                        tfd = create_temp(dir, id)
-                        if tfd == -1 {
-                            id = temp_id()
-                        }
-                    }
+                    if spool.fd < 0 { spool = open_spool(dir) }
+                    let tfd = spool.fd
+                    let id = spool.id
                     if tfd < 0 {
                         status = 2
                     } else {
-                        spilled = id
                         emit_lines(c, buf, starts, perm, out, tfd) else |_| {
                             bore.warn(
                                 "sort",
@@ -9235,7 +9279,10 @@ fn sort_mode(c: Conf, paths: List[str], o: Opts, out: bore.Out) -> int {
                             )
                             status = 2
                         }
-                        fs_close(tfd) else |_| {}
+                        if status == 0 {
+                            spilled = spool_end(dir, spool)
+                            if spilled < 0 { status = 2 }
+                        }
                     }
                     if exhausted && carry_len == 0 {
                         done = true
@@ -9250,12 +9297,7 @@ fn sort_mode(c: Conf, paths: List[str], o: Opts, out: bore.Out) -> int {
             (mut runs).push(spilled)
         }
     }
-    if status != 0 || runs.len == 0 {
-        remove_temps(dir, runs)
-        return status
-    }
-    let code = merge_runs(c, dir, o, runs, out)
-    code
+    finish_spills(c, dir, o, spool, runs, out, status)
 }
 
 // ------------------------------------------------------------ the merge
@@ -9266,6 +9308,8 @@ fn sort_mode(c: Conf, paths: List[str], o: Opts, out: bore.Out) -> int {
 struct Rd {
     fds: List[int],
     names: List[str],
+    offs: List[int],
+    limits: List[int],
     pool: List[byte],
     bases: List[int],
     caps: List[int],
@@ -9284,6 +9328,8 @@ fn readers(fds: List[int], names: List[str]) -> Rd {
     var r = Rd {
         fds: copy fds,
         names: copy names,
+        offs: List[int](),
+        limits: List[int](),
         pool: alloc_flat_buf(fds.len * stride),
         bases: List[int](),
         caps: List[int](),
@@ -9314,6 +9360,65 @@ fn readers(fds: List[int], names: List[str]) -> Rd {
         k += 1
     }
     r
+}
+
+fn merge_read(fd: int, offset: int, want: int) -> List[byte] ! {eof, io} {
+    if want == 0 { return eof }
+    if offset < 0 { return fs_read_chunk(fd, want)? }
+    fs_read_at(fd, offset, want) else |e| match e {
+        eof => { return eof },
+        io => { return io },
+        invalid => { return io },
+        unseekable => { return io },
+    }
+}
+
+// Find the long record's exact end without moving a shared cursor or
+// reading into the next extent. Then fill its existing slot once.
+fn scan_spool(fd: int, delim: byte, first: int, limit: int) -> ScanDelim {
+    var at = first
+    while at < limit {
+        var n = 0
+        var found = -1
+        var bad = false
+        region part {
+            let want = if limit - at < chunk_size() then limit - at else chunk_size()
+            let ch = merge_read(fd, at, want) else |e| match e {
+                eof => { List[byte]() },
+                io => { bad = true; List[byte]() },
+            }
+            n = ch.len
+            if n > 0 { found = bytes_find(ch, delim, 0) else -1 }
+        }
+        if bad { return ScanDelim { bytes: at - first, found: false, eof: false, bad: true } }
+        if found >= 0 {
+            return ScanDelim { bytes: at - first + found, found: true, eof: false, bad: false }
+        }
+        if n == 0 { break }
+        at += n
+    }
+    ScanDelim { bytes: at - first, found: false, eof: true, bad: false }
+}
+
+fn read_spool_into(fd: int, first: int, len: int, mut dst: List[byte], d0: int) -> int {
+    var at = 0
+    while at < len {
+        var n = 0
+        var bad = false
+        region part {
+            let want = if len - at < chunk_size() then len - at else chunk_size()
+            let ch = merge_read(fd, first + at, want) else |e| match e {
+                eof => { List[byte]() },
+                io => { bad = true; List[byte]() },
+            }
+            n = ch.len
+            copy_bytes_1d(ch, 0, n, mut dst, d0 + at)
+        }
+        if bad { return -2 }
+        if n == 0 { break }
+        at += n
+    }
+    at
 }
 
 /// Advance reader `r` to its next line. Answers whether there is one.
@@ -9406,13 +9511,18 @@ fn next_line(r: int, delim: byte, mut rd: Rd) -> bool {
         pos = base
         if keep == rd.caps[r] {
             let fd_g = rd.fds[r]
-            let mark = fs_tell(fd_g) else -1
+            let range = rd.offs.len != 0
+            let mark = if range then rd.offs[r] else (fs_tell(fd_g) else -1)
             if mark >= 0 {
                 // Seekable merge input (all -S temp runs and regular -m files):
                 // scan forward in bounded chunks to find the exact line length,
                 // grow reader `r`'s slot once (avoiding repeated dead pools in
                 // the merge region), seek back, and read in bounded chunks.
-                let sc = scan_to_delim(fd_g, delim)
+                let sc = if range {
+                    scan_spool(fd_g, delim, mark, rd.limits[r])
+                } else {
+                    scan_to_delim(fd_g, delim)
+                }
                 if sc.bad {
                     read_failed(rd.names[r], bore.io_error())
                     rd.failed = true
@@ -9425,19 +9535,26 @@ fn next_line(r: int, delim: byte, mut rd: Rd) -> bool {
                 }
                 let b_g = rd.bases[r]
                 if to_read > 0 {
-                    let sought_pos = fs_seek(fd_g, mark, 0) else -1
-                    if sought_pos < 0 {
-                        read_failed(rd.names[r], bore.io_error())
-                        rd.failed = true
-                        return false
+                    if !range {
+                        let sought_pos = fs_seek(fd_g, mark, 0) else -1
+                        if sought_pos < 0 {
+                            read_failed(rd.names[r], bore.io_error())
+                            rd.failed = true
+                            return false
+                        }
                     }
-                    let got_g = read_exact_into(fd_g, to_read, mut rd.pool, b_g + keep)
+                    let got_g = if range {
+                        read_spool_into(fd_g, mark, to_read, mut rd.pool, b_g + keep)
+                    } else {
+                        read_exact_into(fd_g, to_read, mut rd.pool, b_g + keep)
+                    }
                     if got_g == -2 {
                         read_failed(rd.names[r], bore.io_error())
                         rd.failed = true
                         return false
                     }
                     rd.len[r] = keep + got_g
+                    if range { rd.offs[r] = mark + got_g }
                 }
                 rd.pool[b_g + rd.len[r]] = delim
                 if sc.found {
@@ -9459,11 +9576,13 @@ fn next_line(r: int, delim: byte, mut rd: Rd) -> bool {
             want = chunk_size()
         }
         let fd = rd.fds[r]
+        let off = if rd.offs.len == 0 then -1 else rd.offs[r]
+        if off >= 0 && want > rd.limits[r] - off { want = rd.limits[r] - off }
         var got = 0
         var ended = false
         var bad = false
         region pass {
-            let chunk = fs_read_chunk(fd, want) else |e| match e {
+            let chunk = merge_read(fd, off, want) else |e| match e {
                 eof => {
                     ended = true
                     List[byte]()
@@ -9606,6 +9725,10 @@ fn next_line(r: int, delim: byte, mut rd: Rd) -> bool {
             read_failed(rd.names[r], bore.io_error())
             rd.failed = true
             return false
+        }
+        if off >= 0 {
+            rd.offs[r] = off + got
+            if rd.offs[r] == rd.limits[r] { ended = true }
         }
         if got == 0 {
             ended = true
@@ -10884,146 +11007,176 @@ fn merge_into(c: Conf, out: bore.Out, fd: int, mut rd: Rd) -> int {
     0
 }
 
-/// Merge the sorted runs `ids`, at most `o.batch` at a time: each
-/// batch of the front becomes one new run in its place, in order, until
-/// one batch remains, which is merged to the output.
-fn merge_runs(c: Conf, dir: str, o: Opts, ids: List[int], out: bore.Out) -> int {
-    var runs = copy ids
-    while runs.len > o.batch {
+// The only run that can survive a pass without being copied is the final
+// singleton. All other runs in the next pass are adjacent in one spool.
+struct Extent { spool: Spool, first: int, last: int }
+
+fn no_extent() -> Extent { Extent { spool: no_spool(), first: 0, last: 0 } }
+
+fn range_at(spool: Spool, base: int, ends: List[int], tail: Extent, i: int) -> Extent {
+    if i == ends.len { return tail }
+    Extent { spool: spool, first: if i == 0 then base else ends[i - 1], last: ends[i] }
+}
+
+// Merge one fan-in group. All descriptors remain owned by the caller;
+// independent offsets let the readers share a descriptor safely.
+fn merge_spool_group(
+    c: Conf,
+    dir: str,
+    spool: Spool,
+    base: int,
+    ends: List[int],
+    tail: Extent,
+    at: int,
+    hi: int,
+    out: bore.Out,
+    fd: int,
+) -> int {
+    var fds = List[int]()
+    var names = List[str]()
+    var starts = List[int]()
+    var limits = List[int]()
+    let primary_name = temp_path(dir, spool.id)
+    let tail_name = if tail.spool.fd >= 0 then temp_path(dir, tail.spool.id) else ""
+    var i = at
+    while i < hi {
+        let r = range_at(spool, base, ends, tail, i)
+        (mut fds).push(r.spool.fd)
+        (mut names).push(if i == ends.len then tail_name else primary_name)
+        (mut starts).push(r.first)
+        (mut limits).push(r.last)
+        i += 1
+    }
+    var rd = readers(fds, names)
+    rd.offs = starts
+    rd.limits = limits
+    merge_into(c, out, fd, mut rd)
+}
+
+// Use the prefix of the other spool if it cannot touch a carried run;
+// otherwise use the suffix after that run. Without a carried extent in
+// the destination its old contents are all dead.
+fn prepare_spool(spool: Spool, tail: Extent, max_bytes: int) -> int ! {io} {
+    var start = 0
+    if tail.spool.fd == spool.fd {
+        if max_bytes > tail.first {
+            start = tail.last
+            fs_truncate(spool.fd, start) else |_| { return io }
+        }
+    } else {
+        fs_truncate(spool.fd, 0) else |_| { return io }
+    }
+    fs_seek(spool.fd, start, 0) else |_| { return io }
+}
+
+// Preserve the original single-run streaming fast path. One oversized
+// record can be written with no allocation the size of that record.
+fn copy_spill_extent(dir: str, run: Extent, out: bore.Out, fd: int) -> int {
+    var at = run.first
+    while at < run.last {
+        var n = 0
+        var code = 0
+        region part {
+            let want = if run.last - at < chunk_size() then run.last - at else chunk_size()
+            let ch = merge_read(run.spool.fd, at, want) else |e| match e {
+                eof => { List[byte]() },
+                io => {
+                    read_failed(temp_path(dir, run.spool.id), bore.io_error())
+                    code = 2
+                    List[byte]()
+                },
+            }
+            n = ch.len
+            if code == 0 { put_out(out, fd, ch) else |_| { code = 3 } }
+        }
+        if code != 0 { return code }
+        if n == 0 { break }
+        at += n
+    }
+    0
+}
+
+fn merge_spills(
+    c: Conf,
+    dir: str,
+    o: Opts,
+    first: Spool,
+    initial: List[int],
+    out: bore.Out,
+) -> int {
+    var active = first
+    var standby = no_spool()
+    var second_fd = -1
+    defer { if second_fd >= 0 { fs_close(second_fd) else |_| {} } }
+    var ends = copy initial
+    var base = 0
+    var tail = no_extent()
+    var count = ends.len
+    while count > o.batch {
+        if standby.fd < 0 {
+            standby = open_spool(dir)
+            if standby.fd < 0 { return 2 }
+            second_fd = standby.fd
+        }
+        let max_bytes = ends[ends.len - 1] - base + (tail.last - tail.first)
+        let start = prepare_spool(standby, tail, max_bytes) else |_| {
+            bore.warn(
+                "sort",
+                "write failed: {bore.quote_name(temp_path(dir, standby.id))}: {bore.io_error()}",
+            )
+            return 2
+        }
         var next = List[int]()
+        var carried = no_extent()
         var at = 0
-        while at < runs.len {
-            let hi = if at + o.batch < runs.len then at + o.batch else runs.len
+        while at < count {
+            let hi = if at + o.batch < count then at + o.batch else count
             if hi - at == 1 {
-                (mut next).push(runs[at])
+                carried = range_at(active, base, ends, tail, at)
             } else {
-                var id = temp_id()
-                var tfd = -1
-                while tfd == -1 {
-                    tfd = create_temp(dir, id)
-                    if tfd == -1 {
-                        id = temp_id()
-                    }
-                }
-                if tfd < 0 {
-                    remove_temps(dir, runs)
-                    remove_temps(dir, next)
-                    return 2
-                }
-                var group = List[int]()
-                var k = at
-                while k < hi {
-                    (mut group).push(runs[k])
-                    k += 1
-                }
-                // Each merge's readers and buffers die with its region:
-                // measured, without it 1 GB at -S 10M grew to 61 MB of
-                // peak RSS against 41 MB for 100 MB, 4 MiB per batch.
                 var code = 0
                 region batch {
-                    code = merge_temps(c, dir, group, out, tfd)
+                    code = merge_spool_group(
+                        c,
+                        dir,
+                        active,
+                        base,
+                        ends,
+                        tail,
+                        at,
+                        hi,
+                        out,
+                        standby.fd,
+                    )
                 }
-                fs_close(tfd) else |_| {}
-                remove_temps(dir, group)
-                (mut next).push(id)
-                if code != 0 {
-                    var left = List[int]()
-                    var m = hi
-                    while m < runs.len {
-                        (mut left).push(runs[m])
-                        m += 1
-                    }
-                    remove_temps(dir, left)
-                    remove_temps(dir, next)
-                    return if code == 3 then 2 else code
-                }
+                if code != 0 { return if code == 3 then 2 else code }
+                let last = fs_tell(standby.fd) else |_| { return 2 }
+                (mut next).push(last)
             }
             at = hi
         }
-        runs = next
+        let prev = active
+        active = standby
+        standby = prev
+        ends = next
+        base = start
+        tail = carried
+        count = ends.len + (if tail.spool.fd >= 0 then 1 else 0)
     }
     var ofd = -1
     if o.has_output {
         ofd = open_output(o.output)
-        if ofd < 0 {
-            remove_temps(dir, runs)
-            return 2
-        }
+        if ofd < 0 { return 2 }
     }
-    var code = 0
-    if runs.len == 1 && !c.unique {
-        // Single already-sorted temp run: stream-copy in bounded chunks so a
-        // single record larger than -S needs only chunk_size() RAM on output.
-        let p0 = temp_path(dir, runs[0])
-        let f0 = fs_open(p0) else -1
-        if f0 < 0 {
-            open_failed(p0, bore.io_error())
-            code = 2
-        } else {
-            var copying = true
-            while copying && code == 0 {
-                region step {
-                    var eof0 = false
-                    var bad0 = false
-                    let ch = fs_read_chunk(f0, chunk_size()) else |e| match e {
-                        eof => {
-                            eof0 = true
-                            List[byte]()
-                        },
-                        io => {
-                            bad0 = true
-                            List[byte]()
-                        },
-                    }
-                    if bad0 {
-                        read_failed(p0, bore.io_error())
-                        code = 2
-                    } else if eof0 || ch.len == 0 {
-                        copying = false
-                    } else {
-                        put_out(out, ofd, ch) else |_| {
-                            code = 3
-                        }
-                    }
-                }
-            }
-            fs_close(f0) else |_| {}
-        }
+    let code = if count == 1 && !c.unique {
+        copy_spill_extent(dir, range_at(active, base, ends, tail, 0), out, ofd)
     } else {
-        code = merge_temps(c, dir, runs, out, ofd)
+        merge_spool_group(c, dir, active, base, ends, tail, 0, count, out, ofd)
     }
-    // The host's number for a failed write, before the close clears it.
     let host = bore.host_code()
-    if ofd >= 0 {
-        fs_close(ofd) else |_| {}
-    }
-    remove_temps(dir, runs)
+    if ofd >= 0 { fs_close(ofd) else |_| {} }
     if code == 3 {
         return if ofd >= 0 then file_write_failed(o.output, host) else write_failed(out, host)
-    }
-    code
-}
-
-/// Open the runs `ids` and merge them to `fd` (or standard output).
-fn merge_temps(c: Conf, dir: str, ids: List[int], out: bore.Out, fd: int) -> int {
-    var fds = List[int]()
-    var names = List[str]()
-    for id in ids {
-        let p = temp_path(dir, id)
-        let f = fs_open(p) else |_| {
-            open_failed(p, bore.io_error())
-            for x in fds {
-                fs_close(x) else |_| {}
-            }
-            return 2
-        }
-        (mut fds).push(f)
-        (mut names).push(p)
-    }
-    var rd = readers(fds, names)
-    let code = merge_into(c, out, fd, mut rd)
-    for x in fds {
-        fs_close(x) else |_| {}
     }
     code
 }
