@@ -297,6 +297,12 @@ derives no boreutils code from GPL source.
 
 ## Status
 
+A `sort` that spills uses at most two open spool files in `-T` or `$TMPDIR`.
+Each is created exclusively as `sortXXXXXX` and unlinked immediately. After
+the unlink, even an abrupt process exit leaves no spill name behind. There
+is still a short interval between creation and unlink: an interruption
+there can leave that new file. The merge keeps its `--batch-size` bound.
+
 Every shipped utility below is byte-for-byte identical to GNU coreutils 9.11 on
 its differential corpus, except where a case says otherwise and is
 skipped with its reason. The combined corpus holds **16,803 cases across 105 case files**; `kill` has
