@@ -220,7 +220,7 @@ fn run(r: Run, args: List[str]) -> int {
     os_signal_ignore(signal.bg_read() | signal.bg_write()) else |_| {}
     let forwarded = passed_on()
     // CHLD wakes the child wait, and ALRM carries our own deadlines.
-    let heard = (forwarded - (forwarded & ignored)) | signal.child() | signal.alarm()
+    let heard = forwarded - (forwarded & ignored) | signal.child() | signal.alarm()
     let policy = SignalPolicy { heard: heard, ignored: ignored }
     os_signal_listen(heard) else |_| {
         bore.warn("timeout", "cannot listen for signals")
