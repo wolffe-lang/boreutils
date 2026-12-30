@@ -25,13 +25,13 @@ def run(trigger, binary, name, sig, ignored, keep=False, huge=False):
         home = directory / 'home'
         home.mkdir()
         data = b''.join(f'{i:06d} line\n'.encode() for i in range(8000, 0, -1))
+        env = {'PATH': '/usr/bin:/bin', 'HOME': str(home), 'SHELL': '/bin/sh', 'LC_ALL': 'C',
+               'TMPDIR': str(output)}
         if huge:
             data = (b'x' * (262144 - 1) + b'\n') * 65
             env['INTERRUPT_AFTER_BYTES'] = str(4 * 1024 * 1024)
         source = directory / 'input'
         source.write_bytes(data)
-        env = {'PATH': '/usr/bin:/bin', 'HOME': str(home), 'SHELL': '/bin/sh', 'LC_ALL': 'C',
-               'TMPDIR': str(output)}
         pattern = 'piece-'
         argv = (['-k'] if keep else []) + ['-s', '-f', str(output / pattern), str(source)]
         argv += ['65'] if huge else ['101', '{78}']
@@ -55,7 +55,11 @@ def run(trigger, binary, name, sig, ignored, keep=False, huge=False):
         return bool(good and untouched)
 
 
-def stalled(binary):
+def linux_pipe_wait(proc, work):
+    return Path(f'/proc/{proc.pid}/wchan').read_text().strip() in ('pipe_read', 'anon_pipe_read')
+
+
+def stalled(binary, waiting=linux_pipe_wait):
     with tempfile.TemporaryDirectory(prefix='csplit-stall-') as name:
         work = Path(name)
         (work / 'home').mkdir()
@@ -73,7 +77,7 @@ def stalled(binary):
             proc.stdin.flush()
             until = time.monotonic() + 5
             while proc.poll() is None and time.monotonic() < until:
-                if Path(f'/proc/{proc.pid}/wchan').read_text().strip() in ('pipe_read', 'anon_pipe_read'):
+                if waiting(proc, work):
                     break
                 time.sleep(0.005)
             else:
