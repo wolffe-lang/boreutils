@@ -8,6 +8,7 @@ use bore
 use re
 use pieceio
 use std.fmt
+use std.signal
 
 struct Sink {
     prefix: str,
@@ -18,6 +19,7 @@ struct Sink {
     quiet: bool,
     elide: bool,
     names: List[str],
+    watch: int,
     source: pieceio.Identity,
 }
 
@@ -136,13 +138,48 @@ fn filename(s: Sink) -> str {
     s.prefix + result
 }
 
+// -1 means not started. Zero means deliberately left to the host, as
+// with -k. Listen before the first piece can appear; never take over an
+// inherited ignore.
+fn piece_watch() -> int {
+    let wanted = signal.reload() | signal.interrupt() | signal.quit() | signal.terminate()
+    let inherited = signal.ignored() else 0
+    let watch = wanted - (wanted & inherited)
+    if watch != 0 { signal.listen(watch) else { return 0 } }
+    watch
+}
+
+fn remove_pieces(names: List[str]) {
+    for name in names { fs_remove(name) else |_| {} }
+}
+
+fn piece_interrupt(s: Sink) {
+    if s.watch <= 0 { return }
+    let ended = signal.poll(s.watch) else 0
+    if ended != 0 {
+        remove_pieces(s.names)
+        os_exit_signal(ended) else |_| {}
+        os_exit(128 + (signal.number(ended) else 0))
+    }
+}
+
+fn finish_pieces(s: Sink) {
+    if s.watch <= 0 { return }
+    piece_interrupt(s)
+    signal.reset(s.watch) else {}
+    piece_interrupt(s)
+}
+
 fn write_piece(mut out: bore.Out, mut s: Sink, bytes: List[byte], a: int, z: int) -> bool {
     if s.elide && a == z { return true }
     let name = filename(s)
     if name.len == 0 { bore.warn("csplit", "invalid suffix format"); return false }
+    if s.watch < 0 { s.watch = piece_watch() }
+    piece_interrupt(s)
     let fd = pieceio.open("csplit", name, s.source, true)
     if fd < 0 { return false }
     (mut s.names).push(name)
+    piece_interrupt(s)
     s.serial += 1
     var chunk = List[byte]()
     for k in a..z { (mut chunk).push(bytes[k]) }
@@ -152,6 +189,7 @@ fn write_piece(mut out: bore.Out, mut s: Sink, bytes: List[byte], a: int, z: int
         good = false
     }
     fs_close(fd) else |_| { good = false }
+    piece_interrupt(s)
     if !s.quiet { bore.put(mut out, "{z - a}\n") else |_| { good = false } }
     good
 }
@@ -181,6 +219,7 @@ pub fn main(args: List[str]) -> int {
         quiet: false,
         elide: false,
         names: List[str](),
+        watch: -1,
         source: pieceio.unknown(),
     }
     var keep = false, suppress = false
@@ -211,6 +250,7 @@ pub fn main(args: List[str]) -> int {
         if key == "elide-empty-files" { sink.elide = true }
         if key == "suppress-matched" { suppress = true }
     }
+    if keep { sink.watch = 0 }
     if !bore.ok(p) { return bore.usage_error("csplit", p.error) }
     if sink.format_given {
         let error = suffix_error(sink.format)
@@ -263,7 +303,12 @@ pub fn main(args: List[str]) -> int {
                 bore.warn("csplit", "read error: {bore.io_error()}")
                 if bytes.len == 0 && !p.operands[1].starts_with("%") {
                     let _ = write_piece(mut out, mut sink, bytes, 0, 0)
-                    if !keep { for name in sink.names { fs_remove(name) else |_| {} } }
+                    piece_interrupt(sink)
+                    if !keep {
+                        remove_pieces(sink.names)
+                        (mut sink.names).reset()
+                    }
+                    finish_pieces(sink)
                 }
                 return bore.finish(mut out, "csplit", 1)
             },
@@ -413,6 +458,12 @@ pub fn main(args: List[str]) -> int {
     if status == 0 && current <= lines {
         if !write_piece(mut out, mut sink, bytes, starts[current], bytes.len) { status = 1 }
     }
-    if status != 0 && !keep { for name in sink.names { fs_remove(name) else |_| {} } }
-    bore.finish(mut out, "csplit", status)
+    piece_interrupt(sink)
+    if status != 0 && !keep {
+        remove_pieces(sink.names)
+        (mut sink.names).reset()
+    }
+    let code = bore.finish(mut out, "csplit", status)
+    finish_pieces(sink)
+    code
 }
