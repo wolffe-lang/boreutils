@@ -872,3 +872,62 @@ args = ["1", "--help"]
 [[case]]
 name = "run: a command named -s"
 args = ["1", "-s", "KILL", "true"]
+
+# A marker comes from the command, not a delay guessed from timeout startup.
+[[case]]
+name = "startup disposition: ignored HUP lets the command finish"
+args = ["0", "/bin/sh", "-c", ": > ready; sleep 0.5; echo finished"]
+send = { signal = "HUP", ready = true }
+disposition = "ignore"
+compare = ["status", "stdout", "stderr"]
+expect = { status = "exit 0", stdout = "finished\n", stderr = "" }
+
+[[case]]
+name = "startup disposition: ignored INT lets the command finish"
+args = ["--foreground", "0", "/bin/sh", "-c", ": > ready; sleep 0.5; echo finished"]
+send = { signal = "INT", ready = true }
+disposition = "ignore"
+compare = ["status", "stdout", "stderr"]
+expect = { status = "exit 0", stdout = "finished\n", stderr = "" }
+
+[[case]]
+name = "startup disposition: ignored TERM lets the command finish"
+args = ["--foreground", "0", "/bin/sh", "-c", ": > ready; sleep 0.5; echo finished"]
+send = { signal = "TERM", ready = true }
+disposition = "ignore"
+# GNU may catch TERM even when it was ignored at entry.
+gnu = false
+ours = { status = "exit 0", stdout = "finished\n", stderr = "" }
+
+[[case]]
+name = "startup disposition: default HUP still forwards and ends by signal"
+args = ["0", "/bin/sh", "-c", ": > ready; sleep 0.5; echo finished"]
+send = { signal = "HUP", ready = true }
+disposition = "default"
+compare = ["status", "stdout", "stderr"]
+expect = { status = "signal HUP", stdout = "", stderr = "" }
+
+[[case]]
+name = "startup disposition: default INT still forwards and ends by signal"
+args = ["--foreground", "0", "perl", "-e", 'open my $ready, ">", "ready" or die $!; close $ready; select undef, undef, undef, 0.5; print "finished\n"']
+send = { signal = "INT", ready = true }
+disposition = "default"
+compare = ["status", "stdout", "stderr"]
+expect = { status = "signal INT", stdout = "", stderr = "" }
+
+[[case]]
+name = "startup disposition: ignored HUP leaves the deadline armed"
+args = ["--foreground", "1", "/bin/sh", "-c", ": > ready; exec sleep 3"]
+send = { signal = "HUP", ready = true }
+disposition = "ignore"
+compare = ["status", "stdout", "stderr"]
+expect = { status = "exit 124", stdout = "", stderr = "" }
+
+[[case]]
+name = "startup disposition: group send does not re-enable ignored HUP"
+args = ["-vp", "-s", "HUP", "0.5", "perl", "-MTime::HiRes=time,sleep", "-e", 'my $end = time + 4; $SIG{HUP} = sub { $heard = 1 }; until ($heard) { exit 88 if time >= $end; sleep 0.01 }; open my $ready, ">", "ready" or die $!; close $ready; sleep 0.8; print "finished\n"']
+send = { signal = "HUP", ready = true, after = 0.2 }
+disposition = "ignore"
+# The child handles the deadline signal; no later forwarding is wanted.
+gnu = false
+ours = { status = "exit 0", stdout = "finished\n", stderr = "timeout: sending signal HUP to command 'perl'\n" }

@@ -57,6 +57,10 @@ Case file (tests/timeout/cases.toml), any number of [[case]] tables:
   send = { signal = "TERM", after = 0.3 }
                                 # send SIGNAL to timeout itself AFTER
                                 #   seconds (its parent, the runner, does)
+  send = { signal = "HUP", ready = true }
+                                # wait until the command creates `ready`
+  disposition = "ignore"       # start with the sent signal ignored
+  disposition = "default"      # or explicitly set its default action
   stdin = "text"                # standard input (default: /dev/null)
   stdin_closed = true           # timeout started with descriptor 0 closed
   stdout_closed = true          # ... with descriptor 1 closed
@@ -118,7 +122,7 @@ import tomllib
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CASES = os.path.join(ROOT, "tests", "timeout", "cases.toml")
 TIERS = (("release", ["--release"]), ("dev", []))
-KEYS = {"name", "args", "send", "stdin", "stdin_closed", "stdout_closed",
+KEYS = {"name", "args", "send", "disposition", "stdin", "stdin_closed", "stdout_closed",
         "stderr_closed", "fd3", "grandchild", "env", "guard", "tolerance",
         "compare", "ours", "expect", "gnu", "only_on", "skip", "cores", "design"}
 FIELDS = ("status", "stdout", "stderr", "elapsed", "grandchild", "three", "core",
@@ -143,7 +147,8 @@ else
 fi
 run() {
     perl -MPOSIX -e '
-        my ($sig, $after, $guard, $close) = (shift, shift, shift, shift);
+        my ($sig, $after, $guard, $close, $ready, $disposition) =
+            (shift, shift, shift, shift, shift, shift);
         my $p = fork();
         die "fork" unless defined $p;
         if ($p == 0) {
@@ -154,9 +159,34 @@ run() {
             POSIX::close(0) if $close =~ /0/;
             POSIX::close(1) if $close =~ /1/;
             POSIX::close(2) if $close =~ /2/;
+            if ($disposition ne "-") {
+                $SIG{$sig} = $disposition eq "ignore" ? "IGNORE" : "DEFAULT";
+                my $mask = POSIX::SigSet->new();
+                $mask->fillset();
+                POSIX::sigprocmask(SIG_UNBLOCK, $mask) or die "unblock signals: $!";
+            }
             exec @ARGV; POSIX::_exit(127);
         }
-        if ($sig ne "-") { select(undef, undef, undef, $after); kill $sig, $p; }
+        if ($ready) {
+            # Do not send if timeout died before its command was ready.
+            for (my $left = 100 * $guard; !-e "ready"; --$left) {
+                if (waitpid($p, WNOHANG) == $p) { die "timeout ended before readiness: $?"; }
+                if ($left == 0) {
+                    kill "KILL", $p;
+                    waitpid($p, 0);
+                    die "command did not become ready";
+                }
+                select(undef, undef, undef, 0.01);
+            }
+        }
+        if ($sig ne "-") {
+            select(undef, undef, undef, $after) if $after > 0;
+            my $sent = kill $sig, $p;
+            if ($ready) {
+                die "could not signal the ready timeout: $!" if $sent != 1;
+                print "\@sent\n";
+            }
+        }
         $SIG{ALRM} = sub { kill "KILL", $p; print "\@guard\n"; };
         alarm $guard;
         waitpid($p, 0);
@@ -187,6 +217,8 @@ def script(case):
     sig = str(send.get("signal", "-"))
     after = str(send.get("after", 0))
     guard = str(int(case.get("guard", 10)))
+    ready = bool(send.get("ready"))
+    disposition = case.get("disposition", "-")
     close = ("0" if case.get("stdin_closed") else "") + \
             ("1" if case.get("stdout_closed") else "") + \
             ("2" if case.get("stderr_closed") else "")
@@ -199,8 +231,9 @@ def script(case):
         src = "< /dev/null"
     lines.append("s=$(now)")
     lines.append(f"run {shlex.quote(sig)} {after} {guard} {shlex.quote(close or '-')} "
+                 f"{int(ready)} {disposition} "
                  f"env LC_ALL=C _POSIX2_VERSION=200112 {env}\"$PROG\" {argv} {src} "
-                 "> runner.out 2> runner.err")
+                 "> runner.out 2> runner.err || { cat runner.err >&2; exit 98; }")
     lines.append("e=$(now)")
     lines.append("echo \"@elapsed $(( (e - s) / 1000000 ))\"")
     lines.append("cat runner.out")
@@ -218,10 +251,10 @@ def script(case):
     return "\n".join(lines) + "\n"
 
 
-def read(text, prog):
+def read(text, prog, require_sent=False):
     got = {"status": None, "stdout": "", "stderr": "", "elapsed": None,
            "grandchild": None, "three": None, "core": None, "cores": None}
-    done = guard = False
+    done = guard = sent = False
     for line in text.splitlines():
         if line.startswith("@raw "):
             raw = int(line.split()[1])
@@ -232,6 +265,8 @@ def read(text, prog):
             got["cores"] = int(line.split()[1])
         elif line == "@guard":
             guard = True
+        elif line == "@sent":
+            sent = True
         elif line.startswith("@elapsed "):
             got["elapsed"] = int(line.split()[1]) / 1000.0
         elif line.startswith("@out") or line.startswith("@err") or line.startswith("@three"):
@@ -245,7 +280,7 @@ def read(text, prog):
             got["grandchild"] = line[4:].strip()
         elif line == "@done":
             done = True
-    if not done or got["status"] is None:
+    if not done or got["status"] is None or (require_sent and not sent):
         return None
     if guard:
         got["status"] = "guard " + got["status"]
@@ -363,6 +398,9 @@ def main(argv):
                 die(f"case {c['name']!r} designs unknown {f!r}")
         if c.get("cores", "off") not in ("on", "off"):
             die(f"case {c['name']!r}: cores is \"on\" or \"off\"")
+        if "disposition" in c and (c["disposition"] not in ("default", "ignore")
+                                   or not (c.get("send") or {}).get("signal")):
+            die(f"case {c['name']!r}: disposition needs a sent signal and default or ignore")
     gnu_timeout = os.path.join(gnudir, prefix + "timeout")
     if not os.access(gnu_timeout, os.X_OK):
         die(f"no program at {gnu_timeout}")
@@ -453,8 +491,11 @@ def main(argv):
                 if boxed:
                     subprocess.run([engine, "rm", "-f", name], capture_output=True)
                 return None, "timed out"
+            if done.returncode != 0:
+                return None, f"runner exited {done.returncode}: {done.stderr[-300:]!r}"
             out = done.stdout.decode(errors="replace")
-            return read(out, where[who]), out + done.stderr.decode(errors="replace")
+            require_sent = bool((case.get("send") or {}).get("ready"))
+            return read(out, where[who], require_sent), out + done.stderr.decode(errors="replace")
 
         serial = 0
         for c in cases:
