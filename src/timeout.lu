@@ -57,9 +57,11 @@
 //!   'sleep'` (signal 0, and one with no name, by number).
 //! - **Signals sent to timeout.** HUP, INT, QUIT, TERM, USR1, USR2, PIPE,
 //!   ABRT, XCPU, XFSZ, VTALRM and PROF are passed to the command (and its
-//!   group) as they come, and arm `-k` as the expiry does; ALRM is the
-//!   expiry itself (124). TTIN and TTOU are ignored, in timeout and not
-//!   in the command. CHLD, CONT, WINCH and URG change nothing; TSTP stops
+//!   group) as they come, and arm `-k` as the expiry does, except for
+//!   signals already ignored when timeout started (such as HUP under
+//!   nohup). ALRM is the expiry itself (124). TTIN and TTOU are ignored,
+//!   in timeout and not in the command. CHLD, CONT, WINCH and URG change
+//!   nothing; TSTP stops
 //!   timeout.
 //! - **The status.** The command's own, when it ends by itself; when a
 //!   signal ended it, timeout ends by that signal too (its parent reads a
@@ -199,6 +201,13 @@ fn passed_on() -> int {
         signal.profile_alarm()
 }
 
+/// Forwarded and internal signals timeout listens for, and the inherited
+/// ignores to preserve when temporarily ignoring a group send.
+struct SignalPolicy {
+    heard: int,
+    ignored: int,
+}
+
 /// Start the command and see it to its end; the status timeout ends
 /// with (when it does not end by a signal itself).
 fn run(r: Run, args: List[str]) -> int {
@@ -207,8 +216,12 @@ fn run(r: Run, args: List[str]) -> int {
         // own group, which is what this is for.
         os_set_pgid(0) else |_| {}
     }
+    let ignored = signal.ignored() else |_| { 0 }
     os_signal_ignore(signal.bg_read() | signal.bg_write()) else |_| {}
-    let heard = passed_on() | signal.child() | signal.alarm()
+    let forwarded = passed_on()
+    // CHLD wakes the child wait, and ALRM carries our own deadlines.
+    let heard = (forwarded - (forwarded & ignored)) | signal.child() | signal.alarm()
+    let policy = SignalPolicy { heard: heard, ignored: ignored }
     os_signal_listen(heard) else |_| {
         bore.warn("timeout", "cannot listen for signals")
         return 125
@@ -285,16 +298,16 @@ fn run(r: Run, args: List[str]) -> int {
                 // The second alarm: `-k`'s.
                 if killing {
                     let e = bore.signal_entry(r.table, "KILL") else -1
-                    send(r, e, child)
+                    send(r, e, child, policy)
                     killing = false
                 }
                 continue
             }
             if m == signal.alarm() {
                 timed_out = true
-                send(r, r.entry, child)
+                send(r, r.entry, child, policy)
             } else {
-                send(r, entry_of(r.table, m), child)
+                send(r, entry_of(r.table, m), child, policy)
             }
             sent = true
             if (r.kill_after.secs > 0.0 || r.kill_after.tiny) && !killing {
@@ -358,7 +371,7 @@ fn entry_of(t: bore.SignalTable, m: int) -> int {
 /// `--foreground`) to the group timeout leads, ignoring it here first;
 /// then, to the group only, CONT, so a stopped command hears it, unless
 /// the signal was KILL, CONT or STOP.
-fn send(r: Run, e: int, child: int) {
+fn send(r: Run, e: int, child: int, policy: SignalPolicy) {
     let m = bore.signal_meaning(r.table, e)
     if r.verbose {
         bore.warn(
@@ -366,12 +379,12 @@ fn send(r: Run, e: int, child: int) {
             "sending signal {verbose_name(r.table, e)} to command {bore.quote(r.cmd)}",
         )
     }
-    to_all(r, r.table, e, m, child)
+    to_all(r, r.table, e, m, child, policy)
     // CONT follows only to the group: with --foreground a stopped command
     // stays stopped, and timeout waits on (measured: GNU's does too).
     if !r.foreground && m != signal.kill() && m != signal.continued() && m != signal.stop() {
         let c = bore.signal_entry(r.table, "CONT") else -1
-        to_all(r, r.table, c, signal.continued(), child)
+        to_all(r, r.table, c, signal.continued(), child, policy)
     }
 }
 
@@ -384,7 +397,7 @@ fn verbose_name(t: bore.SignalTable, e: int) -> str {
     "{bore.signal_number(t, e)}"
 }
 
-fn to_all(r: Run, t: bore.SignalTable, e: int, m: int, child: int) {
+fn to_all(r: Run, t: bore.SignalTable, e: int, m: int, child: int, policy: SignalPolicy) {
     var own = 0
     if !r.foreground {
         own = os_pgid() else 0
@@ -424,9 +437,9 @@ fn to_all(r: Run, t: bore.SignalTable, e: int, m: int, child: int) {
     }
     os_signal_send_group(own, m) else |_| {}
     if quiet {
-        if (passed_on() | signal.child() | signal.alarm()) & m != 0 {
+        if policy.heard & m != 0 {
             os_signal_listen(m) else |_| {}
-        } else if m != signal.bg_read() && m != signal.bg_write() {
+        } else if policy.ignored & m == 0 && m != signal.bg_read() && m != signal.bg_write() {
             os_signal_default(m) else |_| {}
         }
     }
