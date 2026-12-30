@@ -302,11 +302,11 @@ its differential corpus, except where a case says otherwise and is
 skipped with its reason. The combined corpus holds **16,803 cases across 105 case files**; `kill` has
 365 more that SEND, each run in a container of its own (`tests/kill/`,
 `tools/killtest`: **365 passed, 0 failed** on the Linux test host at bu30, groups,
-`kill 0` and `kill -1` among them), `timeout` 163 more that run a
+`kill 0` and `kill -1` among them), `timeout` 170 more that run a
 command (`tests/timeout/`, `tools/timeouttest`: **150 passed, 0
 failed** on the Linux test host at bu30, and 13 skipped there: twelve that need a
 core written as a file, which run on CI's ubuntu runner, and one of
-macOS's), and the six identity tools and `hostid` 1,136 more that
+macOS's; seven later cases cover inherited signal dispositions), and the six identity tools and `hostid` 1,136 more that
 run as root and as users, change an owner, or write the files `hostid`
 reads (`tests/ids/`,
 `tools/idtest`: 28 of them only on CI's macOS runner). The prior text-tool measurement in an unprivileged Ubuntu 24.04 container on the Linux test host
@@ -1501,7 +1501,7 @@ new security-sensitive designs.
 | `touch` | done: `-a`, `-m`, `--time`, `-c`, `-h`, `-r`, `-t`, `-d` for epoch, ISO, relative/calendar items, weekdays, English month names and slash dates, including `-r -d`, both times to the nanosecond; not `touch -` (#714), leap-second zones or unnamed grammar | not benched |
 | `ln` | done: hard and symbolic, `-f` (a replace that never leaves the name missing), `-i`, `-n`, `-T`, `-t`, `-v`, `-P`, `-L`, `-r`, `-d`/`-F`, simple and numbered backups (`-b`, `--backup`, `-S`) | not benched |
 | `kill` | done: `-s`, `--signal`, `-SIGNAL` by name or by this host's number, `-n`, signal 0, `-l`, `-t`/`-L` with the host's words, signal 0's included, exit statuses as signals, GNU's option rules; every signal the host numbers, real-time and host-only included; one process, a group (`-- -PGID`), this process's group (`0`) and every process (`-1`); not group 1 (`kill 0` from it) | not benched |
-| `timeout` | done: `-f`/`--foreground`, `-k`/`--kill-after`, `-p`/`--preserve-status`, `-s`/`--signal`, `-v`/`--verbose`; 124/125/126/127/137 as GNU; timeout leads its own group and signals it at the expiry, then CONT, any signal (a fault's and a host signal's ignored in timeout first); signals sent to it passed on; a stopped command continued; ends by the signal its command died of; `the monitored command dumped core`; not passing on a fault or host signal sent to timeout itself | not benched |
+| `timeout` | done: `-f`/`--foreground`, `-k`/`--kill-after`, `-p`/`--preserve-status`, `-s`/`--signal`, `-v`/`--verbose`; 124/125/126/127/137 as GNU; timeout leads its own group and signals it at the expiry, then CONT, any signal (a fault's and a host signal's ignored in timeout first); signals sent to it passed on unless ignored at startup (for example HUP under `nohup`); a stopped command continued; ends by the signal its command died of; `the monitored command dumped core`; not passing on a fault or host signal sent to timeout itself | not benched |
 | `id` | done: `-u`, `-g`, `-G`, `-n`, `-r`, `-z`, `-a`, the default line with `euid=`/`egid=`, USER operands by name or number; `-Z` refused as the oracle (no SELinux) refuses it; names from `/etc/passwd` and `/etc/group` only | not benched |
 | `whoami` | done | not benched |
 | `groups` | done: the process's groups and USERNAME operands | not benched |
