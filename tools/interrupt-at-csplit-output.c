@@ -10,6 +10,8 @@
 #include <string.h>
 #include <sys/ptrace.h>
 #include <sys/wait.h>
+#include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 static void die(const char *what) {
@@ -17,7 +19,7 @@ static void die(const char *what) {
     exit(70);
 }
 
-static bool published(const char *dir, const char *prefix) {
+static bool published(const char *dir, const char *prefix, long long minimum) {
     DIR *d = opendir(dir);
     if (!d) die("open witness directory");
     const size_t width = strlen(prefix);
@@ -30,6 +32,11 @@ static bool published(const char *dir, const char *prefix) {
             break;
         }
         if (strncmp(entry->d_name, prefix, width) == 0) {
+            if (minimum > 0) {
+                struct stat st;
+                if (fstatat(dirfd(d), entry->d_name, &st, 0)) die("stat own output");
+                if (st.st_size < minimum) continue;
+            }
             found = true;
             break;
         }
@@ -42,7 +49,10 @@ int main(int argc, char **argv) {
     if (argc < 6 || (strcmp(argv[3], "default") && strcmp(argv[3], "ignore"))) return 64;
     const int sig = atoi(argv[4]);
     if (sig != SIGINT && sig != SIGHUP) return 64;
-    if (published(argv[1], argv[2])) return 65;
+    if (published(argv[1], argv[2], 0)) return 65;
+    const char *n = getenv("INTERRUPT_AFTER_BYTES");
+    const long long minimum = n ? atoll(n) : 0;
+    if (minimum < 0) return 64;
     const pid_t child = fork();
     if (child < 0) die("fork");
     if (!child) {
@@ -59,6 +69,7 @@ int main(int argc, char **argv) {
     if (ptrace(PTRACE_SETOPTIONS, child, NULL, PTRACE_O_TRACESYSGOOD | PTRACE_O_EXITKILL)) die("trace options");
     int forward = 0;
     bool sent = false;
+    struct timespec before = {0}, after;
     for (;;) {
         int request = sent ? PTRACE_CONT : PTRACE_SYSCALL;
         if (ptrace(request, child, NULL, (void *)(long)forward)) die("advance child");
@@ -66,11 +77,14 @@ int main(int argc, char **argv) {
         if (!WIFSTOPPED(st)) break;
         int stop = WSTOPSIG(st);
         forward = stop == (SIGTRAP | 0x80) ? 0 : stop;
-        if (!sent && !forward && published(argv[1], argv[2])) {
+        if (!sent && !forward && published(argv[1], argv[2], minimum)) {
+            if (clock_gettime(CLOCK_MONOTONIC, &before)) die("clock before");
             if (kill(child, sig)) die("signal own stopped child");
             sent = true;
         }
     }
-    fprintf(stderr, "WITNESS sent=%d raw=%d\n", sent, st);
+    if (clock_gettime(CLOCK_MONOTONIC, &after)) die("clock after");
+    long long ms = (after.tv_sec - before.tv_sec) * 1000LL + (after.tv_nsec - before.tv_nsec) / 1000000;
+    fprintf(stderr, "WITNESS sent=%d raw=%d ms=%lld\n", sent, st, ms);
     return sent && (WIFEXITED(st) || WIFSIGNALED(st)) ? 0 : 72;
 }
