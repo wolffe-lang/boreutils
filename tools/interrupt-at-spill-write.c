@@ -86,7 +86,8 @@ int main(int argc, char **argv) {
     bool sent = false;
     for (;;) {
         int request = sent ? PTRACE_CONT : PTRACE_SYSCALL;
-        if (ptrace(request, child, NULL, (void *)(long)forward)) die("advance child");
+        if (ptrace(request, child, NULL, (void *)(long)forward) && !(sent && sig == SIGKILL && errno == ESRCH))
+            die("advance child");
         if (waitpid(child, &st, 0) != child) die("wait for child");
         if (!WIFSTOPPED(st)) break;
         int stop = WSTOPSIG(st);
