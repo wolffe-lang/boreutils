@@ -925,9 +925,10 @@ expect = { status = "exit 124", stdout = "", stderr = "" }
 
 [[case]]
 name = "startup disposition: group send does not re-enable ignored HUP"
-args = ["-vp", "-s", "HUP", "0.5", "perl", "-MTime::HiRes=time,sleep", "-e", 'my $end = time + 4; $SIG{HUP} = sub { $heard = 1 }; until ($heard) { exit 88 if time >= $end; sleep 0.01 }; open my $ready, ">", "ready" or die $!; close $ready; sleep 0.8; print "finished\n"']
+args = ["-vp", "-s", "HUP", "0.5", "perl", "-MTime::HiRes=time,sleep", "-e", 'my $end = time + 4; $SIG{HUP} = sub { $heard = 1 }; until ($heard) { exit 88 if time >= $end; sleep 0.01 }; open my $ready, ">", "ready" or die $!; close $ready; if ($^O eq "linux") { my $until = time + 2; my $parent = getppid(); while (1) { open my $status, "<", "/proc/$parent/status" or die $!; my $text = do { local $/; <$status> }; if ($text =~ /^State:\s+S\b/m) { $text =~ /^SigIgn:\s+([0-9a-f]+)$/mi or die "no SigIgn"; print "HUP no longer ignored\n" unless hex($1) & 1; last }; die "wrapper did not wait" if time >= $until; sleep 0.01 } }; sleep 0.6; print "finished\n"']
 send = { signal = "HUP", ready = true, after = 0.2 }
 disposition = "ignore"
-# The child handles the deadline signal; no later forwarding is wanted.
+# The child handles the deadline signal. Linux checks the waiting wrapper's
+# own SigIgn; having no second forward does not prove that HUP stayed ignored.
 gnu = false
 ours = { status = "exit 0", stdout = "finished\n", stderr = "timeout: sending signal HUP to command 'perl'\n" }
