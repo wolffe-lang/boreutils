@@ -17,7 +17,7 @@ BORE_ROOT=$(cd "$(dirname "$0")/.." && pwd)
 cd "$BORE_ROOT"
 python3 -I tools/multicalltest-version-test
 bin=$BORE_ROOT/target/release
-for u in true cat echo env nohup yes dd shred sleep sync tail timeout; do
+for u in true cat echo env nohup yes csplit dd shred sleep sync tail timeout; do
     if [ ! -x "$bin/$u" ]; then
         echo "multicalltest-selftest: no $bin/$u; run tools/build first"
         exit 1
@@ -34,13 +34,13 @@ trap 'rm -rf "$work"' EXIT
 set -f
 
 # The utilities `bore` carries, in byte order: every src/*.lu entry but the
-# tests, `bore` itself, and the six that stay separate programs.
-six='dd shred sleep sync tail timeout'
-names=$(ls src | sed -n 's/\.lu$//p' | grep -v '_test$' | grep -vx -e bore -e dd -e shred -e sleep -e sync -e tail -e timeout | LC_ALL=C sort)
+# tests, `bore` itself, and the seven that stay separate programs.
+seven='csplit dd shred sleep sync tail timeout'
+names=$(ls src | sed -n 's/\.lu$//p' | grep -v '_test$' | grep -vx -e bore -e csplit -e dd -e shred -e sleep -e sync -e tail -e timeout | LC_ALL=C sort)
 
 sleep_bin=$(command -v sleep)
 # standin DIR VARIANT: write DIR/bore, a stand-in for `bore`, with the
-# six separate programs beside it. Each variant but `good` is planted
+# seven separate programs beside it. Each variant but `good` is planted
 # with one difference:
 #   census        its table lacks yes
 #   refusals      an unknown utility exits 1, not 127
@@ -48,11 +48,11 @@ sleep_bin=$(command -v sleep)
 #   size          (none: the size plants are files, below)
 #   startup       every utility starts 50 ms late
 #   nohub         dd is in its table
-#   siblings      `bore NAME` for the six searches PATH, and --help does not
+#   siblings      `bore NAME` for the seven searches PATH, and --help does not
 #                 say they are separate programs
 standin() {
     mkdir -p "$1"
-    for n in $six; do ln -s "$bin/$n" "$1/$n"; done
+    for n in $seven; do ln -s "$bin/$n" "$1/$n"; done
     extra='' drop='/' wrap='' nap='' search='' unknown=127
     case $2 in
     good) ;;
@@ -85,7 +85,7 @@ usage() {
     echo 'Usage: bore UTILITY [ARGUMENT]...'
     echo '  or:  bore --list | --help | --version'
     [ -n "$search" ] && return 0
-    echo 'dd, shred, sleep, sync, tail and timeout are'
+    echo 'csplit, dd, shred, sleep, sync, tail and timeout are'
     echo 'separate programs; bore runs the one installed beside it.'
 }
 # Its own work is the shell's builtins and absolute paths alone: links to it
@@ -123,7 +123,7 @@ esac
 u=$1
 shift
 case $u in
-dd|shred|sleep|sync|tail|timeout)
+csplit|dd|shred|sleep|sync|tail|timeout)
     if [ -n "$search" ]; then
         if command -v "$u" > /dev/null; then exec "$u" "$@"; fi
     elif [ -x "$here/$u" ]; then
@@ -134,6 +134,10 @@ dd|shred|sleep|sync|tail|timeout)
     if known "$u"; then run "$u" "$@"; fi
     ;;
 esac
+if [ "$u" = csplit ]; then
+    echo 'bore: csplit is a separate program; install it beside bore' >&2
+    exit 127
+fi
 printf 'bore: unknown utility: %s\n' "$u" >&2
 exit "$unknown"
 EOF
@@ -324,15 +328,15 @@ proved "pax-pages: on the bound green, a page past it red, a dynamic program a S
 # no-hub: the table, a link named dd or timeout, and the sources.
 mt --bore "$good" no-hub
 must 0 "no-hub through the good stand-in"
-seen "ok   bore-no-hub: none of the six separate programs is in the table"
+seen "ok   bore-no-hub: none of the seven separate programs is in the table"
 mt --bore "$work/nohub/bore" no-hub
 must 1 "no-hub through a stand-in whose table holds dd"
 line "FAIL bore-no-hub: dd is in the table (\`bore --list\` names it)"
 seen "FAIL bore-no-hub: dd by a link to bore: "
 fails 2
-# A copy of src/ with calls planted in a file of a utility's module: six
+# A copy of src/ with calls planted in a file of a utility's module: seven
 # calls count (three that make the hub or the readiness set, three that link
-# the runtime's thread path); a comment, a string and the six separate
+# the runtime's thread path); a comment, a string and the seven separate
 # programs' own calls do not.
 cp -R src "$work/src"
 mkdir -p "$work/src/cmd/sleep"
@@ -363,14 +367,14 @@ proved "no-hub: the good stand-in green, the table and source plants red by name
 # siblings
 mt --bore "$good" siblings
 must 0 "siblings through the good stand-in"
-for n in $six; do
+for n in $seven; do
     seen "ok   bore-siblings: $n beside: "
     seen "ok   bore-siblings: $n absent: "
 done
-seen "ok   bore-siblings: --help says dd, shred, sleep, sync, tail and timeout are separate programs"
+seen "ok   bore-siblings: --help says csplit, dd, shred, sleep, sync, tail and timeout are separate programs"
 mt --bore "$work/siblings/bore" siblings
 must 1 "siblings through a stand-in that searches PATH"
-for n in $six; do
+for n in $seven; do
     line "FAIL bore-siblings: $n beside"
     seen "FAIL bore-siblings: $n absent: "
 done
