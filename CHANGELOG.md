@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- `timeout` preserves signals it inherited as ignored, so closing a terminal no longer ends work started under `nohup timeout`. Default signals still reach the command, and its deadline still applies (#177).
+
 ## 0.1.3 — 2026-12-30
 
 - On macOS 15.5, a trailing slash on a symbolic link to a file could make an operation affect the file instead of refusing. `rm`, `unlink`, `mv`, `cp`, `install`, `shred`, `truncate`, `ln`, `link`, and `touch` now reject the unsafe forms before they change the target (#172, #173).
