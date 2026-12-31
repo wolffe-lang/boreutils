@@ -1212,8 +1212,566 @@ pub fn main(args: List[str]) -> int {
             width = b.len
         }
     }
-    let status = walk(out, first, step, last, scale, spec, width, equal, sep, before, after)
+    let fast = try_fast_walk(
+        out,
+        first,
+        step,
+        last,
+        scale,
+        spec,
+        width,
+        equal,
+        sep,
+        before,
+        after,
+        has_format,
+    )
+    if fast.handled {
+        if fast.status != 0 {
+            return bore.finish(mut out, "seq", fast.status)
+        }
+        if !fast.handoff {
+            return bore.finish(mut out, "seq", 0)
+        }
+        let next_first = i64_to_dec(fast.next_val, scale)
+        let status = walk(
+            out,
+            next_first,
+            step,
+            last,
+            scale,
+            spec,
+            width,
+            equal,
+            sep,
+            before,
+            after,
+            true,
+        )
+        return bore.finish(mut out, "seq", status)
+    }
+    let status = walk(out, first, step, last, scale, spec, width, equal, sep, before, after, false)
     bore.finish(mut out, "seq", status)
+}
+
+struct I64Opt {
+    val: int,
+    ok: bool,
+}
+
+fn dec_to_i64(d: Dec) -> I64Opt {
+    if d.inf || d.mag.len > 18 {
+        return I64Opt { val: 0, ok: false }
+    }
+    if d.neg && is_zero(d.mag, d.mag.len) {
+        return I64Opt { val: 0, ok: false }
+    }
+    var v = 0
+    var i = d.mag.len
+    while i > 0 {
+        i -= 1
+        v = v * 10 + d.mag[i]
+    }
+    if d.neg {
+        v = -v
+    }
+    I64Opt { val: v, ok: true }
+}
+
+fn i64_to_dec(v_in: int, scale: int) -> Dec {
+    var neg = false
+    var v = v_in
+    if v < 0 {
+        neg = true
+        v = -v
+    }
+    var mag = List[int]()
+    if v == 0 {
+        (mut mag).push(0)
+    } else {
+        while v > 0 {
+            (mut mag).push(v % 10)
+            v = v / 10
+        }
+    }
+    Dec { neg: neg, mag: mag, scale: scale, plain: true, inf: false, prec: scale }
+}
+
+fn pow10_i64(n: int) -> int {
+    var r = 1
+    var i = 0
+    while i < n {
+        r = r * 10
+        i += 1
+    }
+    r
+}
+
+struct FastResult {
+    handled: bool,
+    status: int,
+    handoff: bool,
+    next_val: int,
+}
+
+struct OutBuf {
+    data: List[byte],
+    pos: int,
+    small: bool,
+    failed: bool,
+}
+
+fn outbuf_new(small: bool) -> OutBuf {
+    var data = List[byte]()
+    if small {
+        (mut data).reserve(256)
+        return OutBuf { data: data, pos: 0, small: true, failed: false }
+    }
+    (mut data).reserve(65536)
+    var i = 0
+    while i < 65536 {
+        (mut data).push(0 as byte)
+        i += 1
+    }
+    OutBuf { data: data, pos: 0, small: false, failed: false }
+}
+
+fn outbuf_push(mut b: OutBuf, out: bore.Out, c: byte) {
+    if b.failed {
+        return
+    }
+    if b.small {
+        (mut b.data).push(c)
+        return
+    }
+    b.data[b.pos] = c
+    b.pos += 1
+    if b.pos == 65536 {
+        bore.write_direct(out, b.data) else |_| {
+            b.failed = true
+        }
+        b.pos = 0
+    }
+}
+
+fn outbuf_push_slice(mut b: OutBuf, out: bore.Out, src: List[byte], len: int) {
+    if b.failed {
+        return
+    }
+    if b.small {
+        var i = 0
+        while i < len {
+            (mut b.data).push(src[i])
+            i += 1
+        }
+        return
+    }
+    if b.pos + len < 65536 && b.data.len == 65536 {
+        var i = 0
+        var p = b.pos
+        while i < len {
+            b.data[p] = src[i]
+            p += 1
+            i += 1
+        }
+        b.pos = p
+        return
+    }
+    var i = 0
+    while i < len {
+        outbuf_push(mut b, out, src[i])
+        i += 1
+    }
+}
+
+fn outbuf_flush(mut b: OutBuf, out: bore.Out) {
+    if b.failed {
+        return
+    }
+    if b.small {
+        if b.data.len > 0 {
+            bore.write_direct(out, b.data) else |_| {
+                b.failed = true
+            }
+            (mut b.data).reset()
+        }
+        return
+    }
+    if b.pos == 0 {
+        return
+    }
+    region tail {
+        var t = List[byte]()
+        (mut t).reserve(b.pos)
+        var i = 0
+        while i < b.pos {
+            (mut t).push(b.data[i])
+            i += 1
+        }
+        bore.write_direct(out, t) else |_| {
+            b.failed = true
+        }
+    }
+    b.pos = 0
+}
+
+/// Format signed `v_in` at `scale` decimals (and optional `-w` `min_width`)
+/// into `dig` using caller-owned scratch `rev`, returning its byte length.
+fn format_i64(
+    mut dig: List[byte],
+    mut rev: List[byte],
+    v_in: int,
+    scale: int,
+    min_width: int,
+) -> int {
+    var neg = false
+    var v = v_in
+    if v < 0 {
+        neg = true
+        v = -v
+    }
+    var rlen = 0
+    if v == 0 {
+        rev[0] = 48 as byte
+        rlen = 1
+    } else {
+        while v > 0 {
+            rev[rlen] = (48 + v % 10) as byte
+            rlen += 1
+            v = v / 10
+        }
+    }
+    while rlen <= scale {
+        rev[rlen] = 48 as byte
+        rlen += 1
+    }
+    let body_len = rlen + (if scale > 0 then 1 else 0)
+    let raw_len = body_len + (if neg then 1 else 0)
+    let pad = if min_width > raw_len then min_width - raw_len else 0
+    var p = 0
+    if neg {
+        dig[p] = 45 as byte
+        p += 1
+    }
+    var z = 0
+    while z < pad {
+        dig[p] = 48 as byte
+        p += 1
+        z += 1
+    }
+    var i = rlen
+    while i > 0 {
+        if scale > 0 && i == scale {
+            dig[p] = 46 as byte
+            p += 1
+        }
+        i -= 1
+        dig[p] = rev[i]
+        p += 1
+    }
+    p
+}
+
+/// Increment a non-negative ASCII fixed-point number in `dig[0..dlen]` at
+/// index `at`, skipping `'.'`. Returns the new length (grows by 1 on carry).
+fn inc_ascii_at(mut dig: List[byte], dlen: int, at: int) -> int {
+    var i = at
+    while i >= 0 {
+        let c = dig[i] as int
+        if c == 46 {
+            i -= 1
+            continue
+        }
+        if c < 57 {
+            dig[i] = (c + 1) as byte
+            return dlen
+        }
+        dig[i] = 48 as byte
+        i -= 1
+    }
+    var k = dlen
+    while k > 0 {
+        dig[k] = dig[k - 1]
+        k -= 1
+    }
+    dig[0] = 49 as byte
+    dlen + 1
+}
+
+/// Emit 10 consecutive values `dig[0..dlen-1] + ('0'..'9') + sep0` directly
+/// into `b.data` at `b.pos`. Caller guarantees `b.pos <= 65200`, `b.data.len == 65536`,
+/// `dig.len == 32`, and `dlen <= 24`.
+fn emit_ten(mut b: OutBuf, dig: List[byte], dlen: int, sep0: byte) {
+    if b.data.len != 65536 || dig.len != 32 || b.pos > 65200 {
+        return
+    }
+    var p = b.pos
+    if dlen == 6 {
+        let c0 = dig[0]
+        let c1 = dig[1]
+        let c2 = dig[2]
+        let c3 = dig[3]
+        let c4 = dig[4]
+        var d = 0
+        while d < 10 {
+            b.data[p] = c0
+            b.data[p + 1] = c1
+            b.data[p + 2] = c2
+            b.data[p + 3] = c3
+            b.data[p + 4] = c4
+            b.data[p + 5] = (48 + d) as byte
+            b.data[p + 6] = sep0
+            p += 7
+            d += 1
+        }
+        b.pos = p
+        return
+    }
+    if dlen == 7 {
+        let c0 = dig[0]
+        let c1 = dig[1]
+        let c2 = dig[2]
+        let c3 = dig[3]
+        let c4 = dig[4]
+        let c5 = dig[5]
+        var d = 0
+        while d < 10 {
+            b.data[p] = c0
+            b.data[p + 1] = c1
+            b.data[p + 2] = c2
+            b.data[p + 3] = c3
+            b.data[p + 4] = c4
+            b.data[p + 5] = c5
+            b.data[p + 6] = (48 + d) as byte
+            b.data[p + 7] = sep0
+            p += 8
+            d += 1
+        }
+        b.pos = p
+        return
+    }
+    if dlen == 5 {
+        let c0 = dig[0]
+        let c1 = dig[1]
+        let c2 = dig[2]
+        let c3 = dig[3]
+        var d = 0
+        while d < 10 {
+            b.data[p] = c0
+            b.data[p + 1] = c1
+            b.data[p + 2] = c2
+            b.data[p + 3] = c3
+            b.data[p + 4] = (48 + d) as byte
+            b.data[p + 5] = sep0
+            p += 6
+            d += 1
+        }
+        b.pos = p
+        return
+    }
+    let plen = dlen - 1
+    var d = 0
+    while d < 10 {
+        var i = 0
+        while i < plen {
+            b.data[p] = dig[i]
+            p += 1
+            i += 1
+        }
+        b.data[p] = (48 + d) as byte
+        b.data[p + 1] = sep0
+        p += 2
+        d += 1
+    }
+    b.pos = p
+}
+
+fn try_fast_walk(
+    out: bore.Out,
+    first: Dec,
+    step: Dec,
+    last: Dec,
+    scale: int,
+    spec: Spec,
+    width: int,
+    equal: bool,
+    sep: str,
+    before: str,
+    after: str,
+    has_format: bool,
+) -> FastResult {
+    let no = FastResult { handled: false, status: 0, handoff: false, next_val: 0 }
+    if before.len != 0 || after.len != 0 {
+        return no
+    }
+    let f = dec_to_i64(first)
+    let s = dec_to_i64(step)
+    if !f.ok || !s.ok || s.val == 0 {
+        return no
+    }
+    var l_val = 0
+    if !last.inf {
+        let l = dec_to_i64(last)
+        if !l.ok {
+            return no
+        }
+        l_val = l.val
+    }
+    var handoff_cap = false
+    var cap_val = l_val
+    if has_format {
+        // Fast path for plain `%g` on integer values strictly below 10^prec,
+        // handing off to exact decimal rendering once exponential notation begins.
+        if scale != 0 ||
+            spec.conv != 103 ||
+            spec.alt ||
+            spec.width != 0 ||
+            spec.plus ||
+            spec.space ||
+            equal ||
+            s.val <= 0 ||
+            f.val < 0 {
+            return no
+        }
+        let gprec = if spec.prec == 0 then 1 else spec.prec
+        if gprec > 18 {
+            return no
+        }
+        let glim = pow10_i64(gprec) - 1
+        if f.val > glim {
+            return no
+        }
+        if last.inf || l_val > glim {
+            handoff_cap = true
+            cap_val = glim
+        }
+    } else if scale != spec.prec {
+        return no
+    }
+    let down = s.val < 0
+    if !last.inf && !handoff_cap {
+        if !down && f.val > l_val || down && f.val < l_val {
+            return FastResult { handled: true, status: 0, handoff: false, next_val: 0 }
+        }
+    }
+    let finite = !last.inf || handoff_cap
+    let small = finite &&
+        (if down then (f.val - cap_val) / -s.val else (cap_val - f.val) / s.val) < 256
+    let sep_bs = sep.bytes()
+    var b = outbuf_new(small)
+    var dig = List[byte]()
+    (mut dig).reserve(32)
+    var rev = List[byte]()
+    (mut rev).reserve(32)
+    var di = 0
+    while di < 32 {
+        (mut dig).push(0 as byte)
+        (mut rev).push(0 as byte)
+        di += 1
+    }
+    let min_w = if equal then width else 0
+    if s.val == 1 && f.val >= 0 {
+        var v = f.val
+        var dlen = format_i64(mut dig, mut rev, v, scale, min_w)
+        let single_sep = sep_bs.len == 1
+        let sep0 = if single_sep then sep_bs[0] else 10 as byte
+        loop {
+            if !small &&
+                single_sep &&
+                dlen >= 2 &&
+                dlen <= 24 &&
+                v % 10 == 0 &&
+                (!finite || v + 9 < cap_val) {
+                while !b.failed && b.pos <= 65200 && dlen <= 24 && (!finite || v + 9 < cap_val) {
+                    emit_ten(mut b, dig, dlen, sep0)
+                    v += 10
+                    dlen = inc_ascii_at(mut dig, dlen, dlen - 2)
+                }
+                if b.failed {
+                    break
+                }
+            }
+            outbuf_push_slice(mut b, out, dig, dlen)
+            if b.failed {
+                break
+            }
+            if finite && v == cap_val {
+                if !handoff_cap {
+                    outbuf_push(mut b, out, 10 as byte)
+                }
+                break
+            }
+            outbuf_push_slice(mut b, out, sep_bs, sep_bs.len)
+            if b.failed {
+                break
+            }
+            v += 1
+            dlen = inc_ascii_at(mut dig, dlen, dlen - 1)
+        }
+        outbuf_flush(mut b, out)
+        if b.failed {
+            bore.write_error(out, "seq", "write error")
+            return FastResult { handled: true, status: 1, handoff: false, next_val: 0 }
+        }
+        return FastResult {
+            handled: true,
+            status: 0,
+            handoff: handoff_cap,
+            next_val: cap_val + 1,
+        }
+    }
+    // General signed i64 fixed-point fast path (arbitrary step / negative / descending).
+    var v = f.val
+    var last_emitted = v
+    var wrote = false
+    loop {
+        if finite {
+            if !down && v > cap_val || down && v < cap_val {
+                break
+            }
+        }
+        if wrote {
+            outbuf_push_slice(mut b, out, sep_bs, sep_bs.len)
+            if b.failed {
+                break
+            }
+        }
+        let dlen = format_i64(mut dig, mut rev, v, scale, min_w)
+        outbuf_push_slice(mut b, out, dig, dlen)
+        if b.failed {
+            break
+        }
+        wrote = true
+        last_emitted = v
+        if !finite && (v > 4000000000000000000 || v < -4000000000000000000) {
+            outbuf_flush(mut b, out)
+            if b.failed {
+                bore.write_error(out, "seq", "write error")
+                return FastResult { handled: true, status: 1, handoff: false, next_val: 0 }
+            }
+            return FastResult {
+                handled: true,
+                status: 0,
+                handoff: true,
+                next_val: v + s.val,
+            }
+        }
+        v += s.val
+    }
+    if !b.failed && wrote && !handoff_cap {
+        outbuf_push(mut b, out, 10 as byte)
+    }
+    outbuf_flush(mut b, out)
+    if b.failed {
+        bore.write_error(out, "seq", "write error")
+        return FastResult { handled: true, status: 1, handoff: false, next_val: 0 }
+    }
+    FastResult {
+        handled: true,
+        status: 0,
+        handoff: handoff_cap,
+        next_val: last_emitted + s.val,
+    }
 }
 
 fn one_dec() -> Dec {
@@ -1247,6 +1805,7 @@ fn walk(
     sep: str,
     before: str,
     after: str,
+    start_wrote: bool,
 ) -> int {
     // Wide enough for every value the sequence can reach: the running
     // value stays between FIRST and LAST, and one step may pass LAST.
@@ -1272,7 +1831,7 @@ fn walk(
     var cur_len = first.mag.len
     var cur_neg = first.neg
     let down = step.neg
-    var wrote = false
+    var wrote = start_wrote
     var failed = false
     var done = false
     while !done {
