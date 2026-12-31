@@ -962,6 +962,64 @@ class StreamAndRefusals(unittest.TestCase):
             else:
                 self.skipTest('callgrind instruction count requires Linux valgrind')
 
+    def test_uniq_work_and_edges(self):
+        import re
+        import shutil
+        tier = os.environ.get('BORE_TEXT_TIER', 'release')
+        exe = str(ROOT / 'target' / tier / 'uniq')
+        with tempfile.TemporaryDirectory(prefix='bore-uniq-work.') as td:
+            pdir = Path(td)
+            # Chunk-boundary straddling at 32 KiB with repeating group spanning boundary,
+            # plus -c, -d, -u, -D, -i, -f 1, -s, -w, -z, --group, missing trailing newline.
+            straddle = pdir / 'straddle'
+            straddle.write_bytes(b'a' * 16380 + b'\n' + b'b' * 16385 + b'\n' + b'b' * 16385 + b'\nend')
+            p = subprocess.run([exe, '-c', str(straddle)], capture_output=True, timeout=15)
+            self.assertEqual((p.returncode, p.stderr), (0, b''))
+            want = (b'      1 ' + b'a' * 16380 + b'\n'
+                    + b'      2 ' + b'b' * 16385 + b'\n'
+                    + b'      1 end\n')
+            self.assertEqual(p.stdout, want)
+            p = subprocess.run([exe, '-i', '-f', '1'], input=b'1 foo\n2 FOO\n3 bar\n',
+                               capture_output=True, timeout=15)
+            self.assertEqual((p.returncode, p.stdout, p.stderr), (0, b'1 foo\n3 bar\n', b''))
+            p = subprocess.run([exe, '-D', '--all-repeated=separate'], input=b'a\na\nb\nc\nc\nc\n',
+                               capture_output=True, timeout=15)
+            self.assertEqual((p.returncode, p.stdout, p.stderr), (0, b'a\na\n\nc\nc\nc\n', b''))
+            p = subprocess.run([exe, '--group=both'], input=b'a\na\nb\n',
+                               capture_output=True, timeout=15)
+            self.assertEqual((p.returncode, p.stdout, p.stderr), (0, b'\na\na\n\nb\n\n', b''))
+            p = subprocess.run([exe, '-z', '-c'], input=b'x\x00x\x00y', capture_output=True, timeout=15)
+            self.assertEqual((p.returncode, p.stdout, p.stderr), (0, b'      2 x\x00      1 y\x00', b''))
+            if Path('/dev/full').exists():
+                with open('/dev/full', 'wb') as full:
+                    p = subprocess.run([exe, str(straddle)], stdout=full, stderr=subprocess.PIPE, timeout=15)
+                    self.assertEqual(p.returncode, 1)
+                    self.assertIn(b'write error', p.stderr)
+            if os.uname().sysname == 'Linux' and shutil.which('valgrind'):
+                unit = b'the quick brown fox jumps over the lazy dog 0123456789\n'
+                text1m = pdir / 'text1m'
+                # Distinct lines so every line opens a new group (worst case for copy/emit).
+                lines_b = [f'line-{i:06d} the quick brown fox jumps over the dog\n'.encode() for i in range(20000)]
+                text1m.write_bytes(b''.join(lines_b)[:1048576])
+                short1m = pdir / 'short1m'
+                short1m.write_bytes(b'a\nb\n' * 262144)
+                for label, args, limit in [
+                    ('uniq text1m', [str(text1m)], 18000000),
+                    ('uniq -c short1m', ['-c', str(short1m)], 80000000),
+                ]:
+                    cg = pdir / 'cg.out'
+                    p = subprocess.run(
+                        ['valgrind', '--tool=callgrind', f'--callgrind-out-file={cg}', exe] + args,
+                        stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=60,
+                    )
+                    self.assertEqual(p.returncode, 0, p.stderr)
+                    m = re.search(rb'I\s+refs:\s+([0-9,]+)', p.stderr)
+                    self.assertIsNotNone(m, p.stderr)
+                    ir = int(m.group(1).replace(b',', b''))
+                    self.assertLessEqual(ir, limit, f'{label}: Ir={ir} > {limit}')
+            else:
+                self.skipTest('callgrind instruction count requires Linux valgrind')
+
 
 class CpDestinationValidationTests(unittest.TestCase):
     """cp -r must run per-entry pre-action destination checks even in fresh directories."""
@@ -1494,6 +1552,28 @@ class LiveOutputReadiness(unittest.TestCase):
             for label, args, payload, want_live, want_final in cases:
                 with self.subTest(case=label):
                     self._run_paste_policy(args, payload, want_live, want_final)
+
+    def test_uniq_live_output(self):
+        # Keep the current run pending until the next distinct run or EOF.
+        self._run_live_steps(
+            'uniq',
+            ['-c'],
+            [
+                (b'abc\nX\ndef\n', b'      1 abc\n      1 X\n', True),
+                (b'def\nend\n', b'      2 def\n', True),
+            ],
+            final_tail=b'      1 end\n',
+        )
+        # Split record across writes: incomplete line does not prematurely flush the open run.
+        self._run_live_steps(
+            'uniq',
+            [],
+            [
+                (b'aa\naa\nbb', b'', True),
+                (b'\n', b'aa\n', True),
+            ],
+            final_tail=b'bb\n',
+        )
 
 
 class PasteUnreadableInputTests(unittest.TestCase):
