@@ -46,3 +46,22 @@ cores = "on"
 [[case]]
 name = "control: a command that ends by itself"
 args = ["5", "sh", "-c", "echo hi; exit 3"]
+
+# A command that cannot start (here: a perl module no host has) ends before
+# it is ready. The tool must say that in words, with what the command said,
+# and never leave it looking like an answer of `timeout`.
+[[case]]
+name = "plant: a command that cannot start is said in words"
+args = ["5", "perl", "-MBore::Absent", "-e", "1"]
+send = { signal = "HUP", ready = true }
+disposition = "ignore"
+
+# A second control, which must PASS: a command that is told, by the file
+# `sent`, that the runner has sent its signal.
+[[case]]
+name = "control: a command hears that the signal was sent"
+args = ["5", "sh", "-c", ": > ready; i=0; while [ ! -e sent ]; do i=$((i+1)); [ $i -lt 500 ] || exit 3; sleep 0.01; done; echo heard"]
+send = { signal = "HUP", ready = true }
+disposition = "ignore"
+compare = ["status", "stdout", "stderr"]
+expect = { status = "exit 0", stdout = "heard\n", stderr = "" }

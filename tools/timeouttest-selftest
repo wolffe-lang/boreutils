@@ -6,7 +6,7 @@
 # runs the command with no timeout) standing in for this repository's
 # `timeout` on both tiers, and passes only when timeouttest exits 1, every
 # plant is a FAIL line of its own on the field it is about, and the
-# control passes.
+# controls pass.
 #
 # usage: tools/timeouttest-selftest --gnu DIR [timeouttest's other options]
 set -eu
@@ -31,7 +31,8 @@ fi
 for planted in "plant: the expiry" "plant: the group" \
                "plant: a death by a signal is not an exit status" \
                "plant: a field answered otherwise by design" \
-               "plant: a cores-on case must run"; do
+               "plant: a cores-on case must run" \
+               "plant: a command that cannot start is said in words"; do
     if ! echo "$out" | grep -qF "FAIL $planted"; then
         echo "timeouttest-selftest: REFUSED — the plant '$planted' did not fail:"
         echo "$out"
@@ -42,17 +43,22 @@ for said in "release status: 'exit 0', gnu 'exit 124'" \
             "release elapsed:" \
             "release grandchild: 'alive', gnu 'gone'" \
             "gnu status: got 'signal TERM', the case records 'exit 143'" \
-            "release status: got 'exit 3', want 'exit 4' (by design)"; do
+            "release status: got 'exit 3', want 'exit 4' (by design)" \
+            "the command ended before it was ready" \
+            "Can't locate Bore/Absent.pm"; do
     if ! echo "$out" | grep -qF "$said"; then
         echo "timeouttest-selftest: REFUSED — no line says: $said"
         echo "$out"
         exit 1
     fi
 done
-if ! echo "$out" | grep -qxF "ok   control: a command that ends by itself"; then
-    echo "timeouttest-selftest: REFUSED — the control did not pass:"
-    echo "$out"
-    exit 1
-fi
+for control in "control: a command that ends by itself" \
+               "control: a command hears that the signal was sent"; do
+    if ! echo "$out" | grep -qxF "ok   $control"; then
+        echo "timeouttest-selftest: REFUSED — the control did not pass: $control"
+        echo "$out"
+        exit 1
+    fi
+done
 echo "$out" | grep -E '^(FAIL|ok  |timeouttest:)'
 echo "timeouttest-selftest: the tool saw every planted difference"
