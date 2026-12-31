@@ -925,10 +925,41 @@ expect = { status = "exit 124", stdout = "", stderr = "" }
 
 [[case]]
 name = "startup disposition: group send does not re-enable ignored HUP"
-args = ["-vp", "-s", "HUP", "0.5", "perl", "-MTime::HiRes=time,sleep", "-e", 'my $end = time + 4; $SIG{HUP} = sub { $heard = 1 }; until ($heard) { exit 88 if time >= $end; sleep 0.01 }; open my $ready, ">", "ready" or die $!; close $ready; if ($^O eq "linux") { my $until = time + 2; my $parent = getppid(); while (1) { open my $status, "<", "/proc/$parent/status" or die $!; my $text = do { local $/; <$status> }; if ($text =~ /^State:\s+S\b/m) { $text =~ /^SigIgn:\s+([0-9a-f]+)$/mi or die "no SigIgn"; print "HUP no longer ignored\n" unless hex($1) & 1; last }; die "wrapper did not wait" if time >= $until; sleep 0.01 } }; sleep 0.6; print "finished\n"']
-send = { signal = "HUP", ready = true, after = 0.2 }
+# The command is perl with no module: every image and host of the suite has
+# that much, and ubuntu's own image has no more. No clock runs here. It asks
+# for the expiry itself (ALRM to timeout) once its traps stand; CONT, which
+# timeout sends after the group send, says that send is over. Last, USR1,
+# which timeout passes on: once it is back, timeout has been past the
+# runner's HUP, and anything it said about that HUP is already on stderr.
+args = ["-vp", "-s", "HUP", "0", "perl", "-e", '''
+my $wrapper = getppid();
+my ($hup, $cont, $usr1);
+$SIG{HUP} = sub { $hup = 1 };
+$SIG{CONT} = sub { $cont = 1 };
+$SIG{USR1} = sub { $usr1 = 1 };
+sub await {
+    my ($what, $seen) = @_;
+    for (1 .. 800) { return if $seen->(); select undef, undef, undef, 0.01 }
+    die "helper: gave up waiting for $what\n";
+}
+kill("ALRM", $wrapper) or die "helper: cannot signal timeout: $!\n";
+await("the HUP of the group send", sub { $hup });
+await("the CONT after it", sub { $cont });
+if ($^O eq "linux") {
+    open my $status, "<", "/proc/$wrapper/status" or die "helper: no status of timeout: $!\n";
+    my ($ignored) = join("", <$status>) =~ /^SigIgn:\s+([0-9a-f]+)$/mi or die "helper: no SigIgn\n";
+    print "HUP no longer ignored\n" unless hex($ignored) & 1;
+}
+open my $ready, ">", "ready" or die "helper: cannot say ready: $!\n";
+close $ready;
+await("the runner to send HUP", sub { -e "sent" });
+kill("USR1", $wrapper) or die "helper: cannot signal timeout: $!\n";
+await("USR1 passed back", sub { $usr1 });
+print "finished\n";
+''']
+send = { signal = "HUP", ready = true }
 disposition = "ignore"
-# The child handles the deadline signal. Linux checks the waiting wrapper's
-# own SigIgn; having no second forward does not prove that HUP stayed ignored.
+# Linux reads the waiting wrapper's own SigIgn; having no second forward
+# does not prove that HUP stayed ignored.
 gnu = false
-ours = { status = "exit 0", stdout = "finished\n", stderr = "timeout: sending signal HUP to command 'perl'\n" }
+ours = { status = "exit 0", stdout = "finished\n", stderr = "timeout: sending signal HUP to command 'perl'\ntimeout: sending signal USR1 to command 'perl'\n" }
