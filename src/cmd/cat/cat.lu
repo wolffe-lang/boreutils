@@ -79,6 +79,159 @@ struct State {
     num: int,
 }
 
+/// Reused 64 KiB output buffer for formatted `cat` modes.
+fn make_outbuf() -> List[byte] {
+    var data = List[byte]()
+    (mut data).reserve(65536)
+    var i = 0
+    while i < 65536 {
+        (mut data).push(0 as byte)
+        i += 1
+    }
+    data
+}
+
+/// Zero-bounds-check bulk copy into a fixed 64 KiB output buffer.
+fn copy_span(mut dst: List[byte], dp: int, src: List[byte], sp: int, n: int) {
+    if dp < 0 || sp < 0 || n <= 0 || dst.len != 65536 {
+        return
+    }
+    let de = dp + n
+    let se = sp + n
+    if de > 65536 || se > src.len {
+        return
+    }
+    var d = dp
+    var s = sp
+    while s < se {
+        if d >= 65536 {
+            break
+        }
+        dst[d] = src[s]
+        d += 1
+        s += 1
+    }
+}
+
+/// Initialize the 24-byte right-aligned ASCII line counter (`numbuf[start..24]`,
+/// with `'\t'` fixed at index 23 and the ones digit at index 22) from `n`.
+fn init_numbuf(n: int) -> List[byte] {
+    var nb = List[byte]()
+    var i = 0
+    while i < 23 {
+        (mut nb).push(32 as byte)
+        i += 1
+    }
+    (mut nb).push(9 as byte)
+    var v = n
+    var k = 22
+    while v > 0 && k >= 0 {
+        nb[k] = (48 + v % 10) as byte
+        v = v / 10
+        k -= 1
+    }
+    if k == 22 {
+        nb[22] = 48 as byte
+    }
+    nb
+}
+
+fn numbuf_lo(n: int) -> int {
+    var v = n
+    var k = 22
+    while v >= 10 && k > 0 {
+        v = v / 10
+        k -= 1
+    }
+    k
+}
+
+fn inc_numbuf(mut nb: List[byte], mut lo: int, mut start: int) {
+    if nb.len != 24 {
+        return
+    }
+    let d = nb[22] as int
+    if d < 57 {
+        nb[22] = (d + 1) as byte
+        return
+    }
+    var k = 22
+    while k >= lo && nb[k] as int == 57 {
+        nb[k] = 48 as byte
+        k -= 1
+    }
+    if k < lo {
+        if k >= 0 {
+            lo = k
+            nb[k] = 49 as byte
+            if lo < start {
+                start = lo
+            }
+        }
+    } else {
+        nb[k] = (nb[k] as int + 1) as byte
+    }
+}
+
+/// Flush `obuf[0..pos]` to `out`. Full 64 KiB writes pass `obuf` uncopied.
+fn flush_buf(out: bore.Out, obuf: List[byte], pos: int) -> () ! {io} {
+    if pos <= 0 {
+        return
+    }
+    if pos == obuf.len {
+        bore.write_direct(out, obuf)?
+        return
+    }
+    var failed = false
+    region tail {
+        bore.write_direct(out, obuf[0..pos]) else |_| {
+            failed = true
+        }
+    }
+    if failed {
+        return io
+    }
+}
+
+/// Append `src[sp..sp+n]` into `obuf`, flushing exact 64 KiB blocks as needed.
+fn write_span(
+    mut obuf: List[byte],
+    mut opos: int,
+    src: List[byte],
+    sp: int,
+    n: int,
+    out: bore.Out,
+) -> () ! {io} {
+    var at = sp
+    var left = n
+    while left > 0 {
+        let avail = 65536 - opos
+        var take_n = left
+        if take_n > avail {
+            take_n = avail
+        }
+        copy_span(mut obuf, opos, src, at, take_n)
+        opos += take_n
+        at += take_n
+        left -= take_n
+        if opos == 65536 {
+            bore.write_direct(out, obuf)?
+            opos = 0
+        }
+    }
+}
+
+fn write_byte(mut obuf: List[byte], mut opos: int, b: byte, out: bore.Out) -> () ! {io} {
+    if opos >= 0 && opos < 65536 && obuf.len == 65536 {
+        obuf[opos] = b
+        opos += 1
+        if opos == 65536 {
+            bore.write_direct(out, obuf)?
+            opos = 0
+        }
+    }
+}
+
 /// Runs `cat` on ARGS, the arguments after its name: argv[1..] as its own
 /// program, argv[2..] through `bore cat`. The status is the utility's.
 pub fn main(args: List[str]) -> int {
@@ -239,6 +392,8 @@ fn one(out: bore.Out, path: str, f: Fmt, mut st: State, plain: bool, target: bor
     var s = Stop { why: "", unwritable: false, code: 0 }
     if plain {
         s = copy_bytes(out, src)
+    } else if !f.ends && !f.tabs && !f.nonprint {
+        s = copy_lines(out, src, f, mut st)
     } else {
         s = copy_shown(out, src, f, mut st)
     }
@@ -353,24 +508,717 @@ fn copy_through(out: bore.Out, src: bore.In) -> Stop {
     Stop { why: why, unwritable: unwritable, code: code }
 }
 
+struct BatchOut {
+    at: int,
+    opos: int,
+    nlo: int,
+    nstart: int,
+    num: int,
+    blanks: int,
+    line_start: bool,
+}
+
+/// Zero-call tight loop for `-n`, `-b`, and `-s` over a chunk while `obuf`
+/// has headroom for at least a 24-byte line number plus one byte.
+///
+/// Keeps the trailing 9 ASCII digits (`nb[14..22]`) in local scalars so
+/// emitting the 6-to-9-digit prefix does zero loads from `nb` and 9 out of
+/// 10 line increments touch no memory at all.
+fn cat_lines_batch(
+    mut obuf: List[byte],
+    opos0: int,
+    mut nb: List[byte],
+    nlo0: int,
+    nstart0: int,
+    num0: int,
+    blanks0: int,
+    ls0: bool,
+    chunk: List[byte],
+    at0: int,
+    number_all: bool,
+    number_nonblank: bool,
+    squeeze: bool,
+) -> BatchOut {
+    let clen = chunk.len
+    if obuf.len != 65536 {
+        return BatchOut {
+            at: at0,
+            opos: opos0,
+            nlo: nlo0,
+            nstart: nstart0,
+            num: num0,
+            blanks: blanks0,
+            line_start: ls0,
+        }
+    }
+    if nb.len != 24 {
+        return BatchOut {
+            at: at0,
+            opos: opos0,
+            nlo: nlo0,
+            nstart: nstart0,
+            num: num0,
+            blanks: blanks0,
+            line_start: ls0,
+        }
+    }
+    if at0 < 0 {
+        return BatchOut {
+            at: at0,
+            opos: opos0,
+            nlo: nlo0,
+            nstart: nstart0,
+            num: num0,
+            blanks: blanks0,
+            line_start: ls0,
+        }
+    }
+    if opos0 < 0 {
+        return BatchOut {
+            at: at0,
+            opos: opos0,
+            nlo: nlo0,
+            nstart: nstart0,
+            num: num0,
+            blanks: blanks0,
+            line_start: ls0,
+        }
+    }
+    if nstart0 < 0 {
+        return BatchOut {
+            at: at0,
+            opos: opos0,
+            nlo: nlo0,
+            nstart: nstart0,
+            num: num0,
+            blanks: blanks0,
+            line_start: ls0,
+        }
+    }
+    if nstart0 > 17 {
+        return BatchOut {
+            at: at0,
+            opos: opos0,
+            nlo: nlo0,
+            nstart: nstart0,
+            num: num0,
+            blanks: blanks0,
+            line_start: ls0,
+        }
+    }
+    if nlo0 < 0 {
+        return BatchOut {
+            at: at0,
+            opos: opos0,
+            nlo: nlo0,
+            nstart: nstart0,
+            num: num0,
+            blanks: blanks0,
+            line_start: ls0,
+        }
+    }
+    if nlo0 > 22 {
+        return BatchOut {
+            at: at0,
+            opos: opos0,
+            nlo: nlo0,
+            nstart: nstart0,
+            num: num0,
+            blanks: blanks0,
+            line_start: ls0,
+        }
+    }
+    var op = opos0
+    var at = at0
+    var nlo = nlo0
+    var nstart = nstart0
+    var lines: wrapping[u64] = 0
+    var blanks = blanks0
+    var ls = ls0
+    var d14 = nb[14]
+    var d15 = nb[15]
+    var d16 = nb[16]
+    var d17 = nb[17]
+    var d18 = nb[18]
+    var d19 = nb[19]
+    var d20 = nb[20]
+    var d21 = nb[21]
+    var d22 = nb[22]
+    if number_all && !squeeze {
+        while at < clen && op <= 65510 {
+            if ls {
+                if nstart == 17 {
+                    obuf[op] = d17
+                    obuf[op + 1] = d18
+                    obuf[op + 2] = d19
+                    obuf[op + 3] = d20
+                    obuf[op + 4] = d21
+                    obuf[op + 5] = d22
+                    obuf[op + 6] = 9 as byte
+                    op += 7
+                } else if nstart == 16 {
+                    obuf[op] = d16
+                    obuf[op + 1] = d17
+                    obuf[op + 2] = d18
+                    obuf[op + 3] = d19
+                    obuf[op + 4] = d20
+                    obuf[op + 5] = d21
+                    obuf[op + 6] = d22
+                    obuf[op + 7] = 9 as byte
+                    op += 8
+                } else if nstart == 15 {
+                    obuf[op] = d15
+                    obuf[op + 1] = d16
+                    obuf[op + 2] = d17
+                    obuf[op + 3] = d18
+                    obuf[op + 4] = d19
+                    obuf[op + 5] = d20
+                    obuf[op + 6] = d21
+                    obuf[op + 7] = d22
+                    obuf[op + 8] = 9 as byte
+                    op += 9
+                } else if nstart == 14 {
+                    obuf[op] = d14
+                    obuf[op + 1] = d15
+                    obuf[op + 2] = d16
+                    obuf[op + 3] = d17
+                    obuf[op + 4] = d18
+                    obuf[op + 5] = d19
+                    obuf[op + 6] = d20
+                    obuf[op + 7] = d21
+                    obuf[op + 8] = d22
+                    obuf[op + 9] = 9 as byte
+                    op += 10
+                } else {
+                    nb[22] = d22
+                    var k = nstart
+                    while k < 24 {
+                        obuf[op] = nb[k]
+                        op += 1
+                        k += 1
+                    }
+                }
+                if d22 < 57 as byte {
+                    d22 = (d22 as int + 1) as byte
+                } else {
+                    nb[22] = d22
+                    var k = 22
+                    while k >= nlo && nb[k] == 57 as byte {
+                        nb[k] = 48 as byte
+                        k -= 1
+                    }
+                    if k < nlo {
+                        if k >= 0 {
+                            nlo = k
+                            nb[k] = 49 as byte
+                            if nlo < nstart {
+                                nstart = nlo
+                            }
+                        }
+                    } else {
+                        nb[k] = (nb[k] as int + 1) as byte
+                    }
+                    d14 = nb[14]
+                    d15 = nb[15]
+                    d16 = nb[16]
+                    d17 = nb[17]
+                    d18 = nb[18]
+                    d19 = nb[19]
+                    d20 = nb[20]
+                    d21 = nb[21]
+                    d22 = nb[22]
+                }
+                lines += 1
+                ls = false
+            }
+            while at < clen && op < 65536 {
+                let b = chunk[at]
+                obuf[op] = b
+                at += 1
+                op += 1
+                if b == 10 as byte {
+                    ls = true
+                    break
+                }
+            }
+        }
+    } else if number_nonblank && !squeeze {
+        while at < clen && op <= 65510 {
+            if ls {
+                let first = chunk[at]
+                if first == 10 as byte {
+                    at += 1
+                    obuf[op] = 10 as byte
+                    op += 1
+                    continue
+                }
+                if nstart == 17 {
+                    obuf[op] = d17
+                    obuf[op + 1] = d18
+                    obuf[op + 2] = d19
+                    obuf[op + 3] = d20
+                    obuf[op + 4] = d21
+                    obuf[op + 5] = d22
+                    obuf[op + 6] = 9 as byte
+                    op += 7
+                } else if nstart == 16 {
+                    obuf[op] = d16
+                    obuf[op + 1] = d17
+                    obuf[op + 2] = d18
+                    obuf[op + 3] = d19
+                    obuf[op + 4] = d20
+                    obuf[op + 5] = d21
+                    obuf[op + 6] = d22
+                    obuf[op + 7] = 9 as byte
+                    op += 8
+                } else if nstart == 15 {
+                    obuf[op] = d15
+                    obuf[op + 1] = d16
+                    obuf[op + 2] = d17
+                    obuf[op + 3] = d18
+                    obuf[op + 4] = d19
+                    obuf[op + 5] = d20
+                    obuf[op + 6] = d21
+                    obuf[op + 7] = d22
+                    obuf[op + 8] = 9 as byte
+                    op += 9
+                } else if nstart == 14 {
+                    obuf[op] = d14
+                    obuf[op + 1] = d15
+                    obuf[op + 2] = d16
+                    obuf[op + 3] = d17
+                    obuf[op + 4] = d18
+                    obuf[op + 5] = d19
+                    obuf[op + 6] = d20
+                    obuf[op + 7] = d21
+                    obuf[op + 8] = d22
+                    obuf[op + 9] = 9 as byte
+                    op += 10
+                } else {
+                    nb[22] = d22
+                    var k = nstart
+                    while k < 24 {
+                        obuf[op] = nb[k]
+                        op += 1
+                        k += 1
+                    }
+                }
+                if d22 < 57 as byte {
+                    d22 = (d22 as int + 1) as byte
+                } else {
+                    nb[22] = d22
+                    var k = 22
+                    while k >= nlo && nb[k] == 57 as byte {
+                        nb[k] = 48 as byte
+                        k -= 1
+                    }
+                    if k < nlo {
+                        if k >= 0 {
+                            nlo = k
+                            nb[k] = 49 as byte
+                            if nlo < nstart {
+                                nstart = nlo
+                            }
+                        }
+                    } else {
+                        nb[k] = (nb[k] as int + 1) as byte
+                    }
+                    d14 = nb[14]
+                    d15 = nb[15]
+                    d16 = nb[16]
+                    d17 = nb[17]
+                    d18 = nb[18]
+                    d19 = nb[19]
+                    d20 = nb[20]
+                    d21 = nb[21]
+                    d22 = nb[22]
+                }
+                lines += 1
+                ls = false
+            }
+            while at < clen && op < 65536 {
+                let b = chunk[at]
+                obuf[op] = b
+                at += 1
+                op += 1
+                if b == 10 as byte {
+                    ls = true
+                    break
+                }
+            }
+        }
+    } else {
+        while at < clen && op <= 65510 {
+            if ls {
+                let first = chunk[at]
+                if first == 10 as byte {
+                    at += 1
+                    if squeeze {
+                        blanks += 1
+                        if blanks > 1 {
+                            continue
+                        }
+                    }
+                    if number_all {
+                        if nstart == 17 {
+                            obuf[op] = d17
+                            obuf[op + 1] = d18
+                            obuf[op + 2] = d19
+                            obuf[op + 3] = d20
+                            obuf[op + 4] = d21
+                            obuf[op + 5] = d22
+                            obuf[op + 6] = 9 as byte
+                            op += 7
+                        } else if nstart == 16 {
+                            obuf[op] = d16
+                            obuf[op + 1] = d17
+                            obuf[op + 2] = d18
+                            obuf[op + 3] = d19
+                            obuf[op + 4] = d20
+                            obuf[op + 5] = d21
+                            obuf[op + 6] = d22
+                            obuf[op + 7] = 9 as byte
+                            op += 8
+                        } else if nstart == 15 {
+                            obuf[op] = d15
+                            obuf[op + 1] = d16
+                            obuf[op + 2] = d17
+                            obuf[op + 3] = d18
+                            obuf[op + 4] = d19
+                            obuf[op + 5] = d20
+                            obuf[op + 6] = d21
+                            obuf[op + 7] = d22
+                            obuf[op + 8] = 9 as byte
+                            op += 9
+                        } else if nstart == 14 {
+                            obuf[op] = d14
+                            obuf[op + 1] = d15
+                            obuf[op + 2] = d16
+                            obuf[op + 3] = d17
+                            obuf[op + 4] = d18
+                            obuf[op + 5] = d19
+                            obuf[op + 6] = d20
+                            obuf[op + 7] = d21
+                            obuf[op + 8] = d22
+                            obuf[op + 9] = 9 as byte
+                            op += 10
+                        } else {
+                            nb[22] = d22
+                            var k = nstart
+                            while k < 24 {
+                                obuf[op] = nb[k]
+                                op += 1
+                                k += 1
+                            }
+                        }
+                        if d22 < 57 as byte {
+                            d22 = (d22 as int + 1) as byte
+                        } else {
+                            nb[22] = d22
+                            var k = 22
+                            while k >= nlo && nb[k] == 57 as byte {
+                                nb[k] = 48 as byte
+                                k -= 1
+                            }
+                            if k < nlo {
+                                if k >= 0 {
+                                    nlo = k
+                                    nb[k] = 49 as byte
+                                    if nlo < nstart {
+                                        nstart = nlo
+                                    }
+                                }
+                            } else {
+                                nb[k] = (nb[k] as int + 1) as byte
+                            }
+                            d14 = nb[14]
+                            d15 = nb[15]
+                            d16 = nb[16]
+                            d17 = nb[17]
+                            d18 = nb[18]
+                            d19 = nb[19]
+                            d20 = nb[20]
+                            d21 = nb[21]
+                            d22 = nb[22]
+                        }
+                        lines += 1
+                    }
+                    obuf[op] = 10 as byte
+                    op += 1
+                    continue
+                }
+                blanks = 0
+                if number_all || number_nonblank {
+                    if nstart == 17 {
+                        obuf[op] = d17
+                        obuf[op + 1] = d18
+                        obuf[op + 2] = d19
+                        obuf[op + 3] = d20
+                        obuf[op + 4] = d21
+                        obuf[op + 5] = d22
+                        obuf[op + 6] = 9 as byte
+                        op += 7
+                    } else if nstart == 16 {
+                        obuf[op] = d16
+                        obuf[op + 1] = d17
+                        obuf[op + 2] = d18
+                        obuf[op + 3] = d19
+                        obuf[op + 4] = d20
+                        obuf[op + 5] = d21
+                        obuf[op + 6] = d22
+                        obuf[op + 7] = 9 as byte
+                        op += 8
+                    } else if nstart == 15 {
+                        obuf[op] = d15
+                        obuf[op + 1] = d16
+                        obuf[op + 2] = d17
+                        obuf[op + 3] = d18
+                        obuf[op + 4] = d19
+                        obuf[op + 5] = d20
+                        obuf[op + 6] = d21
+                        obuf[op + 7] = d22
+                        obuf[op + 8] = 9 as byte
+                        op += 9
+                    } else if nstart == 14 {
+                        obuf[op] = d14
+                        obuf[op + 1] = d15
+                        obuf[op + 2] = d16
+                        obuf[op + 3] = d17
+                        obuf[op + 4] = d18
+                        obuf[op + 5] = d19
+                        obuf[op + 6] = d20
+                        obuf[op + 7] = d21
+                        obuf[op + 8] = d22
+                        obuf[op + 9] = 9 as byte
+                        op += 10
+                    } else {
+                        nb[22] = d22
+                        var k = nstart
+                        while k < 24 {
+                            obuf[op] = nb[k]
+                            op += 1
+                            k += 1
+                        }
+                    }
+                    if d22 < 57 as byte {
+                        d22 = (d22 as int + 1) as byte
+                    } else {
+                        nb[22] = d22
+                        var k = 22
+                        while k >= nlo && nb[k] == 57 as byte {
+                            nb[k] = 48 as byte
+                            k -= 1
+                        }
+                        if k < nlo {
+                            if k >= 0 {
+                                nlo = k
+                                nb[k] = 49 as byte
+                                if nlo < nstart {
+                                    nstart = nlo
+                                }
+                            }
+                        } else {
+                            nb[k] = (nb[k] as int + 1) as byte
+                        }
+                        d14 = nb[14]
+                        d15 = nb[15]
+                        d16 = nb[16]
+                        d17 = nb[17]
+                        d18 = nb[18]
+                        d19 = nb[19]
+                        d20 = nb[20]
+                        d21 = nb[21]
+                        d22 = nb[22]
+                    }
+                    lines += 1
+                }
+                ls = false
+            }
+            while at < clen && op < 65536 {
+                let b = chunk[at]
+                obuf[op] = b
+                at += 1
+                op += 1
+                if b == 10 as byte {
+                    ls = true
+                    break
+                }
+            }
+        }
+    }
+    nb[22] = d22
+    BatchOut {
+        at: at,
+        opos: op,
+        nlo: nlo,
+        nstart: nstart,
+        num: num0 + lines as int,
+        blanks: blanks,
+        line_start: ls,
+    }
+}
+
+/// Line-oriented fast path for `-n`, `-b`, and `-s` (alone or combined).
+///
+/// Formats line numbers with an incremental ASCII counter in a zero-call
+/// batch loop and flushes exact 64 KiB output blocks without reallocation.
+fn copy_lines(out: bore.Out, src: bore.In, f: Fmt, mut st: State) -> Stop {
+    var failed = false
+    var code = 0
+    var unwritable = false
+    var stop = false
+    var line_start = st.line_start
+    var blanks = st.blanks
+    var num = st.num
+    var obuf = make_outbuf()
+    var opos = 0
+    var nb = init_numbuf(num)
+    var nlo = numbuf_lo(num)
+    var nstart = if nlo < 17 then nlo else 17
+    while !stop {
+        region pass {
+            let chunk = bore.read_chunk(src, 65536) else |e| match e {
+                eof => { stop = true; List[byte]() },
+                io => {
+                    stop = true
+                    failed = true
+                    code = bore.host_code()
+                    List[byte]()
+                },
+            }
+            let clen = chunk.len
+            if clen == 0 {
+                stop = true
+            } else {
+                var at = 0
+                while at < clen && !stop {
+                    if opos <= 65510 {
+                        let res = cat_lines_batch(
+                            mut obuf,
+                            opos,
+                            mut nb,
+                            nlo,
+                            nstart,
+                            num,
+                            blanks,
+                            line_start,
+                            chunk,
+                            at,
+                            f.number,
+                            f.nonblank,
+                            f.squeeze,
+                        )
+                        at = res.at
+                        opos = res.opos
+                        nlo = res.nlo
+                        nstart = res.nstart
+                        num = res.num
+                        blanks = res.blanks
+                        line_start = res.line_start
+                    }
+                    if opos == 65536 {
+                        bore.write_direct(out, obuf) else |_| {
+                            stop = true
+                            unwritable = true
+                            code = bore.host_code()
+                            break
+                        }
+                        opos = 0
+                        continue
+                    }
+                    if at >= clen {
+                        break
+                    }
+                    // Boundary step near the end of the 64 KiB output buffer (opos > 65510).
+                    let b = chunk[at]
+                    at += 1
+                    if line_start {
+                        if b == 10 as byte {
+                            if f.squeeze {
+                                blanks += 1
+                                if blanks > 1 {
+                                    continue
+                                }
+                            }
+                            if f.number {
+                                write_span(
+                                    mut obuf,
+                                    mut opos,
+                                    nb,
+                                    nstart,
+                                    24 - nstart,
+                                    out,
+                                ) else |_| {
+                                    stop = true
+                                    unwritable = true
+                                    code = bore.host_code()
+                                    break
+                                }
+                                inc_numbuf(mut nb, mut nlo, mut nstart)
+                                num += 1
+                            }
+                            write_byte(mut obuf, mut opos, 10 as byte, out) else |_| {
+                                stop = true
+                                unwritable = true
+                                code = bore.host_code()
+                                break
+                            }
+                            continue
+                        }
+                        blanks = 0
+                        if f.number || f.nonblank {
+                            write_span(mut obuf, mut opos, nb, nstart, 24 - nstart, out) else |_| {
+                                stop = true
+                                unwritable = true
+                                code = bore.host_code()
+                                break
+                            }
+                            inc_numbuf(mut nb, mut nlo, mut nstart)
+                            num += 1
+                        }
+                        line_start = false
+                    }
+                    write_byte(mut obuf, mut opos, b, out) else |_| {
+                        stop = true
+                        unwritable = true
+                        code = bore.host_code()
+                        break
+                    }
+                    if b == 10 as byte {
+                        line_start = true
+                    }
+                }
+            }
+        }
+        if !stop && opos > 0 {
+            flush_buf(out, obuf, opos) else |_| {
+                stop = true
+                unwritable = true
+                code = bore.host_code()
+            }
+            opos = 0
+        }
+    }
+    if !unwritable && opos > 0 {
+        flush_buf(out, obuf, opos) else |_| {
+            unwritable = true
+            code = bore.host_code()
+        }
+    }
+    st.line_start = line_start
+    st.blanks = blanks
+    st.num = num
+    var why = ""
+    if failed {
+        why = bore.reason_of(code)
+    }
+    Stop { why: why, unwritable: unwritable, code: code }
+}
+
 /// The rendering path: every byte through the state machine.
 ///
-/// One `region` per chunk holds both the chunk `fs_read_chunk`
-/// allocated and the rendered bytes it becomes, and the rendered bytes
-/// are written before the block ends, so nothing outlives it.
-///
-/// The buffer inside `bore.Out` is deliberately NOT used here. Growing
-/// it from inside the block would put its storage in the region that is
-/// about to die, and wolf 0.2.14 offers no way to pre-grow it outside:
-/// `list.reserve` is blocked because `List` exposes no capacity at all
-/// (wolf-std F-0011), and `list.clear` is `xs = List[T]()`, which
-/// reallocates. A region-local buffer sidesteps the question, and costs
-/// one `fs_write_chunk` per chunk instead of one per 64 KiB of output.
-///
-/// The state travels in and out as scalars, and the struct the renderer
-/// mutates is rebuilt inside the block: a call holding both a
-/// region-local list and a `mut` struct from outside the block is
-/// E1010, because the compiler must assume the list is stored in it.
+/// Uses a 64 KiB read chunk inside `region pass` and streams rendered
+/// bytes into a reused 64 KiB output buffer to keep peak RSS bounded.
 fn copy_shown(out: bore.Out, src: bore.In, f: Fmt, mut st: State) -> Stop {
     var failed = false
     var code = 0
@@ -382,7 +1230,7 @@ fn copy_shown(out: bore.Out, src: bore.In, f: Fmt, mut st: State) -> Stop {
     var num = st.num
     while !stop {
         region pass {
-            let chunk = bore.read_chunk(src, read_size()) else |e| match e {
+            let chunk = bore.read_chunk(src, 65536) else |e| match e {
                 eof => { stop = true; List[byte]() },
                 io => {
                     stop = true
