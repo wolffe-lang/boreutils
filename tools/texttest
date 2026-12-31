@@ -787,6 +787,77 @@ class StreamAndRefusals(unittest.TestCase):
             else:
                 self.skipTest('callgrind instruction count requires Linux valgrind')
 
+    def test_nl_work_and_edges(self):
+        import re
+        import shutil
+        tier = os.environ.get('BORE_TEXT_TIER', 'release')
+        exe = str(ROOT / 'target' / tier / 'nl')
+        with tempfile.TemporaryDirectory(prefix='bore-nl-work.') as td:
+            pdir = Path(td)
+            # Sections, renumber vs -p, -b a -l 2, -n ln/rn/rz with negative start & widening.
+            sec = pdir / 'sec'
+            sec.write_bytes(b'\\:\\:\\:\nhdr\n\\:\\:\nb1\n\n\nb2\n\\:\nftr\n\\:\\:\nb3')
+            p = subprocess.run([exe, '-ha', '-bt', '-fn', str(sec)], capture_output=True, timeout=15)
+            self.assertEqual(
+                (p.returncode, p.stdout, p.stderr),
+                (0, b'\n     1\thdr\n\n     1\tb1\n       \n       \n     2\tb2\n\n       ftr\n\n     1\tb3\n', b''),
+            )
+            p = subprocess.run([exe, '-p', '-ba', '-l2', str(sec)], capture_output=True, timeout=15)
+            self.assertEqual(
+                (p.returncode, p.stdout, p.stderr),
+                (0, b'\n       hdr\n\n     1\tb1\n       \n     2\t\n     3\tb2\n\n       ftr\n\n     4\tb3\n', b''),
+            )
+            p = subprocess.run([exe, '-ba', '-nrz', '-w4', '-v', '-2', '-i', '1'],
+                               input=b'a\nb\nc\nd\n', capture_output=True, timeout=15)
+            self.assertEqual(
+                (p.returncode, p.stdout, p.stderr),
+                (0, b'-002\ta\n-001\tb\n0000\tc\n0001\td\n', b''),
+            )
+            p = subprocess.run([exe, '-ba', '-nln', '-w3', '-s:'],
+                               input=b'a\nb\n', capture_output=True, timeout=15)
+            self.assertEqual((p.returncode, p.stdout, p.stderr), (0, b'1  :a\n2  :b\n', b''))
+            p = subprocess.run([exe, '-ba', '-b', 'p^foo[0-9]*$'],
+                               input=b'foo\nbar\nfoo42\nfoo42x\n', capture_output=True, timeout=15)
+            self.assertEqual(
+                (p.returncode, p.stdout, p.stderr),
+                (0, b'     1\tfoo\n       bar\n     2\tfoo42\n       foo42x\n', b''),
+            )
+            # Chunk boundary straddling at 32 KiB + empty -d ''.
+            straddle = pdir / 'straddle'
+            straddle.write_bytes(b'x\n' * 16380 + b'\\:\\:\nnext\n')
+            p = subprocess.run([exe, '-ba', '-d', '', str(straddle)], capture_output=True, timeout=15)
+            self.assertEqual((p.returncode, p.stderr), (0, b''))
+            self.assertTrue(p.stdout.endswith(b' 16381\t\\:\\:\n 16382\tnext\n'))
+            if Path('/dev/full').exists():
+                with open('/dev/full', 'wb') as full:
+                    p = subprocess.run([exe, str(sec)], stdout=full, stderr=subprocess.PIPE, timeout=15)
+                    self.assertEqual(p.returncode, 1)
+                    self.assertIn(b'write error', p.stderr)
+            # Work-count and bounded-memory gates on Linux.
+            if os.uname().sysname == 'Linux' and shutil.which('valgrind'):
+                short = pdir / 'short1m'
+                short.write_bytes(b'abc\n' * 262144)
+                unit = b'the quick brown fox jumps over the lazy dog 0123456789\n'
+                text1m = pdir / 'text1m'
+                text1m.write_bytes((unit * (1048576 // len(unit) + 1))[:1048576])
+                for label, args, limit in [
+                    ('nl short1m', [str(short)], 80000000),
+                    ('nl -n rz short1m', ['-ba', '-n', 'rz', '-w', '9', str(short)], 80000000),
+                    ('nl -b p^the text1m', ['-b', 'p^the', str(text1m)], 18000000),
+                ]:
+                    cg = pdir / 'cg.out'
+                    p = subprocess.run(
+                        ['valgrind', '--tool=callgrind', f'--callgrind-out-file={cg}', exe] + args,
+                        stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=60,
+                    )
+                    self.assertEqual(p.returncode, 0, p.stderr)
+                    m = re.search(rb'I\s+refs:\s+([0-9,]+)', p.stderr)
+                    self.assertIsNotNone(m, p.stderr)
+                    ir = int(m.group(1).replace(b',', b''))
+                    self.assertLessEqual(ir, limit, f'{label}: Ir={ir} > {limit}')
+            else:
+                self.skipTest('callgrind instruction count requires Linux valgrind')
+
 
 class CpDestinationValidationTests(unittest.TestCase):
     """cp -r must run per-entry pre-action destination checks even in fresh directories."""
@@ -1129,6 +1200,30 @@ class LiveOutputReadiness(unittest.TestCase):
             'cut',
             ['-f1', '-d:'],
             [(b'k1:v1\nk2:v2\n', b'k1\nk2\n', True)],
+        )
+
+    def test_nl_live_output(self):
+        self._run_live_steps(
+            'nl',
+            ['-ba'],
+            [(b'abc\nX\ndef\n', b'     1\tabc\n     2\tX\n     3\tdef\n', False)],
+        )
+        # Split record: hold incomplete line until newline arrives; flush completed lines immediately.
+        self._run_live_steps(
+            'nl',
+            ['-ba'],
+            [
+                (b'abc\npart', b'     1\tabc\n', True),
+                (b'ial\n', b'     2\tpartial\n', True),
+            ],
+        )
+        # Section delimiter state across live writes.
+        self._run_live_steps(
+            'nl',
+            ['-ba'],
+            [
+                (b'a\n\\:\\:\nb\n', b'     1\ta\n\n     1\tb\n', True),
+            ],
         )
 
 
