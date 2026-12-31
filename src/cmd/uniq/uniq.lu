@@ -105,9 +105,10 @@ struct Conf {
     method: int,
 }
 
-/// The bytes one read asks for.
+/// The bytes one read asks for: 32 KiB keeps input and reused output
+/// buffers in cache and keeps peak RSS near GNU's 2 MiB floor.
 fn chunk() -> int {
-    1048576
+    32768
 }
 
 /// The largest skip or width this program holds. GNU clamps a huge
@@ -149,13 +150,6 @@ fn is_blank(b: byte) -> bool {
     n == 32 || n == 9
 }
 
-fn fold(n: int, ignore_case: bool) -> int {
-    if ignore_case && n >= 65 && n <= 90 {
-        return n + 32
-    }
-    n
-}
-
 /// Where the comparison starts in the window `line[from..to]`, given the
 /// field and character skips.
 ///
@@ -195,23 +189,1106 @@ fn key_end(start: int, to: int, check_chars: int) -> int {
     e
 }
 
-/// Whether two line windows compare equal under `c`.
-fn same(a: List[byte], afrom: int, ato: int, b: List[byte], bfrom: int, bto: int, c: Conf) -> bool {
-    let astart = key_start(a, afrom, ato, c.skip_fields, c.skip_chars)
-    let bstart = key_start(b, bfrom, bto, c.skip_fields, c.skip_chars)
-    let aend = key_end(astart, ato, c.check_chars)
-    let bend = key_end(bstart, bto, c.check_chars)
-    if aend - astart != bend - bstart {
+/// A 256-byte ASCII lowercase table for branchless `-i` comparison.
+fn make_fold_table() -> List[byte] {
+    var t = List[byte]()
+    (mut t).reserve(256)
+    var i = 0
+    while i < 256 {
+        let v = if i >= 65 && i <= 90 then i + 32 else i
+        (mut t).push(v as byte)
+        i += 1
+    }
+    t
+}
+
+/// Fast byte-equality over `a[af..af+n]` and `b[bf..bf+n]`.
+fn bytes_eq_exact(a: List[byte], af: int, b: List[byte], bf: int, n: int) -> bool {
+    if n <= 0 {
+        return true
+    }
+    if af < 0 {
         return false
     }
-    var i = 0
-    while astart + i < aend {
-        if fold(a[astart + i] as int, c.ignore_case) != fold(b[bstart + i] as int, c.ignore_case) {
+    if bf < 0 {
+        return false
+    }
+    if af + n > a.len {
+        return false
+    }
+    if bf + n > b.len {
+        return false
+    }
+    if a[af] != b[bf] {
+        return false
+    }
+    var i = 1
+    if a.len == 32768 {
+        if b.len == 32768 {
+            var pa = af + 1
+            var pb = bf + 1
+            let ea = af + n
+            while pa < ea {
+                if pa >= 32768 {
+                    break
+                }
+                if pb >= 32768 {
+                    break
+                }
+                if a[pa] != b[pb] {
+                    return false
+                }
+                pa += 1
+                pb += 1
+            }
+            return true
+        }
+    }
+    while i < n {
+        if a[af + i] != b[bf + i] {
             return false
         }
         i += 1
     }
     true
+}
+
+/// Fast case-folded byte-equality over `a[af..af+n]` and `b[bf..bf+n]`.
+fn bytes_eq_fold(a: List[byte], af: int, b: List[byte], bf: int, n: int, ftbl: List[byte]) -> bool {
+    if n <= 0 {
+        return true
+    }
+    if ftbl.len != 256 {
+        return false
+    }
+    if af < 0 {
+        return false
+    }
+    if bf < 0 {
+        return false
+    }
+    if af + n > a.len {
+        return false
+    }
+    if bf + n > b.len {
+        return false
+    }
+    if ftbl[a[af] as int] != ftbl[b[bf] as int] {
+        return false
+    }
+    var i = 1
+    if a.len == 32768 {
+        if b.len == 32768 {
+            var pa = af + 1
+            var pb = bf + 1
+            let ea = af + n
+            while pa < ea {
+                if pa >= 32768 {
+                    break
+                }
+                if pb >= 32768 {
+                    break
+                }
+                if ftbl[a[pa] as int] != ftbl[b[pb] as int] {
+                    return false
+                }
+                pa += 1
+                pb += 1
+            }
+            return true
+        }
+    }
+    while i < n {
+        if ftbl[a[af + i] as int] != ftbl[b[bf + i] as int] {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+/// Whether two line windows compare equal, given the open group's already
+/// computed key offset (`akoff`) and key length (`aklen`).
+fn same_keyed(
+    a: List[byte],
+    afrom: int,
+    akoff: int,
+    aklen: int,
+    b: List[byte],
+    bfrom: int,
+    bto: int,
+    c: Conf,
+    simple_key: bool,
+    ftbl: List[byte],
+) -> bool {
+    var bstart = bfrom
+    var blen = bto - bfrom
+    if !simple_key {
+        bstart = key_start(b, bfrom, bto, c.skip_fields, c.skip_chars)
+        blen = key_end(bstart, bto, c.check_chars) - bstart
+    }
+    if aklen != blen {
+        return false
+    }
+    if c.ignore_case {
+        return bytes_eq_fold(a, afrom + akoff, b, bstart, aklen, ftbl)
+    }
+    bytes_eq_exact(a, afrom + akoff, b, bstart, aklen)
+}
+
+// ---------------------------------------------------------- output buffer
+
+fn make_outbuf() -> List[byte] {
+    var b = List[byte]()
+    (mut b).reserve(32768)
+    var i = 0
+    while i < 32768 {
+        (mut b).push(0 as byte)
+        i += 1
+    }
+    b
+}
+
+fn make_digits_buf() -> List[byte] {
+    var b = List[byte]()
+    (mut b).reserve(24)
+    var i = 0
+    while i < 24 {
+        (mut b).push(48 as byte)
+        i += 1
+    }
+    b
+}
+
+fn flush_buf(out: bore.Out, obuf: List[byte], pos: int) -> () ! {io} {
+    if pos <= 0 {
+        return
+    }
+    if pos == obuf.len {
+        bore.write_direct(out, obuf)?
+        return
+    }
+    var failed = false
+    region tail {
+        bore.write_direct(out, obuf[0..pos]) else |_| {
+            failed = true
+        }
+    }
+    if failed {
+        return io
+    }
+}
+
+fn copy_span32(mut dst: List[byte], dp: int, src: List[byte], sp: int, n: int) {
+    if dst.len != 32768 {
+        return
+    }
+    if dp < 0 {
+        return
+    }
+    if sp < 0 {
+        return
+    }
+    if n <= 0 {
+        return
+    }
+    if dp + n > 32768 {
+        return
+    }
+    if sp + n > src.len {
+        return
+    }
+    var d = dp
+    var s = sp
+    let se = sp + n
+    if src.len == 32768 {
+        while s < se {
+            if s >= 32768 {
+                break
+            }
+            if d >= 32768 {
+                break
+            }
+            dst[d] = src[s]
+            d += 1
+            s += 1
+        }
+        return
+    }
+    while s < se {
+        if d >= 32768 {
+            break
+        }
+        dst[d] = src[s]
+        d += 1
+        s += 1
+    }
+}
+
+fn obuf_push(out: bore.Out, mut obuf: List[byte], mut opos: int, b: byte) -> () ! {io} {
+    if obuf.len != 32768 {
+        return
+    }
+    if opos < 0 {
+        return
+    }
+    if opos >= 32768 {
+        bore.write_direct(out, obuf)?
+        opos = 0
+    }
+    obuf[opos] = b
+    opos += 1
+    if opos == 32768 {
+        bore.write_direct(out, obuf)?
+        opos = 0
+    }
+}
+
+fn obuf_copy(
+    out: bore.Out,
+    mut obuf: List[byte],
+    mut opos: int,
+    src: List[byte],
+    sp: int,
+    n: int,
+) -> () ! {io} {
+    if obuf.len != 32768 {
+        return
+    }
+    var at = sp
+    var left = n
+    while left > 0 {
+        let avail = 32768 - opos
+        var take_n = left
+        if take_n > avail {
+            take_n = avail
+        }
+        copy_span32(mut obuf, opos, src, at, take_n)
+        opos += take_n
+        at += take_n
+        left -= take_n
+        if opos == 32768 {
+            bore.write_direct(out, obuf)?
+            opos = 0
+        }
+    }
+}
+
+/// Write a line (and optional `-c` count prefix) directly into `obuf`
+/// with zero heap allocations.
+fn emit_line(
+    out: bore.Out,
+    mut obuf: List[byte],
+    mut opos: int,
+    mut dbuf: List[byte],
+    with_count: bool,
+    cnt: int,
+    line: List[byte],
+    from: int,
+    n: int,
+    delim: byte,
+) -> () ! {io} {
+    if obuf.len != 32768 {
+        return
+    }
+    if opos < 0 {
+        return
+    }
+    if with_count {
+        var fast_cnt = false
+        if cnt >= 0 {
+            if cnt < 10 {
+                if opos <= 32759 {
+                    obuf[opos] = 32 as byte
+                    obuf[opos + 1] = 32 as byte
+                    obuf[opos + 2] = 32 as byte
+                    obuf[opos + 3] = 32 as byte
+                    obuf[opos + 4] = 32 as byte
+                    obuf[opos + 5] = 32 as byte
+                    obuf[opos + 6] = (48 + cnt) as byte
+                    obuf[opos + 7] = 32 as byte
+                    opos += 8
+                    fast_cnt = true
+                    if opos == 32768 {
+                        bore.write_direct(out, obuf)?
+                        opos = 0
+                    }
+                }
+            }
+        }
+        if !fast_cnt {
+            var pos = 24
+            var v = cnt
+            if v == 0 {
+                pos = 23
+                dbuf[23] = 48 as byte
+            } else {
+                while v > 0 {
+                    if pos <= 0 {
+                        break
+                    }
+                    pos -= 1
+                    dbuf[pos] = (48 + v % 10) as byte
+                    v = v / 10
+                }
+            }
+            let dlen = 24 - pos
+            var sp = 7 - dlen
+            while sp > 0 {
+                obuf_push(out, mut obuf, mut opos, 32 as byte)?
+                sp -= 1
+            }
+            obuf_copy(out, mut obuf, mut opos, dbuf, pos, dlen)?
+            obuf_push(out, mut obuf, mut opos, 32 as byte)?
+        }
+    }
+    if n > 0 {
+        if opos + n < 32768 {
+            copy_span32(mut obuf, opos, line, from, n)
+            opos += n
+        } else {
+            obuf_copy(out, mut obuf, mut opos, line, from, n)?
+        }
+    }
+    if opos < 32768 {
+        obuf[opos] = delim
+        opos += 1
+        if opos == 32768 {
+            bore.write_direct(out, obuf)?
+            opos = 0
+        }
+    } else {
+        obuf_push(out, mut obuf, mut opos, delim)?
+    }
+}
+
+/// Emit group separator(s) for `--group` when opening a new group.
+fn emit_group_sep(
+    out: bore.Out,
+    mut obuf: List[byte],
+    mut opos: int,
+    group: int,
+    any: bool,
+    delim_b: byte,
+) -> () ! {io} {
+    if !any && (group == 1 || group == 3) {
+        obuf_push(out, mut obuf, mut opos, delim_b)?
+    }
+    if any && (group == 2 || group == 3) {
+        obuf_push(out, mut obuf, mut opos, delim_b)?
+    }
+    if any && (group == 0 || group == 1) {
+        obuf_push(out, mut obuf, mut opos, delim_b)?
+    }
+}
+
+/// Emit `--all-repeated` separator when a repeating group begins printing.
+fn emit_rep_sep(
+    out: bore.Out,
+    mut obuf: List[byte],
+    mut opos: int,
+    method: int,
+    printed: int,
+    delim_b: byte,
+) -> () ! {io} {
+    if printed == 0 && method == 1 {
+        obuf_push(out, mut obuf, mut opos, delim_b)?
+    }
+    if printed > 0 && (method == 1 || method == 2) {
+        obuf_push(out, mut obuf, mut opos, delim_b)?
+    }
+}
+
+/// Tight zero-IO batch loop for default / `-c` / `-d` / `-u` with no
+/// field/char skip and exact matching, inside a full 32 KiB chunk.
+fn batch_simple_exact(
+    piece: List[byte],
+    mut obuf: List[byte],
+    mut opos: int,
+    mut at: int,
+    mut ffrom: int,
+    mut flen: int,
+    mut count: int,
+    with_count: bool,
+    want_u: bool,
+    want_r: bool,
+    delim_b: byte,
+) {
+    if piece.len != 32768 {
+        return
+    }
+    if obuf.len != 32768 {
+        return
+    }
+    var op = opos
+    var cur = at
+    var ff = ffrom
+    var fl = flen
+    var cnt = count
+    if cur < 0 {
+        return
+    }
+    if ff < 0 {
+        return
+    }
+    if fl < 0 {
+        return
+    }
+    if op < 0 {
+        return
+    }
+    while cur < 32768 {
+        var k = -1
+        if cur < 32762 {
+            if piece[cur] == delim_b {
+                k = cur
+            } else if piece[cur + 1] == delim_b {
+                k = cur + 1
+            } else if piece[cur + 2] == delim_b {
+                k = cur + 2
+            } else if piece[cur + 3] == delim_b {
+                k = cur + 3
+            } else if piece[cur + 4] == delim_b {
+                k = cur + 4
+            } else if piece[cur + 5] == delim_b {
+                k = cur + 5
+            }
+        }
+        if k < 0 {
+            k = bytes_find(piece, delim_b, cur) else -1
+            if k < 0 {
+                break
+            }
+        }
+        let n = k - cur
+        var eq = false
+        if n == fl {
+            if n == 0 {
+                eq = true
+            } else if ff < 32768 {
+                if piece[ff] == piece[cur] {
+                    if n == 1 {
+                        eq = true
+                    } else {
+                        eq = true
+                        var p1 = ff + 1
+                        var p2 = cur + 1
+                        while p2 < k {
+                            if p1 >= 32768 {
+                                break
+                            }
+                            if p2 >= 32768 {
+                                break
+                            }
+                            if piece[p1] != piece[p2] {
+                                eq = false
+                                break
+                            }
+                            p1 += 1
+                            p2 += 1
+                        }
+                    }
+                }
+            }
+        }
+        if eq {
+            cnt += 1
+            cur = k + 1
+        } else {
+            var show = want_r
+            if cnt == 1 {
+                show = want_u
+            }
+            if show {
+                if with_count {
+                    if cnt >= 100 {
+                        break
+                    }
+                    if op + fl + 9 > 32768 {
+                        break
+                    }
+                    if op > 32759 {
+                        break
+                    }
+                    obuf[op] = 32 as byte
+                    obuf[op + 1] = 32 as byte
+                    obuf[op + 2] = 32 as byte
+                    obuf[op + 3] = 32 as byte
+                    obuf[op + 4] = 32 as byte
+                    if cnt < 10 {
+                        obuf[op + 5] = 32 as byte
+                        obuf[op + 6] = (48 + cnt) as byte
+                    } else {
+                        let tens = cnt / 10
+                        obuf[op + 5] = (48 + tens) as byte
+                        obuf[op + 6] = (48 + cnt - tens * 10) as byte
+                    }
+                    obuf[op + 7] = 32 as byte
+                    op += 8
+                } else if op + fl + 1 > 32768 {
+                    break
+                }
+                if fl == 1 {
+                    if ff < 32768 {
+                        if op < 32768 {
+                            obuf[op] = piece[ff]
+                            op += 1
+                        }
+                    }
+                } else if fl > 0 {
+                    if fl <= 16 {
+                        var p1 = ff
+                        let pe = ff + fl
+                        while p1 < pe {
+                            if p1 >= 32768 {
+                                break
+                            }
+                            if op >= 32768 {
+                                break
+                            }
+                            obuf[op] = piece[p1]
+                            op += 1
+                            p1 += 1
+                        }
+                    } else {
+                        copy_span32(mut obuf, op, piece, ff, fl)
+                        op += fl
+                    }
+                }
+                if op < 32768 {
+                    obuf[op] = delim_b
+                    op += 1
+                }
+            }
+            ff = cur
+            fl = n
+            cnt = 1
+            cur = k + 1
+        }
+    }
+    opos = op
+    at = cur
+    ffrom = ff
+    flen = fl
+    count = cnt
+}
+
+/// Tight zero-IO batch loop for `-i` with no field/char skip inside a
+/// full 32 KiB chunk.
+fn batch_simple_fold(
+    piece: List[byte],
+    ftbl: List[byte],
+    mut obuf: List[byte],
+    mut opos: int,
+    mut at: int,
+    mut ffrom: int,
+    mut flen: int,
+    mut count: int,
+    with_count: bool,
+    want_u: bool,
+    want_r: bool,
+    delim_b: byte,
+) {
+    if piece.len != 32768 {
+        return
+    }
+    if obuf.len != 32768 {
+        return
+    }
+    if ftbl.len != 256 {
+        return
+    }
+    var op = opos
+    var cur = at
+    var ff = ffrom
+    var fl = flen
+    var cnt = count
+    if cur < 0 {
+        return
+    }
+    if ff < 0 {
+        return
+    }
+    if fl < 0 {
+        return
+    }
+    if op < 0 {
+        return
+    }
+    while cur < 32768 {
+        var k = -1
+        if cur < 32762 {
+            if piece[cur] == delim_b {
+                k = cur
+            } else if piece[cur + 1] == delim_b {
+                k = cur + 1
+            } else if piece[cur + 2] == delim_b {
+                k = cur + 2
+            } else if piece[cur + 3] == delim_b {
+                k = cur + 3
+            } else if piece[cur + 4] == delim_b {
+                k = cur + 4
+            } else if piece[cur + 5] == delim_b {
+                k = cur + 5
+            }
+        }
+        if k < 0 {
+            k = bytes_find(piece, delim_b, cur) else -1
+            if k < 0 {
+                break
+            }
+        }
+        let n = k - cur
+        var eq = false
+        if n == fl {
+            if n == 0 {
+                eq = true
+            } else if ff < 32768 {
+                if ftbl[piece[ff] as int] == ftbl[piece[cur] as int] {
+                    if n == 1 {
+                        eq = true
+                    } else {
+                        eq = true
+                        var p1 = ff + 1
+                        var p2 = cur + 1
+                        while p2 < k {
+                            if p1 >= 32768 {
+                                break
+                            }
+                            if p2 >= 32768 {
+                                break
+                            }
+                            if ftbl[piece[p1] as int] != ftbl[piece[p2] as int] {
+                                eq = false
+                                break
+                            }
+                            p1 += 1
+                            p2 += 1
+                        }
+                    }
+                }
+            }
+        }
+        if eq {
+            cnt += 1
+            cur = k + 1
+        } else {
+            var show = want_r
+            if cnt == 1 {
+                show = want_u
+            }
+            if show {
+                if with_count {
+                    if cnt >= 100 {
+                        break
+                    }
+                    if op + fl + 9 > 32768 {
+                        break
+                    }
+                    if op > 32759 {
+                        break
+                    }
+                    obuf[op] = 32 as byte
+                    obuf[op + 1] = 32 as byte
+                    obuf[op + 2] = 32 as byte
+                    obuf[op + 3] = 32 as byte
+                    obuf[op + 4] = 32 as byte
+                    if cnt < 10 {
+                        obuf[op + 5] = 32 as byte
+                        obuf[op + 6] = (48 + cnt) as byte
+                    } else {
+                        let tens = cnt / 10
+                        obuf[op + 5] = (48 + tens) as byte
+                        obuf[op + 6] = (48 + cnt - tens * 10) as byte
+                    }
+                    obuf[op + 7] = 32 as byte
+                    op += 8
+                } else if op + fl + 1 > 32768 {
+                    break
+                }
+                if fl > 0 {
+                    copy_span32(mut obuf, op, piece, ff, fl)
+                    op += fl
+                }
+                if op < 32768 {
+                    obuf[op] = delim_b
+                    op += 1
+                }
+            }
+            ff = cur
+            fl = n
+            cnt = 1
+            cur = k + 1
+        }
+    }
+    opos = op
+    at = cur
+    ffrom = ff
+    flen = fl
+    count = cnt
+}
+
+/// Tight zero-IO batch loop for `-f`/`-s`/`-w` (with or without `-i`)
+/// inside a full 32 KiB chunk, caching the open group's key bounds.
+fn batch_keyed(
+    piece: List[byte],
+    ftbl: List[byte],
+    mut obuf: List[byte],
+    mut opos: int,
+    mut at: int,
+    mut ffrom: int,
+    mut flen: int,
+    mut fkey_off: int,
+    mut fkey_len: int,
+    mut count: int,
+    skip_fields: int,
+    skip_chars: int,
+    check_chars: int,
+    ignore_case: bool,
+    with_count: bool,
+    want_u: bool,
+    want_r: bool,
+    delim_b: byte,
+) {
+    if piece.len != 32768 {
+        return
+    }
+    if obuf.len != 32768 {
+        return
+    }
+    if ftbl.len != 256 {
+        return
+    }
+    var op = opos
+    var cur = at
+    var ff = ffrom
+    var fl = flen
+    var ko = fkey_off
+    var kl = fkey_len
+    var cnt = count
+    if cur < 0 {
+        return
+    }
+    if ff < 0 {
+        return
+    }
+    if fl < 0 {
+        return
+    }
+    if ko < 0 {
+        return
+    }
+    if kl < 0 {
+        return
+    }
+    if op < 0 {
+        return
+    }
+    while cur < 32768 {
+        let k = bytes_find(piece, delim_b, cur) else -1
+        if k < 0 {
+            break
+        }
+        let n = k - cur
+        var bs = cur
+        if skip_fields > 0 {
+            var f = 0
+            while f < skip_fields {
+                while bs < k {
+                    if bs >= 32768 {
+                        break
+                    }
+                    let bb = piece[bs]
+                    if bb != 32 as byte && bb != 9 as byte {
+                        break
+                    }
+                    bs += 1
+                }
+                while bs < k {
+                    if bs >= 32768 {
+                        break
+                    }
+                    let bb = piece[bs]
+                    if bb == 32 as byte || bb == 9 as byte {
+                        break
+                    }
+                    bs += 1
+                }
+                f += 1
+            }
+        }
+        if skip_chars > 0 {
+            bs += skip_chars
+            if bs > k {
+                bs = k
+            }
+        }
+        var be = k
+        if check_chars >= 0 {
+            let lim = bs + check_chars
+            if lim < be {
+                be = lim
+            }
+        }
+        let blen = be - bs
+        var eq = false
+        if blen == kl {
+            if blen == 0 {
+                eq = true
+            } else {
+                var p1 = ff + ko
+                var p2 = bs
+                if p1 < 32768 {
+                    if p2 < 32768 {
+                        if ignore_case {
+                            if ftbl[piece[p1] as int] == ftbl[piece[p2] as int] {
+                                eq = true
+                                p1 += 1
+                                p2 += 1
+                                while p2 < be {
+                                    if p1 >= 32768 {
+                                        break
+                                    }
+                                    if p2 >= 32768 {
+                                        break
+                                    }
+                                    if ftbl[piece[p1] as int] != ftbl[piece[p2] as int] {
+                                        eq = false
+                                        break
+                                    }
+                                    p1 += 1
+                                    p2 += 1
+                                }
+                            }
+                        } else if piece[p1] == piece[p2] {
+                            eq = true
+                            p1 += 1
+                            p2 += 1
+                            while p2 < be {
+                                if p1 >= 32768 {
+                                    break
+                                }
+                                if p2 >= 32768 {
+                                    break
+                                }
+                                if piece[p1] != piece[p2] {
+                                    eq = false
+                                    break
+                                }
+                                p1 += 1
+                                p2 += 1
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if eq {
+            cnt += 1
+            cur = k + 1
+        } else {
+            var show = want_r
+            if cnt == 1 {
+                show = want_u
+            }
+            if show {
+                if with_count {
+                    if cnt >= 100 {
+                        break
+                    }
+                    if op + fl + 9 > 32768 {
+                        break
+                    }
+                    if op > 32759 {
+                        break
+                    }
+                    obuf[op] = 32 as byte
+                    obuf[op + 1] = 32 as byte
+                    obuf[op + 2] = 32 as byte
+                    obuf[op + 3] = 32 as byte
+                    obuf[op + 4] = 32 as byte
+                    if cnt < 10 {
+                        obuf[op + 5] = 32 as byte
+                        obuf[op + 6] = (48 + cnt) as byte
+                    } else {
+                        let tens = cnt / 10
+                        obuf[op + 5] = (48 + tens) as byte
+                        obuf[op + 6] = (48 + cnt - tens * 10) as byte
+                    }
+                    obuf[op + 7] = 32 as byte
+                    op += 8
+                } else if op + fl + 1 > 32768 {
+                    break
+                }
+                if fl > 0 {
+                    copy_span32(mut obuf, op, piece, ff, fl)
+                    op += fl
+                }
+                if op < 32768 {
+                    obuf[op] = delim_b
+                    op += 1
+                }
+            }
+            ff = cur
+            fl = n
+            ko = bs - cur
+            kl = blen
+            cnt = 1
+            cur = k + 1
+        }
+    }
+    opos = op
+    at = cur
+    ffrom = ff
+    flen = fl
+    fkey_off = ko
+    fkey_len = kl
+    count = cnt
+}
+
+/// Tight zero-IO batch loop for plain `-D` (`--all-repeated=none`, no
+/// key skips or `-i`) inside a full 32 KiB chunk.
+fn batch_all_rep(
+    piece: List[byte],
+    mut obuf: List[byte],
+    mut opos: int,
+    mut at: int,
+    mut ffrom: int,
+    mut flen: int,
+    mut count: int,
+    mut printed: int,
+    delim_b: byte,
+) {
+    if piece.len != 32768 {
+        return
+    }
+    if obuf.len != 32768 {
+        return
+    }
+    var op = opos
+    var cur = at
+    var ff = ffrom
+    var fl = flen
+    var cnt = count
+    var pr = printed
+    if cur < 0 {
+        return
+    }
+    if ff < 0 {
+        return
+    }
+    if fl < 0 {
+        return
+    }
+    if op < 0 {
+        return
+    }
+    while cur < 32768 {
+        var k = -1
+        if cur < 32762 {
+            if piece[cur] == delim_b {
+                k = cur
+            } else if piece[cur + 1] == delim_b {
+                k = cur + 1
+            } else if piece[cur + 2] == delim_b {
+                k = cur + 2
+            } else if piece[cur + 3] == delim_b {
+                k = cur + 3
+            } else if piece[cur + 4] == delim_b {
+                k = cur + 4
+            } else if piece[cur + 5] == delim_b {
+                k = cur + 5
+            }
+        }
+        if k < 0 {
+            k = bytes_find(piece, delim_b, cur) else -1
+            if k < 0 {
+                break
+            }
+        }
+        let n = k - cur
+        var eq = false
+        if n == fl {
+            if n == 0 {
+                eq = true
+            } else if ff < 32768 {
+                if piece[ff] == piece[cur] {
+                    if n == 1 {
+                        eq = true
+                    } else {
+                        eq = true
+                        var p1 = ff + 1
+                        var p2 = cur + 1
+                        while p2 < k {
+                            if p1 >= 32768 {
+                                break
+                            }
+                            if p2 >= 32768 {
+                                break
+                            }
+                            if piece[p1] != piece[p2] {
+                                eq = false
+                                break
+                            }
+                            p1 += 1
+                            p2 += 1
+                        }
+                    }
+                }
+            }
+        }
+        if eq {
+            if cnt == 1 {
+                if op + fl + n + 2 > 32768 {
+                    break
+                }
+                if fl == 1 {
+                    if ff < 32768 {
+                        if op < 32768 {
+                            obuf[op] = piece[ff]
+                            op += 1
+                        }
+                    }
+                } else if fl > 0 {
+                    copy_span32(mut obuf, op, piece, ff, fl)
+                    op += fl
+                }
+                if op < 32768 {
+                    obuf[op] = delim_b
+                    op += 1
+                }
+                pr += 1
+            } else if op + n + 1 > 32768 {
+                break
+            }
+            if n == 1 {
+                if op < 32768 {
+                    obuf[op] = piece[cur]
+                    op += 1
+                }
+            } else if n > 0 {
+                copy_span32(mut obuf, op, piece, cur, n)
+                op += n
+            }
+            if op < 32768 {
+                obuf[op] = delim_b
+                op += 1
+            }
+            cnt += 1
+            cur = k + 1
+        } else {
+            ff = cur
+            fl = n
+            cnt = 1
+            cur = k + 1
+        }
+    }
+    opos = op
+    at = cur
+    ffrom = ff
+    flen = fl
+    count = cnt
+    printed = pr
 }
 
 // ---------------------------------------------------------- formatting
@@ -232,20 +1309,6 @@ fn spaces(n: int) -> str {
 pub fn counted(n: int) -> str {
     let s = "{n}"
     "{spaces(7 - s.len)}{s} "
-}
-
-/// Append one output line, read from the window it lies in, to a
-/// region-local buffer.
-fn emit(mut buf: List[byte], prefix: str, line: List[byte], from: int, to: int, delim: int) {
-    for b in prefix.bytes() {
-        (mut buf).push(b)
-    }
-    var i = from
-    while i < to {
-        (mut buf).push(line[i])
-        i += 1
-    }
-    (mut buf).push(delim as byte)
 }
 
 // ---------------------------------------------------------- the options
@@ -558,12 +1621,184 @@ pub fn main(args: List[str]) -> int {
     status
 }
 
+/// Emit all output associated with closing an open group and opening a
+/// new one, or continuing a repeating/grouped run, in the general path.
+fn emit_open_general(
+    out: bore.Out,
+    mut obuf: List[byte],
+    mut opos: int,
+    mut dbuf: List[byte],
+    c: Conf,
+    have: bool,
+    old_count: int,
+    old_buf: List[byte],
+    old_from: int,
+    old_len: int,
+    new_buf: List[byte],
+    new_from: int,
+    new_len: int,
+    mut any: bool,
+    delim_b: byte,
+) -> () ! {io} {
+    if have && !c.all_repeated && c.group < 0 {
+        var show = c.first_rep
+        if old_count == 1 {
+            show = c.unique
+        }
+        if show {
+            emit_line(
+                out,
+                mut obuf,
+                mut opos,
+                mut dbuf,
+                c.count,
+                old_count,
+                old_buf,
+                old_from,
+                old_len,
+                delim_b,
+            )?
+        }
+    }
+    if c.group >= 0 {
+        emit_group_sep(out, mut obuf, mut opos, c.group, any, delim_b)?
+        any = true
+        emit_line(out, mut obuf, mut opos, mut dbuf, false, 0, new_buf, new_from, new_len, delim_b)?
+    }
+}
+
+/// Emit output for a line matching the open group in `-D` or `--group`.
+fn emit_same_general(
+    out: bore.Out,
+    mut obuf: List[byte],
+    mut opos: int,
+    mut dbuf: List[byte],
+    c: Conf,
+    count: int,
+    mut printed: int,
+    first_buf: List[byte],
+    first_from: int,
+    first_len: int,
+    cur_buf: List[byte],
+    cur_from: int,
+    cur_len: int,
+    delim_b: byte,
+) -> () ! {io} {
+    if c.all_repeated {
+        if count == 2 {
+            emit_rep_sep(out, mut obuf, mut opos, c.method, printed, delim_b)?
+            printed += 1
+            if c.first_rep {
+                emit_line(
+                    out,
+                    mut obuf,
+                    mut opos,
+                    mut dbuf,
+                    false,
+                    0,
+                    first_buf,
+                    first_from,
+                    first_len,
+                    delim_b,
+                )?
+            }
+        }
+        if c.later_rep {
+            emit_line(
+                out,
+                mut obuf,
+                mut opos,
+                mut dbuf,
+                false,
+                0,
+                cur_buf,
+                cur_from,
+                cur_len,
+                delim_b,
+            )?
+        }
+    } else if c.group >= 0 {
+        emit_line(out, mut obuf, mut opos, mut dbuf, false, 0, cur_buf, cur_from, cur_len, delim_b)?
+    }
+}
+
+/// Compare `old_buf` and `cur_buf` and emit the closed group or
+/// continuing repeating/grouped line. Answers whether `cur_buf` opens a
+/// new group (`true`) or joins the current group (`false`).
+fn step_general(
+    out: bore.Out,
+    mut obuf: List[byte],
+    mut opos: int,
+    mut dbuf: List[byte],
+    c: Conf,
+    simple_key: bool,
+    ftbl: List[byte],
+    have: bool,
+    mut count: int,
+    mut printed: int,
+    mut any: bool,
+    old_buf: List[byte],
+    old_from: int,
+    first_len: int,
+    fkey_off: int,
+    fkey_len: int,
+    cur_buf: List[byte],
+    from: int,
+    to: int,
+    delim_b: byte,
+) -> bool ! {io} {
+    let n = to - from
+    if have &&
+        same_keyed(old_buf, old_from, fkey_off, fkey_len, cur_buf, from, to, c, simple_key, ftbl) {
+        count += 1
+        if c.all_repeated || c.group >= 0 {
+            emit_same_general(
+                out,
+                mut obuf,
+                mut opos,
+                mut dbuf,
+                c,
+                count,
+                mut printed,
+                old_buf,
+                old_from,
+                first_len,
+                cur_buf,
+                from,
+                n,
+                delim_b,
+            )?
+        }
+        return false
+    }
+    emit_open_general(
+        out,
+        mut obuf,
+        mut opos,
+        mut dbuf,
+        c,
+        have,
+        count,
+        old_buf,
+        old_from,
+        first_len,
+        cur_buf,
+        from,
+        n,
+        mut any,
+        delim_b,
+    )?
+    true
+}
+
 /// Read every line and write what the switches ask for.
 ///
-/// Every scalar of the group state lives in this frame and is written
-/// straight from inside the blocks; nothing that allocates crosses one,
-/// which is why the separator and emission logic is spelled out here
-/// rather than handed to helpers taking `mut` parameters from outside.
+/// Streams 32 KiB chunks into a single reused 32 KiB output buffer.
+/// While the open group's first line still lies inside the current chunk
+/// (`in_piece == true`), tight zero-IO batch loops scan, compare, and
+/// emit lines directly from `piece` without copying into `first`; only
+/// the final open group at the end of each chunk is persisted into
+/// `first`.
 fn filter(out: bore.Out, src: bore.In, c: Conf) -> int {
     let keep = region()
     var first = List[byte]()
@@ -572,13 +1807,29 @@ fn filter(out: bore.Out, src: bore.In, c: Conf) -> int {
         first = List[byte]()
         pending = List[byte]()
     }
+    var obuf = make_outbuf()
+    var opos = 0
+    var dbuf = make_digits_buf()
+    let ftbl = make_fold_table()
+    let simple_key = c.skip_fields == 0 && c.skip_chars == 0 && c.check_chars < 0
+    let plain_batch = !c.all_repeated && c.group < 0
+    let rep_batch = c.all_repeated &&
+        simple_key &&
+        !c.ignore_case &&
+        c.method == 0 &&
+        c.first_rep &&
+        c.later_rep
+    let delim_b = c.delim as byte
     var first_len = 0
+    var fkey_off = 0
+    var fkey_len = 0
     var pending_len = 0
     var have = false
     var count = 0
     var printed = 0
     var any = false
     var failed = false
+    var wcode = 0
     var read_failed = false
     var stop = false
     while !stop {
@@ -591,139 +1842,287 @@ fn filter(out: bore.Out, src: bore.In, c: Conf) -> int {
                     List[byte]()
                 },
             }
-            if piece.len == 0 {
+            let plen = piece.len
+            if plen == 0 {
                 stop = true
             }
-            var buf = List[byte]()
+            var in_piece = false
+            var ffrom = 0
             var at = 0
-            var k = 0
-            while k < piece.len {
-                // Straight to the next delimiter: `bytes_find` (wolf
-                // 0.2.26) scans in the target's vector instructions.
-                let next = bytes_find(piece, c.delim as byte, k) else piece.len
-                k = next
-                if k < piece.len {
-                    // A line that straddled the boundary finishes in the
-                    // carry-over buffer; every other line is compared and
-                    // written where it lies, with no copy at all.
-                    var from = at
-                    var to = k
-                    let straddled = pending_len > 0
+            while at < plen && !stop {
+                if plen == 32768 && have && in_piece && pending_len == 0 {
+                    if plain_batch {
+                        if simple_key {
+                            if c.ignore_case {
+                                batch_simple_fold(
+                                    piece,
+                                    ftbl,
+                                    mut obuf,
+                                    mut opos,
+                                    mut at,
+                                    mut ffrom,
+                                    mut first_len,
+                                    mut count,
+                                    c.count,
+                                    c.unique,
+                                    c.first_rep,
+                                    delim_b,
+                                )
+                            } else {
+                                batch_simple_exact(
+                                    piece,
+                                    mut obuf,
+                                    mut opos,
+                                    mut at,
+                                    mut ffrom,
+                                    mut first_len,
+                                    mut count,
+                                    c.count,
+                                    c.unique,
+                                    c.first_rep,
+                                    delim_b,
+                                )
+                            }
+                            fkey_off = 0
+                            fkey_len = first_len
+                        } else {
+                            batch_keyed(
+                                piece,
+                                ftbl,
+                                mut obuf,
+                                mut opos,
+                                mut at,
+                                mut ffrom,
+                                mut first_len,
+                                mut fkey_off,
+                                mut fkey_len,
+                                mut count,
+                                c.skip_fields,
+                                c.skip_chars,
+                                c.check_chars,
+                                c.ignore_case,
+                                c.count,
+                                c.unique,
+                                c.first_rep,
+                                delim_b,
+                            )
+                        }
+                    } else if rep_batch {
+                        batch_all_rep(
+                            piece,
+                            mut obuf,
+                            mut opos,
+                            mut at,
+                            mut ffrom,
+                            mut first_len,
+                            mut count,
+                            mut printed,
+                            delim_b,
+                        )
+                        fkey_off = 0
+                        fkey_len = first_len
+                    }
+                    if opos == 32768 {
+                        bore.write_direct(out, obuf) else |_| {
+                            failed = true
+                            wcode = bore.host_code()
+                            stop = true
+                        }
+                        opos = 0
+                    }
+                    if stop || at >= plen {
+                        break
+                    }
+                }
+                let k = bytes_find(piece, delim_b, at) else -1
+                if k < 0 {
+                    break
+                }
+                var from = at
+                var to = k
+                let straddled = pending_len > 0
+                if straddled {
+                    in keep {
+                        var j = at
+                        while j < k {
+                            if pending_len < pending.len {
+                                pending[pending_len] = piece[j]
+                            } else {
+                                (mut pending).push(piece[j])
+                            }
+                            pending_len += 1
+                            j += 1
+                        }
+                    }
+                    from = 0
+                    to = pending_len
+                }
+                let n = to - from
+                var opens = false
+                if in_piece {
                     if straddled {
-                        in keep {
-                            var j = at
-                            while j < k {
-                                if pending_len < pending.len {
-                                    pending[pending_len] = piece[j]
-                                } else {
-                                    (mut pending).push(piece[j])
-                                }
-                                pending_len += 1
-                                j += 1
-                            }
+                        opens = step_general(
+                            out,
+                            mut obuf,
+                            mut opos,
+                            mut dbuf,
+                            c,
+                            simple_key,
+                            ftbl,
+                            have,
+                            mut count,
+                            mut printed,
+                            mut any,
+                            piece,
+                            ffrom,
+                            first_len,
+                            fkey_off,
+                            fkey_len,
+                            pending,
+                            from,
+                            to,
+                            delim_b,
+                        ) else |_| {
+                            failed = true
+                            wcode = bore.host_code()
+                            stop = true
+                            false
                         }
-                        from = 0
-                        to = pending_len
-                    }
-                    let n = to - from
-                    var opens = true
-                    if have {
-                        if straddled {
-                            if same(first, 0, first_len, pending, from, to, c) {
-                                opens = false
-                            }
-                        } else if same(first, 0, first_len, piece, from, to, c) {
-                            opens = false
+                    } else {
+                        opens = step_general(
+                            out,
+                            mut obuf,
+                            mut opos,
+                            mut dbuf,
+                            c,
+                            simple_key,
+                            ftbl,
+                            have,
+                            mut count,
+                            mut printed,
+                            mut any,
+                            piece,
+                            ffrom,
+                            first_len,
+                            fkey_off,
+                            fkey_len,
+                            piece,
+                            from,
+                            to,
+                            delim_b,
+                        ) else |_| {
+                            failed = true
+                            wcode = bore.host_code()
+                            stop = true
+                            false
                         }
                     }
-                    if !opens {
-                        count += 1
+                } else if straddled {
+                    opens = step_general(
+                        out,
+                        mut obuf,
+                        mut opos,
+                        mut dbuf,
+                        c,
+                        simple_key,
+                        ftbl,
+                        have,
+                        mut count,
+                        mut printed,
+                        mut any,
+                        first,
+                        0,
+                        first_len,
+                        fkey_off,
+                        fkey_len,
+                        pending,
+                        from,
+                        to,
+                        delim_b,
+                    ) else |_| {
+                        failed = true
+                        wcode = bore.host_code()
+                        stop = true
+                        false
                     }
-                    if opens {
-                        if have && !c.all_repeated && c.group < 0 {
-                            var show = c.first_rep
-                            if count == 1 {
-                                show = c.unique
-                            }
-                            if show {
-                                var prefix = ""
-                                if c.count {
-                                    prefix = counted(count)
-                                }
-                                emit(mut buf, prefix, first, 0, first_len, c.delim)
-                            }
-                        }
+                } else {
+                    opens = step_general(
+                        out,
+                        mut obuf,
+                        mut opos,
+                        mut dbuf,
+                        c,
+                        simple_key,
+                        ftbl,
+                        have,
+                        mut count,
+                        mut printed,
+                        mut any,
+                        first,
+                        0,
+                        first_len,
+                        fkey_off,
+                        fkey_len,
+                        piece,
+                        from,
+                        to,
+                        delim_b,
+                    ) else |_| {
+                        failed = true
+                        wcode = bore.host_code()
+                        stop = true
+                        false
+                    }
+                }
+                if !stop && opens {
+                    if straddled {
                         in keep {
                             var t = 0
                             while t < n {
-                                var v = 0 as byte
-                                if straddled {
-                                    v = pending[from + t]
-                                } else {
-                                    v = piece[from + t]
-                                }
                                 if t < first.len {
-                                    first[t] = v
+                                    first[t] = pending[from + t]
                                 } else {
-                                    (mut first).push(v)
+                                    (mut first).push(pending[from + t])
                                 }
                                 t += 1
                             }
                         }
+                        in_piece = false
+                        ffrom = 0
                         first_len = n
-                        have = true
-                        count = 1
-                        if c.group >= 0 {
-                            if !any && (c.group == 1 || c.group == 3) {
-                                (mut buf).push(c.delim as byte)
-                            }
-                            if any && (c.group == 2 || c.group == 3) {
-                                (mut buf).push(c.delim as byte)
-                            }
-                            if any && (c.group == 0 || c.group == 1) {
-                                (mut buf).push(c.delim as byte)
-                            }
-                            any = true
-                            emit(mut buf, "", first, 0, first_len, c.delim)
-                        }
-                    } else if c.all_repeated {
-                        if count == 2 {
-                            if printed == 0 && c.method == 1 {
-                                (mut buf).push(c.delim as byte)
-                            }
-                            if printed > 0 && (c.method == 1 || c.method == 2) {
-                                (mut buf).push(c.delim as byte)
-                            }
-                            printed += 1
-                            if c.first_rep {
-                                emit(mut buf, "", first, 0, first_len, c.delim)
-                            }
-                        }
-                        if c.later_rep {
-                            if straddled {
-                                emit(mut buf, "", pending, from, to, c.delim)
-                            } else {
-                                emit(mut buf, "", piece, from, to, c.delim)
-                            }
-                        }
-                    } else if c.group >= 0 {
-                        if straddled {
-                            emit(mut buf, "", pending, from, to, c.delim)
+                        if simple_key {
+                            fkey_off = 0
+                            fkey_len = n
                         } else {
-                            emit(mut buf, "", piece, from, to, c.delim)
+                            let ks = key_start(first, 0, n, c.skip_fields, c.skip_chars)
+                            fkey_off = ks
+                            fkey_len = key_end(ks, n, c.check_chars) - ks
+                        }
+                    } else {
+                        in_piece = true
+                        ffrom = from
+                        first_len = n
+                        if simple_key {
+                            fkey_off = 0
+                            fkey_len = n
+                        } else {
+                            let ks = key_start(piece, from, to, c.skip_fields, c.skip_chars)
+                            fkey_off = ks - from
+                            fkey_len = key_end(ks, to, c.check_chars) - ks
                         }
                     }
-                    if straddled {
-                        pending_len = 0
-                    }
-                    at = k + 1
+                    have = true
+                    count = 1
                 }
-                k += 1
+                if straddled {
+                    pending_len = 0
+                }
+                at = k + 1
             }
-            if at < piece.len {
+            if !stop && at < plen {
                 in keep {
                     var j = at
-                    while j < piece.len {
+                    while j < plen {
                         if pending_len < pending.len {
                             pending[pending_len] = piece[j]
                         } else {
@@ -734,104 +2133,143 @@ fn filter(out: bore.Out, src: bore.In, c: Conf) -> int {
                     }
                 }
             }
-            if buf.len > 0 {
-                bore.write_direct(out, buf) else |_| {
-                    failed = true
-                    stop = true
-                }
-            }
-        }
-    }
-    // A last line with no delimiter is still a line, and then the group
-    // that is still open has to be closed.
-    region tail {
-        var buf = List[byte]()
-        if pending_len > 0 {
-            var opens = true
-            if have && same(first, 0, first_len, pending, 0, pending_len, c) {
-                opens = false
-                count += 1
-            }
-            if opens {
-                if have && !c.all_repeated && c.group < 0 {
-                    var show = c.first_rep
-                    if count == 1 {
-                        show = c.unique
-                    }
-                    if show {
-                        var prefix = ""
-                        if c.count {
-                            prefix = counted(count)
-                        }
-                        emit(mut buf, prefix, first, 0, first_len, c.delim)
-                    }
-                }
+            // Persist only the single open group that survives past this chunk.
+            if !stop && in_piece {
                 in keep {
                     var t = 0
-                    while t < pending_len {
+                    while t < first_len {
                         if t < first.len {
-                            first[t] = pending[t]
+                            first[t] = piece[ffrom + t]
                         } else {
-                            (mut first).push(pending[t])
+                            (mut first).push(piece[ffrom + t])
                         }
                         t += 1
                     }
                 }
-                first_len = pending_len
-                have = true
-                count = 1
-                if c.group >= 0 {
-                    if !any && (c.group == 1 || c.group == 3) {
-                        (mut buf).push(c.delim as byte)
-                    }
-                    if any && (c.group == 2 || c.group == 3) {
-                        (mut buf).push(c.delim as byte)
-                    }
-                    if any && (c.group == 0 || c.group == 1) {
-                        (mut buf).push(c.delim as byte)
-                    }
-                    any = true
-                    emit(mut buf, "", first, 0, first_len, c.delim)
-                }
-            } else if c.all_repeated {
-                if count == 2 {
-                    if printed == 0 && c.method == 1 {
-                        (mut buf).push(c.delim as byte)
-                    }
-                    if printed > 0 && (c.method == 1 || c.method == 2) {
-                        (mut buf).push(c.delim as byte)
-                    }
-                    printed += 1
-                    if c.first_rep {
-                        emit(mut buf, "", first, 0, first_len, c.delim)
-                    }
-                }
-                if c.later_rep {
-                    emit(mut buf, "", pending, 0, pending_len, c.delim)
-                }
-            } else if c.group >= 0 {
-                emit(mut buf, "", pending, 0, pending_len, c.delim)
             }
         }
-        if have && !c.all_repeated && c.group < 0 {
+        if !stop && !failed && opos > 0 {
+            flush_buf(out, obuf, opos) else |_| {
+                failed = true
+                wcode = bore.host_code()
+                stop = true
+            }
+            opos = 0
+        }
+    }
+    // A last line with no delimiter is still a line, and then the group
+    // that is still open has to be closed.
+    if !failed && !read_failed {
+        if pending_len > 0 {
+            var opens = true
+            if have &&
+                same_keyed(
+                    first,
+                    0,
+                    fkey_off,
+                    fkey_len,
+                    pending,
+                    0,
+                    pending_len,
+                    c,
+                    simple_key,
+                    ftbl,
+                ) {
+                opens = false
+                count += 1
+            }
+            if opens {
+                emit_open_general(
+                    out,
+                    mut obuf,
+                    mut opos,
+                    mut dbuf,
+                    c,
+                    have,
+                    count,
+                    first,
+                    0,
+                    first_len,
+                    pending,
+                    0,
+                    pending_len,
+                    mut any,
+                    delim_b,
+                ) else |_| {
+                    failed = true
+                    wcode = bore.host_code()
+                }
+                if !failed {
+                    in keep {
+                        var t = 0
+                        while t < pending_len {
+                            if t < first.len {
+                                first[t] = pending[t]
+                            } else {
+                                (mut first).push(pending[t])
+                            }
+                            t += 1
+                        }
+                    }
+                    first_len = pending_len
+                    have = true
+                    count = 1
+                }
+            } else if c.all_repeated || c.group >= 0 {
+                emit_same_general(
+                    out,
+                    mut obuf,
+                    mut opos,
+                    mut dbuf,
+                    c,
+                    count,
+                    mut printed,
+                    first,
+                    0,
+                    first_len,
+                    pending,
+                    0,
+                    pending_len,
+                    delim_b,
+                ) else |_| {
+                    failed = true
+                    wcode = bore.host_code()
+                }
+            }
+        }
+        if !failed && have && !c.all_repeated && c.group < 0 {
             var show = c.first_rep
             if count == 1 {
                 show = c.unique
             }
             if show {
-                var prefix = ""
-                if c.count {
-                    prefix = counted(count)
+                emit_line(
+                    out,
+                    mut obuf,
+                    mut opos,
+                    mut dbuf,
+                    c.count,
+                    count,
+                    first,
+                    0,
+                    first_len,
+                    delim_b,
+                ) else |_| {
+                    failed = true
+                    wcode = bore.host_code()
                 }
-                emit(mut buf, prefix, first, 0, first_len, c.delim)
             }
         }
-        if c.group >= 0 && any && (c.group == 2 || c.group == 3) {
-            (mut buf).push(c.delim as byte)
-        }
-        if buf.len > 0 {
-            bore.write_direct(out, buf) else |_| {
+        if !failed && c.group >= 0 && any && (c.group == 2 || c.group == 3) {
+            obuf_push(out, mut obuf, mut opos, delim_b) else |_| {
                 failed = true
+                wcode = bore.host_code()
+            }
+        }
+        if !failed && opos > 0 {
+            flush_buf(out, obuf, opos) else |_| {
+                failed = true
+                wcode = bore.host_code()
             }
         }
     }
@@ -840,10 +2278,7 @@ fn filter(out: bore.Out, src: bore.In, c: Conf) -> int {
         return 1
     }
     if failed {
-        // Streaming through `bore.write_direct` cannot mark the writer
-        // as written to, so `bore.finish` would answer 0 here; the
-        // failure is reported once, in GNU's wording, instead.
-        bore.write_error(out, "uniq", "write error")
+        bore.write_error_code(out, "uniq", "write error", wcode)
         return 1
     }
     0
