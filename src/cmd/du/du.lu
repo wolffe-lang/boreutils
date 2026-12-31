@@ -15,6 +15,7 @@ struct Config {
     inodes: bool,
     links: bool,
     follow: int,
+    track_all: bool,
     separate: bool,
     onefs: bool,
     depth: int,
@@ -25,12 +26,17 @@ struct Config {
     nul: bool,
     time: int,
     style: str,
+    zone: bore.Zone,
     excludes: List[str],
 }
 
 struct State {
-    seen: Map[str, bool],
-    active: Map[str, bool],
+    seen_dev: List[int],
+    seen_ino: List[int],
+    seen_occ: List[byte],
+    seen_used: int,
+    active_dev: List[int],
+    active_ino: List[int],
     total: int,
     secs: int,
     nanos: int,
@@ -117,6 +123,7 @@ fn glob(pattern: str, text: str) -> bool {
 }
 
 fn excluded(path: str, c: Config) -> bool {
+    if c.excludes.len == 0 { return false }
     var base = path
     let slash = path.rfind("/") else -1
     if slash >= 0 { base = path[slash + 1..] }
@@ -149,7 +156,7 @@ fn take_block(mut c: Config, b: bore.BlockSize) {
 }
 
 fn time_text(c: Config, secs: int, nanos: int) -> str {
-    let civil = bore.civil_in(bore.zone(), secs)
+    let civil = bore.civil_in(c.zone, secs)
     let date = bore.date_text(civil)
     let clock = bore.time_text(civil)
     if c.style == "full-iso" { return bore.full_stamp(civil, nanos) }
@@ -198,23 +205,110 @@ fn emit(mut out: bore.Out, path: str, a: Amount, c: Config) {
     if c.threshold > 0 && a.size < c.threshold || c.threshold < 0 && a.size > -c.threshold {
         return
     }
-    var n = "{a.size}"
-    if !c.inodes {
-        if c.human != 0 {
-            n = bore.human(a.size, c.human == 2)
-        } else {
-            n = "{a.size / c.block + if a.size % c.block != 0 then 1 else 0}"
+    region fmt {
+        var n = "{a.size}"
+        if !c.inodes {
+            if c.human != 0 {
+                n = bore.human(a.size, c.human == 2)
+            } else {
+                n = "{a.size / c.block + if a.size % c.block != 0 then 1 else 0}"
+            }
         }
+        if c.human == 0 && !c.inodes { n += c.unit }
+        bore.put(mut out, "{n}\t") else |_| {}
+        if c.time >= 0 { bore.put(mut out, "{time_text(c, a.secs, a.nanos)}\t") else |_| {} }
+        bore.put(mut out, path) else |_| {}
+        bore.put_byte(mut out, if c.nul then 0 as byte else 10 as byte) else |_| {}
     }
-    if c.human == 0 && !c.inodes { n += c.unit }
-    bore.put(mut out, "{n}\t") else |_| {}
-    if c.time >= 0 { bore.put(mut out, "{time_text(c, a.secs, a.nanos)}\t") else |_| {} }
-    bore.put(mut out, path) else |_| {}
-    bore.put_byte(mut out, if c.nul then 0 as byte else 10 as byte) else |_| {}
 }
 
 fn newer(a: Amount, b: Amount) -> bool {
     a.secs > b.secs || a.secs == b.secs && a.nanos > b.nanos
+}
+
+fn is_active(s: State, dev: int, ino: int) -> bool {
+    var i = 0
+    while i < s.active_dev.len {
+        if s.active_dev[i] == dev && s.active_ino[i] == ino {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+fn pair_hash(dev: int, ino: int, mask: int) -> int {
+    let m1: wrapping[u64] = 11400714819323198485
+    let m2: wrapping[u64] = 14029467366897019727
+    let a = dev as wrapping[u64] * m1
+    let b = ino as wrapping[u64] * m2
+    let h = a ^ b
+    ((h ^ h >> 33) & mask as wrapping[u64]) as int
+}
+
+fn seen_grow(mut s: State, new_cap: int) {
+    region tmp {
+        var od = List[int]()
+        var oi = List[int]()
+        var k = 0
+        while k < s.seen_occ.len {
+            if s.seen_occ[k] as int != 0 {
+                (mut od).push(s.seen_dev[k])
+                (mut oi).push(s.seen_ino[k])
+            }
+            k += 1
+        }
+        (mut s.seen_dev).clear()
+        (mut s.seen_ino).clear()
+        (mut s.seen_occ).clear()
+        (mut s.seen_dev).reserve(new_cap)
+        (mut s.seen_ino).reserve(new_cap)
+        (mut s.seen_occ).reserve(new_cap)
+        var i = 0
+        while i < new_cap {
+            (mut s.seen_dev).push(0)
+            (mut s.seen_ino).push(0)
+            (mut s.seen_occ).push(0 as byte)
+            i += 1
+        }
+        let mask = new_cap - 1
+        var j = 0
+        while j < od.len {
+            let d = od[j]
+            let n = oi[j]
+            var slot = pair_hash(d, n, mask)
+            while s.seen_occ[slot] as int != 0 {
+                slot = slot + 1 & mask
+            }
+            s.seen_dev[slot] = d
+            s.seen_ino[slot] = n
+            s.seen_occ[slot] = 1 as byte
+            j += 1
+        }
+    }
+}
+
+/// Returns true if `(dev, ino)` was already seen; otherwise records it
+/// and returns false.
+fn seen_check_or_add(mut s: State, dev: int, ino: int) -> bool {
+    if s.seen_occ.len == 0 {
+        seen_grow(mut s, 256)
+    } else if (s.seen_used + 1) * 10 >= s.seen_occ.len * 7 {
+        seen_grow(mut s, s.seen_occ.len * 2)
+    }
+    let mask = s.seen_occ.len - 1
+    var slot = pair_hash(dev, ino, mask)
+    while s.seen_occ[slot] as int != 0 {
+        if s.seen_dev[slot] == dev && s.seen_ino[slot] == ino {
+            return true
+        }
+        slot = slot + 1 & mask
+    }
+    s.seen_dev[slot] = dev
+    s.seen_ino[slot] = ino
+    s.seen_occ[slot] = 1 as byte
+    s.seen_used += 1
+    false
 }
 
 fn walk(path: str, depth: int, device: int, c: Config, mut s: State, mut out: bore.Out) -> Amount {
@@ -226,11 +320,14 @@ fn walk(path: str, depth: int, device: int, c: Config, mut s: State, mut out: bo
         s.status = 1
         return answer
     }
-    let dir = bore.rec_kind(r) == bore.kind_dir()
+    let kind = bore.rec_kind(r)
+    let dev = bore.rec_dev(r)
+    let ino = bore.rec_ino(r)
+    let nlink = bore.rec_nlink(r)
+    let dir = kind == bore.kind_dir()
     answer.directory = dir
-    if c.onefs && depth > 0 && dir && bore.rec_dev(r) != device { return answer }
-    let key = "{bore.rec_dev(r)}:{bore.rec_ino(r)}"
-    if (s.active[key] else false) {
+    if c.onefs && depth > 0 && dir && dev != device { return answer }
+    if dir && is_active(s, dev, ino) {
         bore.warn(
             "du",
             "WARNING: Circular directory structure.\nThis almost certainly means that you have a corrupted file system.\nNOTIFY YOUR SYSTEM MANAGER.\nThe following directory is part of the cycle:\n  {bore.quote_always(path)}\n",
@@ -238,8 +335,11 @@ fn walk(path: str, depth: int, device: int, c: Config, mut s: State, mut out: bo
         s.status = 1
         return answer
     }
-    if !c.links && (s.seen[key] else false) { return answer }
-    s.seen[key] = true
+    if !c.links && (c.track_all || !dir && nlink > 1) {
+        if seen_check_or_add(mut s, dev, ino) {
+            return answer
+        }
+    }
     answer.size = if c.inodes {
         1
     } else if c.apparent {
@@ -256,24 +356,38 @@ fn walk(path: str, depth: int, device: int, c: Config, mut s: State, mut out: bo
         s.nanos = answer.nanos
     }
     if dir {
-        s.active[key] = true
-        let entries = fs_read_dir_entries(path) else |_| {
-            bore.warn("du", "cannot read directory {bore.quote_always(path)}: {bore.io_error()}")
-            s.status = 1
-            List[List[byte]]()
-        }
-        for raw in entries {
-            let name = str_from_utf8(raw[1..]) else |_| {
-                bore.warn("du", "unsupported non-UTF-8 path (wolf-lang#687)")
+        (mut s.active_dev).push(dev)
+        (mut s.active_ino).push(ino)
+        region dir_reg {
+            let entries = fs_read_dir_entries(path) else |_| {
+                bore.warn(
+                    "du",
+                    "cannot read directory {bore.quote_always(path)}: {bore.io_error()}",
+                )
                 s.status = 1
-                continue
+                List[List[byte]]()
             }
-            let child = if path.ends_with("/") then "{path}{name}" else "{path}/{name}"
-            let a = walk(child, depth + 1, bore.rec_dev(r), c, mut s, mut out)
-            if !c.separate || !a.directory { answer.size += a.size }
-            if newer(a, answer) { answer.secs = a.secs; answer.nanos = a.nanos }
+            let has_slash = path.ends_with("/")
+            for raw in entries {
+                region item_reg {
+                    var ok_name = true
+                    let name = str_from_utf8(raw[1..]) else |_| {
+                        bore.warn("du", "unsupported non-UTF-8 path (wolf-lang#687)")
+                        s.status = 1
+                        ok_name = false
+                        ""
+                    }
+                    if ok_name {
+                        let child = if has_slash then "{path}{name}" else "{path}/{name}"
+                        let a = walk(child, depth + 1, dev, c, mut s, mut out)
+                        if !c.separate || !a.directory { answer.size += a.size }
+                        if newer(a, answer) { answer.secs = a.secs; answer.nanos = a.nanos }
+                    }
+                }
+            }
         }
-        s.active[key] = false
+        let _ = (mut s.active_dev).pop() else 0
+        let _ = (mut s.active_ino).pop() else 0
     }
     if depth <= c.depth && (dir || c.all || depth == 0) { emit(mut out, path, answer, c) }
     answer
@@ -329,6 +443,7 @@ pub fn main(args: List[str]) -> int {
         inodes: false,
         links: false,
         follow: 0,
+        track_all: false,
         separate: false,
         onefs: false,
         depth: 2147483647,
@@ -339,6 +454,7 @@ pub fn main(args: List[str]) -> int {
         nul: false,
         time: -1,
         style: env_get("TIME_STYLE") else "long-iso",
+        zone: bore.utc(),
         excludes: List[str](),
     }
     // No variable set, or the first set one invalid, leaves the default:
@@ -455,9 +571,16 @@ pub fn main(args: List[str]) -> int {
         bore.warn("du", "unsupported --time-style directive or style {bore.quote_always(c.style)}")
         return 1
     }
+    if c.time >= 0 {
+        c.zone = bore.zone()
+    }
     var s = State {
-        seen: Map[str, bool](),
-        active: Map[str, bool](),
+        seen_dev: List[int](),
+        seen_ino: List[int](),
+        seen_occ: List[byte](),
+        seen_used: 0,
+        active_dev: List[int](),
+        active_ino: List[int](),
         total: 0,
         secs: -9223372036854775807,
         nanos: 0,
@@ -465,7 +588,12 @@ pub fn main(args: List[str]) -> int {
     }
     var paths = copy p.operands
     if paths.len == 0 { (mut paths).push(".") }
-    for path in paths { let _ = walk(path, 0, -1, c, mut s, mut out) }
+    c.track_all = paths.len > 1 || c.follow == 2
+    for path in paths {
+        region root_reg {
+            let _ = walk(path, 0, -1, c, mut s, mut out)
+        }
+    }
     if total {
         emit(
             mut out,
