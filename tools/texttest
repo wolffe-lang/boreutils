@@ -7,8 +7,11 @@ import os
 from pathlib import Path
 import resource
 import runpy
+import select
 import subprocess
 import tempfile
+import threading
+import time
 import unittest
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -464,6 +467,84 @@ class StreamAndRefusals(unittest.TestCase):
                     self.assertLessEqual(rss, limit, f'{label} peak RSS={rss} KiB > {limit} KiB')
 
 
+    def test_tr_work_and_edges(self):
+        import re
+        import shutil
+        tier = os.environ.get('BORE_TEXT_TIER', 'release')
+        exe = str(ROOT / 'target' / tier / 'tr')
+        # Squeeze and delete+squeeze across the 64 KiB chunk boundary.
+        cross = b'x' * 65534 + b'aaa' + b'b' * 10 + b'aa' + b'y' * 65530
+        p = subprocess.run([exe, '-s', 'a'], input=cross, capture_output=True, timeout=15)
+        self.assertEqual((p.returncode, p.stderr), (0, b''))
+        self.assertEqual(p.stdout, b'x' * 65534 + b'a' + b'b' * 10 + b'a' + b'y' * 65530)
+        # Translate + squeeze across 64 KiB boundary: 'a' and 'b' both map to 'z'.
+        cross_ts = b'0' * 65535 + b'abbaa' + b'1' * 65535
+        p = subprocess.run([exe, '-s', 'ab', 'z'], input=cross_ts, capture_output=True, timeout=15)
+        self.assertEqual((p.returncode, p.stderr), (0, b''))
+        self.assertEqual(p.stdout, b'0' * 65535 + b'z' + b'1' * 65535)
+        # Delete + squeeze across 64 KiB boundary: deleted 'd' between 'a's makes them adjacent.
+        cross_ds = b'0' * 65534 + b'a' + b'd' * 5 + b'a' + b'1' * 10
+        p = subprocess.run([exe, '-ds', 'd', 'a'], input=cross_ds, capture_output=True, timeout=15)
+        self.assertEqual((p.returncode, p.stderr), (0, b''))
+        self.assertEqual(p.stdout, b'0' * 65534 + b'a' + b'1' * 10)
+        # Complement + truncate + NUL bytes + identity.
+        p = subprocess.run([exe, '-d', '\\000'], input=b'a\x00b\x00c', capture_output=True, timeout=15)
+        self.assertEqual((p.returncode, p.stdout, p.stderr), (0, b'abc', b''))
+        p = subprocess.run([exe, '-ct', 'a', 'XY'], input=b'\x00\x01\x02a', capture_output=True, timeout=15)
+        self.assertEqual((p.returncode, p.stdout, p.stderr), (0, b'XY\x02a', b''))
+        p = subprocess.run([exe, '', ''], input=b'\x00abc\xff', capture_output=True, timeout=15)
+        self.assertEqual((p.returncode, p.stdout, p.stderr), (0, b'\x00abc\xff', b''))
+        # Empty output with closed stdout must not write (exit 0).
+        p = subprocess.run(
+            f'"{exe}" a b < /dev/null >&-',
+            shell=True, capture_output=True, timeout=15,
+        )
+        self.assertEqual((p.returncode, p.stderr), (0, b''))
+        p = subprocess.run(
+            f'printf "aaa" | "{exe}" -d a >&-',
+            shell=True, capture_output=True, timeout=15,
+        )
+        self.assertEqual((p.returncode, p.stderr), (0, b''))
+        # 1-byte-at-a-time pipe with squeeze.
+        r_fd, w_fd = os.pipe()
+        p = subprocess.Popen([exe, '-s', 'a-z', 'A-Z'], stdin=r_fd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        os.close(r_fd)
+        for b in b'aaabbbcc':
+            os.write(w_fd, bytes([b]))
+        os.close(w_fd)
+        out, err = p.communicate(timeout=15)
+        self.assertEqual((p.returncode, out, err), (0, b'ABC', b''))
+        # /dev/full write error.
+        if Path('/dev/full').exists():
+            with open('/dev/full', 'wb') as full:
+                p = subprocess.run([exe, 'a-z', 'A-Z'], input=b'hello\n', stdout=full, stderr=subprocess.PIPE, timeout=15)
+                self.assertEqual(p.returncode, 1)
+                self.assertIn(b'write error', p.stderr)
+        # Work-count gate on 1 MiB translate and delete.
+        if os.uname().sysname == 'Linux' and shutil.which('valgrind'):
+            with tempfile.TemporaryDirectory(prefix='bore-tr-work.') as td:
+                pdir = Path(td)
+                src = pdir / 'one_mib'
+                unit = b'the quick brown fox jumps over the lazy dog 0123456789\n'
+                src.write_bytes((unit * (1048576 // len(unit) + 1))[:1048576])
+                for label, args, limit in [
+                    ('tr a-z A-Z', ['a-z', 'A-Z'], 9000000),
+                    ('tr -d aeiou', ['-d', 'aeiou'], 12000000),
+                ]:
+                    cg = pdir / 'cg.out'
+                    with src.open('rb') as fp:
+                        p = subprocess.run(
+                            ['valgrind', '--tool=callgrind', f'--callgrind-out-file={cg}', exe] + args,
+                            stdin=fp, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=60,
+                        )
+                    self.assertEqual(p.returncode, 0, p.stderr)
+                    m = re.search(rb'I\s+refs:\s+([0-9,]+)', p.stderr)
+                    self.assertIsNotNone(m, p.stderr)
+                    ir = int(m.group(1).replace(b',', b''))
+                    self.assertLessEqual(ir, limit, f'{label} 1 MiB: Ir={ir} > {limit}')
+        else:
+            self.skipTest('callgrind instruction count requires Linux valgrind')
+
 
 class CpDestinationValidationTests(unittest.TestCase):
     """cp -r must run per-entry pre-action destination checks even in fresh directories."""
@@ -648,6 +729,124 @@ class CpDestinationValidationTests(unittest.TestCase):
             self.assertEqual(p.returncode, 1)
             self.assertIn(b'cannot overwrite directory', p.stderr)
             self.assertIn(b'cannot overwrite non-directory', p.stderr)
+
+
+
+class LiveOutputReadiness(unittest.TestCase):
+    """Streaming utilities must flush completed output before blocking on the next read."""
+
+    def _bin(self, tool):
+        override = os.environ.get('BORE_BIN_DIR')
+        if override:
+            return str(Path(override) / tool)
+        tier = os.environ.get('BORE_TEXT_TIER', 'release')
+        return str(ROOT / 'target' / tier / tool)
+
+    def _read_live(self, fd, want_len, timeout=2.0):
+        buf = bytearray()
+        deadline = time.monotonic() + timeout
+        while len(buf) < want_len:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                break
+            r, _, _ = select.select([fd], [], [], rem)
+            if not r:
+                break
+            chunk = os.read(fd, want_len - len(buf))
+            if not chunk:
+                break
+            buf.extend(chunk)
+        return bytes(buf)
+
+    def _drain_extra(self, fd, wait=0.12):
+        buf = bytearray()
+        deadline = time.monotonic() + wait
+        while True:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                break
+            r, _, _ = select.select([fd], [], [], rem)
+            if not r:
+                break
+            chunk = os.read(fd, 4096)
+            if not chunk:
+                break
+            buf.extend(chunk)
+        return bytes(buf)
+
+    def _run_live_steps(self, tool, args, steps, final_tail=b'', allow_early_exit=False):
+        env_c = dict(os.environ, LC_ALL='C')
+        p = subprocess.Popen(
+            [self._bin(tool)] + args,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=env_c,
+        )
+        observed = bytearray()
+        try:
+            for send_bytes, expect_prefix, check_no_extra in steps:
+                if send_bytes:
+                    os.write(p.stdin.fileno(), send_bytes)
+                if expect_prefix:
+                    got = self._read_live(p.stdout.fileno(), len(expect_prefix))
+                else:
+                    got = b''
+                # Prove the input writer stayed open while observing stdout.
+                self.assertFalse(p.stdin.closed, f'{tool} {args}: writer closed before observation')
+                if not allow_early_exit:
+                    self.assertIsNone(p.poll(), f'{tool} {args}: child exited before stdin EOF')
+                self.assertEqual(got, expect_prefix, f'{tool} {args}: live pre-EOF prefix mismatch')
+                observed.extend(got)
+                if check_no_extra:
+                    extra = self._drain_extra(p.stdout.fileno())
+                    self.assertFalse(p.stdin.closed)
+                    self.assertEqual(extra, b'', f'{tool} {args}: unexpected premature bytes {extra!r}')
+            p.stdin.close()
+            rem_out = p.stdout.read()
+            err = p.stderr.read()
+            rc = p.wait(timeout=5)
+        finally:
+            if not p.stdin.closed:
+                p.stdin.close()
+            p.stdout.close()
+            p.stderr.close()
+            if p.poll() is None:
+                p.kill()
+                p.wait(timeout=5)
+        self.assertEqual(rc, 0, f'{tool} {args}: rc={rc}, stderr={err!r}')
+        self.assertEqual(err, b'', f'{tool} {args}: unexpected stderr={err!r}')
+        self.assertEqual(rem_out, final_tail, f'{tool} {args}: post-EOF tail mismatch')
+        return bytes(observed) + rem_out
+
+    def test_tr_live_output(self):
+        self._run_live_steps(
+            'tr',
+            ['a-z', 'A-Z'],
+            [(b'abc\nX\ndef\n', b'ABC\nX\nDEF\n', False)],
+        )
+        # Squeeze state must persist across separate live writes.
+        self._run_live_steps(
+            'tr',
+            ['-s', 'a'],
+            [
+                (b'aaa', b'a', True),
+                (b'aab\n', b'b\n', True),
+            ],
+        )
+        self._run_live_steps(
+            'tr',
+            ['-s', 'a-z', 'A-Z'],
+            [
+                (b'aaa', b'A', True),
+                (b'aaB\n', b'B\n', True),
+            ],
+        )
+        self._run_live_steps(
+            'tr',
+            ['-d', 'a'],
+            [(b'abaca\n', b'bc\n', True)],
+        )
 
 
 # The existing CI entrypoint discovers the new utility witnesses as tests;
