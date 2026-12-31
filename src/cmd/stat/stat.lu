@@ -185,49 +185,58 @@ pub fn main(args: List[str]) -> int {
         cx.zone = bore.zone()
     }
     var status = 0
+    var stop = false
     for name in p.operands {
-        if name == "-" {
-            bore.warn(
-                "stat",
-                "'-': the record of standard input needs more than fs_fstat's three words (wolf-lang#536)",
-            )
-            status = 1
-            continue
+        if stop {
+            break
         }
-        var f = File { name: name, rec: List[int](), target: "", link: false }
-        if !load(mut f, follow) {
-            let verb = if cx.linux then "statx" else "stat"
-            bore.warn("stat", "cannot {verb} {bore.quote_always(name)}: {bore.io_error()}")
-            status = 1
-            continue
-        }
-        var bytes = List[byte]()
-        var bad = ""
-        if chosen {
-            bad = render(mut bytes, format, printf, f, cx)
-            if !printf && bad.len == 0 {
-                (mut bytes).push(10 as byte)
+        region one {
+            if name == "-" {
+                bore.warn(
+                    "stat",
+                    "'-': the record of standard input needs more than fs_fstat's three words (wolf-lang#536)",
+                )
+                status = 1
+            } else {
+                var f = File { name: "{name}", rec: List[int](), target: "", link: false }
+                if !load(mut f, follow) {
+                    let verb = if cx.linux then "statx" else "stat"
+                    bore.warn("stat", "cannot {verb} {bore.quote_always(name)}: {bore.io_error()}")
+                    status = 1
+                } else {
+                    var bytes = List[byte]()
+                    var bad = ""
+                    if chosen {
+                        bad = render(mut bytes, format, printf, f, cx)
+                        if !printf && bad.len == 0 {
+                            (mut bytes).push(10 as byte)
+                        }
+                    } else if terse {
+                        bad = render(mut bytes, terse_format(), false, f, cx)
+                        (mut bytes).push(10 as byte)
+                    } else {
+                        push_text(mut bytes, "  File: {f.name}")
+                        if f.link {
+                            push_text(mut bytes, " -> {f.target}")
+                        }
+                        (mut bytes).push(10 as byte)
+                        bad = render(mut bytes, default_format(f.rec), false, f, cx)
+                    }
+                    for b in bytes {
+                        bore.put_byte(mut out, b) else |_| {}
+                    }
+                    if bad.len > 0 {
+                        // GNU stops here, having written what came before.
+                        let _ = bore.finish(mut out, "stat", 1)
+                        bore.warn("stat", "{bore.quote(bad)}: invalid directive")
+                        stop = true
+                    }
+                }
             }
-        } else if terse {
-            bad = render(mut bytes, terse_format(), false, f, cx)
-            (mut bytes).push(10 as byte)
-        } else {
-            push_text(mut bytes, "  File: {f.name}")
-            if f.link {
-                push_text(mut bytes, " -> {f.target}")
-            }
-            (mut bytes).push(10 as byte)
-            bad = render(mut bytes, default_format(f.rec), false, f, cx)
         }
-        for b in bytes {
-            bore.put_byte(mut out, b) else |_| {}
-        }
-        if bad.len > 0 {
-            // GNU stops here, having written what came before.
-            let _ = bore.finish(mut out, "stat", 1)
-            bore.warn("stat", "{bore.quote(bad)}: invalid directive")
-            return 1
-        }
+    }
+    if stop {
+        return 1
     }
     bore.finish(mut out, "stat", status)
 }
