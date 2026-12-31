@@ -1575,6 +1575,34 @@ class LiveOutputReadiness(unittest.TestCase):
             final_tail=b'bb\n',
         )
 
+class HeadMinusZeroBehaviorTests(unittest.TestCase):
+    """head -n -0 on a pipe must preserve the entire input including trailing unterminated bytes."""
+
+    def _bin(self):
+        override = os.environ.get('BORE_BIN_DIR')
+        if override:
+            return str(Path(override) / 'head')
+        tier = os.environ.get('BORE_TEXT_TIER', 'release')
+        return str(ROOT / 'target' / tier / 'head')
+
+    def test_head_minus_zero_pipe_all_16_lengths(self):
+        exe = self._bin()
+        env_c = dict(os.environ, LC_ALL='C')
+        lengths = [
+            0,
+            8191, 8192, 8193,
+            16383, 16384, 16385,
+            32767, 32768, 32769,
+            65535, 65536, 65537,
+            131071, 131072, 131073,
+        ]
+        for n in lengths:
+            payload = b'word\n' + b'0' * n + b'\xff\x00end'
+            with self.subTest(n=n):
+                p = subprocess.run([exe, '-n', '-0'], input=payload, capture_output=True, env=env_c, timeout=15)
+                self.assertEqual((p.returncode, p.stderr), (0, b''))
+                self.assertEqual(p.stdout, payload, f'head -n -0 pipe dropped bytes at n={n}: got {len(p.stdout)} vs {len(payload)}')
+
 
 class PasteUnreadableInputTests(unittest.TestCase):
     """A standard input that cannot be read ends paste as it did before the block reads."""
