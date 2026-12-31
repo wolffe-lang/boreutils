@@ -956,9 +956,16 @@ disposition = "ignore"
 gnu = false
 ours = { status = "exit 0", stdout = "finished\n", stderr = "" }
 
+# Where the signal must end the command, it waits for that signal itself,
+# and says so if none comes.
 [[case]]
 name = "startup disposition: default HUP still forwards and ends by signal"
-args = ["0", "/bin/sh", "-c", ": > ready; sleep 0.5; echo finished"]
+args = ["0", "perl", "-e", '''
+open my $ready, ">", "ready" or die "helper: cannot say ready: $!\n";
+close $ready;
+for (1 .. 500) { select undef, undef, undef, 0.01 }
+die "helper: no signal came from timeout\n";
+''']
 send = { signal = "HUP", ready = true }
 disposition = "default"
 compare = ["status", "stdout", "stderr"]
@@ -966,7 +973,12 @@ expect = { status = "signal HUP", stdout = "", stderr = "" }
 
 [[case]]
 name = "startup disposition: default INT still forwards and ends by signal"
-args = ["--foreground", "0", "perl", "-e", 'open my $ready, ">", "ready" or die $!; close $ready; select undef, undef, undef, 0.5; print "finished\n"']
+args = ["--foreground", "0", "perl", "-e", '''
+open my $ready, ">", "ready" or die "helper: cannot say ready: $!\n";
+close $ready;
+for (1 .. 500) { select undef, undef, undef, 0.01 }
+die "helper: no signal came from timeout\n";
+''']
 send = { signal = "INT", ready = true }
 disposition = "default"
 compare = ["status", "stdout", "stderr"]
