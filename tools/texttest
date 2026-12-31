@@ -420,6 +420,50 @@ class StreamAndRefusals(unittest.TestCase):
             self.assertLessEqual(rss, 4000, f'printf %g 5000 decimals peak RSS={rss} KiB > 4000 KiB')
 
 
+    def test_ls_memory_and_edges(self):
+        import re
+        tier = os.environ.get('BORE_TEXT_TIER', 'release')
+        exe = str(ROOT / 'target' / tier / 'ls')
+        env_c = dict(os.environ, LC_ALL='C', TZ='UTC0')
+        with tempfile.TemporaryDirectory(prefix='bore-ls-mem.') as td:
+            pdir = Path(td)
+            sample = pdir / 'sample'
+            (sample / 'sub').mkdir(parents=True)
+            (sample / 'a.txt').write_bytes(b'hello')
+            (sample / '.hidden').write_bytes(b'h')
+            (sample / 'two words').write_bytes(b'1234567890')
+            (sample / 'sym').symlink_to('a.txt')
+            p = subprocess.run([exe, '-1a', str(sample)], capture_output=True, env=env_c, timeout=15)
+            self.assertEqual((p.returncode, p.stderr), (0, b''))
+            self.assertEqual(p.stdout.decode().splitlines(), ['.', '..', '.hidden', 'a.txt', 'sub', 'sym', 'two words'])
+            p = subprocess.run([exe, '-lF', str(sample)], capture_output=True, env=env_c, timeout=15)
+            self.assertEqual((p.returncode, p.stderr), (0, b''))
+            out = p.stdout.decode()
+            self.assertIn('sub/', out)
+            self.assertIn('sym -> a.txt', out)
+            p = subprocess.run([exe, '-1S', str(sample)], capture_output=True, env=env_c, timeout=15)
+            self.assertEqual((p.returncode, p.stderr), (0, b''))
+            names_s = p.stdout.decode().splitlines()
+            self.assertLess(names_s.index('two words'), names_s.index('a.txt'))
+            # Bounded RSS on a 10,000-file flat directory for both -l and -U.
+            if os.uname().sysname == 'Linux' and Path('/usr/bin/time').exists():
+                big = pdir / 'flat'
+                big.mkdir()
+                for i in range(10000):
+                    (big / f'f{i:05d}').write_bytes(b'')
+                for label, flags, limit in [
+                    ('ls -l 10k', ['-l', str(big)], 6500),
+                    ('ls -U 10k', ['-U', str(big)], 4800),
+                ]:
+                    p = subprocess.run(['/usr/bin/time', '-v', exe] + flags,
+                                       stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, env=env_c, timeout=30)
+                    self.assertEqual(p.returncode, 0, p.stderr)
+                    rm = re.search(rb'Maximum resident set size \(kbytes\):\s+([0-9]+)', p.stderr)
+                    self.assertIsNotNone(rm, p.stderr)
+                    rss = int(rm.group(1))
+                    self.assertLessEqual(rss, limit, f'{label} peak RSS={rss} KiB > {limit} KiB')
+
+
 
 class CpDestinationValidationTests(unittest.TestCase):
     """cp -r must run per-entry pre-action destination checks even in fresh directories."""
