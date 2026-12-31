@@ -21,7 +21,10 @@ pub struct Digest {
     hi: wrapping[u64],
     count: int,
     crc: int,
-    table: List[int],
+    table: List[wrapping[u32]],
+    crc_t01: List[wrapping[u32]],
+    crc_t2: List[wrapping[u32]],
+    crc_mat: List[wrapping[u32]],
 }
 
 /// Initialize a supported kind and digest length in bits; no failure rows.
@@ -41,7 +44,10 @@ pub fn digest_new(kind: int, bits: int) -> Digest {
         hi: 0,
         count: 0,
         crc: if kind == 1 then 4294967295 else 0,
-        table: List[int](),
+        table: List[wrapping[u32]](),
+        crc_t01: List[wrapping[u32]](),
+        crc_t2: List[wrapping[u32]](),
+        crc_mat: List[wrapping[u32]](),
     }
     var i = 0
     while i < 128 {
@@ -105,7 +111,9 @@ fn digest_block(mut d: Digest, last: bool) {
 /// Consume bytes without retaining them; state and pending data stay bounded.
 pub fn digest_feed(mut d: Digest, data: List[byte]) {
     if d.kind < 2 {
-        for b in data { checksum_byte(mut d, b as int) }
+        if data.len >= 4 && d.crc_t01.len != 4096 { crc_ensure_tables(mut d) }
+        if data.len >= 16384 && d.crc_mat.len != 32 { crc_ensure_wide(mut d) }
+        crc_feed(mut d, data)
         d.lo += data.len as wrapping[u64]
         return
     }

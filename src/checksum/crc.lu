@@ -3,22 +3,32 @@
 //! no normative vectors: empty=4294967295, "123456789"=930766865 are
 //! independently polynomial-derived regressions. crc32b uses the reflected
 //! Ethernet polynomial with initial/final all ones (check=cbf43926).
+//! Both CRCs exploit GF(2)[x] linearity: a 32-bit state advance is split
+//! into 11+11+10 bit lookups (20 KiB total, fitting in 32 KiB L1D), run
+//! across 8 x 2 KiB independent lanes (16 KiB blocks) and recombined via
+//! a precomputed 32x32 GF(2) zero-advance matrix. POSIX CRC byte-swaps
+//! its table entries so both polynomials share one little-endian loop.
 //! BSD sum rotates its 16-bit accumulator right before adding each byte;
 //! SysV folds the byte sum to 16 bits (GNU 9.11 manual, sum invocation).
 //! Unit tests cite these definitions. uutils (MIT) and toybox (0BSD) are
 //! design references only; no implementation source consulted.
 
-fn crc_table(reflected: bool) -> List[int] {
-    var xs = List[int]()
+fn bswap32(x: wrapping[u32]) -> wrapping[u32] {
+    (x & 0xff) << 24 | (x & 0xff00) << 8 | x >> 8 & 0xff00 | x >> 24
+}
+
+fn crc_table(reflected: bool) -> List[wrapping[u32]] {
+    var xs = List[wrapping[u32]]()
+    (mut xs).reserve(256)
     var i = 0
     while i < 256 {
-        var x = if reflected then i else i << 24
+        var x: wrapping[u32] = if reflected then i as wrapping[u32] else i as wrapping[u32] << 24
         var j = 0
         while j < 8 {
             if reflected {
                 x = x >> 1 ^ (if x & 1 != 0 then 0xedb88320 else 0)
             } else {
-                x = (x << 1 ^ (if x & 0x80000000 != 0 then 0x04c11db7 else 0)) & 0xffffffff
+                x = x << 1 ^ (if x & 0x80000000 != 0 then 0x04c11db7 else 0)
             }
             j += 1
         }
@@ -26,6 +36,254 @@ fn crc_table(reflected: bool) -> List[int] {
         i += 1
     }
     xs
+}
+
+fn gf2_mul(mat: List[wrapping[u32]], v_in: wrapping[u32]) -> wrapping[u32] {
+    var v = v_in
+    var acc: wrapping[u32] = 0
+    var i = 0
+    while v != 0 {
+        if v & 1 != 0 { acc = acc ^ mat[i] }
+        v = v >> 1
+        i += 1
+    }
+    acc
+}
+
+fn crc_step_le_byte(t_le: List[wrapping[u32]], c: wrapping[u32]) -> wrapping[u32] {
+    c >> 8 ^ t_le[(c & 255) as int]
+}
+
+fn crc_push_linear(mut dst: List[wrapping[u32]], basis: List[wrapping[u32]], off: int, nbits: int) {
+    let base = dst.len
+    (mut dst).push(0)
+    var b = 0
+    while b < nbits {
+        let v = basis[off + b]
+        let span = dst.len - base
+        var j = 0
+        while j < span {
+            (mut dst).push(dst[base + j] ^ v)
+            j += 1
+        }
+        b += 1
+    }
+}
+
+fn crc_ensure_tables(mut d: Digest) {
+    if d.crc_t01.len == 4096 && d.crc_t2.len == 1024 { return }
+    let reflected = d.kind == 1
+    var t_le = List[wrapping[u32]]()
+    (mut t_le).reserve(256)
+    var i = 0
+    while i < 256 {
+        let v = d.table[i]
+        (mut t_le).push(if reflected then v else bswap32(v))
+        i += 1
+    }
+    var basis = List[wrapping[u32]]()
+    (mut basis).reserve(32)
+    i = 0
+    while i < 32 {
+        var c: wrapping[u32] = 1 << i as wrapping[u32]
+        c = crc_step_le_byte(t_le, c)
+        c = crc_step_le_byte(t_le, c)
+        c = crc_step_le_byte(t_le, c)
+        c = crc_step_le_byte(t_le, c)
+        (mut basis).push(c)
+        i += 1
+    }
+    (mut d.crc_t01).reserve(4096)
+    crc_push_linear(mut d.crc_t01, basis, 0, 11)
+    crc_push_linear(mut d.crc_t01, basis, 11, 11)
+    (mut d.crc_t2).reserve(1024)
+    crc_push_linear(mut d.crc_t2, basis, 22, 10)
+}
+
+fn crc_ensure_wide(mut d: Digest) {
+    if d.crc_mat.len == 32 { return }
+    crc_ensure_tables(mut d)
+    let reflected = d.kind == 1
+    var t_le = List[wrapping[u32]]()
+    (mut t_le).reserve(256)
+    var i = 0
+    while i < 256 {
+        let v = d.table[i]
+        (mut t_le).push(if reflected then v else bswap32(v))
+        i += 1
+    }
+    // 1-zero-byte advance operator in the little-endian state domain,
+    // squared 11 times to yield the 2048-byte zero-advance matrix.
+    var mat = List[wrapping[u32]]()
+    (mut mat).reserve(32)
+    i = 0
+    while i < 32 {
+        let basis: wrapping[u32] = 1 << i as wrapping[u32]
+        (mut mat).push(crc_step_le_byte(t_le, basis))
+        i += 1
+    }
+    var sq = 0
+    while sq < 11 {
+        var next = List[wrapping[u32]]()
+        (mut next).reserve(32)
+        i = 0
+        while i < 32 {
+            (mut next).push(gf2_mul(mat, mat[i]))
+            i += 1
+        }
+        mat = next
+        sq += 1
+    }
+    (mut d.crc_mat).reserve(32)
+    i = 0
+    while i < 32 {
+        (mut d.crc_mat).push(mat[i])
+        i += 1
+    }
+}
+
+fn crc_feed(mut d: Digest, data: List[byte]) {
+    let total = data.len
+    if total == 0 { return }
+    var crc = d.crc as wrapping[u32]
+    var at = 0
+    if total >= 4 && d.crc_t01.len == 4096 && d.crc_t2.len == 1024 {
+        let reflected = d.kind == 1
+        if !reflected { crc = bswap32(crc) }
+        if total >= 16384 && d.crc_mat.len == 32 {
+            let super_limit = total - 16384
+            while at <= super_limit {
+                var c0 = crc
+                var c1: wrapping[u32] = 0
+                var c2: wrapping[u32] = 0
+                var c3: wrapping[u32] = 0
+                var c4: wrapping[u32] = 0
+                var c5: wrapping[u32] = 0
+                var c6: wrapping[u32] = 0
+                var c7: wrapping[u32] = 0
+                var j = at
+                let stop = at + 2044
+                while j <= stop {
+                    let x0 = c0 ^
+                        (
+                            data[j] as int as wrapping[u32] |
+                                data[j + 1] as int as wrapping[u32] << 8 |
+                                data[j + 2] as int as wrapping[u32] << 16 |
+                                data[j + 3] as int as wrapping[u32] << 24
+                        )
+                    c0 = d.crc_t01[(x0 & 2047) as int] ^
+                        d.crc_t01[2048 + (x0 >> 11 & 2047) as int] ^
+                        d.crc_t2[(x0 >> 22) as int]
+                    let x1 = c1 ^
+                        (
+                            data[j + 2048] as int as wrapping[u32] |
+                                data[j + 2049] as int as wrapping[u32] << 8 |
+                                data[j + 2050] as int as wrapping[u32] << 16 |
+                                data[j + 2051] as int as wrapping[u32] << 24
+                        )
+                    c1 = d.crc_t01[(x1 & 2047) as int] ^
+                        d.crc_t01[2048 + (x1 >> 11 & 2047) as int] ^
+                        d.crc_t2[(x1 >> 22) as int]
+                    let x2 = c2 ^
+                        (
+                            data[j + 4096] as int as wrapping[u32] |
+                                data[j + 4097] as int as wrapping[u32] << 8 |
+                                data[j + 4098] as int as wrapping[u32] << 16 |
+                                data[j + 4099] as int as wrapping[u32] << 24
+                        )
+                    c2 = d.crc_t01[(x2 & 2047) as int] ^
+                        d.crc_t01[2048 + (x2 >> 11 & 2047) as int] ^
+                        d.crc_t2[(x2 >> 22) as int]
+                    let x3 = c3 ^
+                        (
+                            data[j + 6144] as int as wrapping[u32] |
+                                data[j + 6145] as int as wrapping[u32] << 8 |
+                                data[j + 6146] as int as wrapping[u32] << 16 |
+                                data[j + 6147] as int as wrapping[u32] << 24
+                        )
+                    c3 = d.crc_t01[(x3 & 2047) as int] ^
+                        d.crc_t01[2048 + (x3 >> 11 & 2047) as int] ^
+                        d.crc_t2[(x3 >> 22) as int]
+                    let x4 = c4 ^
+                        (
+                            data[j + 8192] as int as wrapping[u32] |
+                                data[j + 8193] as int as wrapping[u32] << 8 |
+                                data[j + 8194] as int as wrapping[u32] << 16 |
+                                data[j + 8195] as int as wrapping[u32] << 24
+                        )
+                    c4 = d.crc_t01[(x4 & 2047) as int] ^
+                        d.crc_t01[2048 + (x4 >> 11 & 2047) as int] ^
+                        d.crc_t2[(x4 >> 22) as int]
+                    let x5 = c5 ^
+                        (
+                            data[j + 10240] as int as wrapping[u32] |
+                                data[j + 10241] as int as wrapping[u32] << 8 |
+                                data[j + 10242] as int as wrapping[u32] << 16 |
+                                data[j + 10243] as int as wrapping[u32] << 24
+                        )
+                    c5 = d.crc_t01[(x5 & 2047) as int] ^
+                        d.crc_t01[2048 + (x5 >> 11 & 2047) as int] ^
+                        d.crc_t2[(x5 >> 22) as int]
+                    let x6 = c6 ^
+                        (
+                            data[j + 12288] as int as wrapping[u32] |
+                                data[j + 12289] as int as wrapping[u32] << 8 |
+                                data[j + 12290] as int as wrapping[u32] << 16 |
+                                data[j + 12291] as int as wrapping[u32] << 24
+                        )
+                    c6 = d.crc_t01[(x6 & 2047) as int] ^
+                        d.crc_t01[2048 + (x6 >> 11 & 2047) as int] ^
+                        d.crc_t2[(x6 >> 22) as int]
+                    let x7 = c7 ^
+                        (
+                            data[j + 14336] as int as wrapping[u32] |
+                                data[j + 14337] as int as wrapping[u32] << 8 |
+                                data[j + 14338] as int as wrapping[u32] << 16 |
+                                data[j + 14339] as int as wrapping[u32] << 24
+                        )
+                    c7 = d.crc_t01[(x7 & 2047) as int] ^
+                        d.crc_t01[2048 + (x7 >> 11 & 2047) as int] ^
+                        d.crc_t2[(x7 >> 22) as int]
+                    j += 4
+                }
+                var comb = gf2_mul(d.crc_mat, c0) ^ c1
+                comb = gf2_mul(d.crc_mat, comb) ^ c2
+                comb = gf2_mul(d.crc_mat, comb) ^ c3
+                comb = gf2_mul(d.crc_mat, comb) ^ c4
+                comb = gf2_mul(d.crc_mat, comb) ^ c5
+                comb = gf2_mul(d.crc_mat, comb) ^ c6
+                crc = gf2_mul(d.crc_mat, comb) ^ c7
+                at += 16384
+            }
+        }
+        let limit = total - 4
+        while at <= limit {
+            let x = crc ^
+                (
+                    data[at] as int as wrapping[u32] |
+                        data[at + 1] as int as wrapping[u32] << 8 |
+                        data[at + 2] as int as wrapping[u32] << 16 |
+                        data[at + 3] as int as wrapping[u32] << 24
+                )
+            crc = d.crc_t01[(x & 2047) as int] ^
+                d.crc_t01[2048 + (x >> 11 & 2047) as int] ^
+                d.crc_t2[(x >> 22) as int]
+            at += 4
+        }
+        if !reflected { crc = bswap32(crc) }
+    }
+    if d.kind == 0 {
+        while at < total {
+            crc = crc << 8 ^ d.table[((crc >> 24) as int ^ data[at] as int) & 255]
+            at += 1
+        }
+    } else {
+        while at < total {
+            crc = crc >> 8 ^ d.table[((crc & 255) as int ^ data[at] as int) & 255]
+            at += 1
+        }
+    }
+    d.crc = crc as int
 }
 
 fn sysv_feed(mut d: Digest, data: List[byte]) {
@@ -66,9 +324,11 @@ fn bsd_feed(mut d: Digest, data: List[byte]) {
 
 fn checksum_byte(mut d: Digest, b: int) {
     if d.kind == 0 {
-        d.crc = (d.crc << 8 ^ d.table[(d.crc >> 24 ^ b) & 255]) & 0xffffffff
+        let crc = d.crc as wrapping[u32]
+        d.crc = (crc << 8 ^ d.table[((crc >> 24) as int ^ b) & 255]) as int
     } else if d.kind == 1 {
-        d.crc = d.crc >> 8 ^ d.table[(d.crc ^ b) & 255]
+        let crc = d.crc as wrapping[u32]
+        d.crc = (crc >> 8 ^ d.table[((crc & 255) as int ^ b) & 255]) as int
     } else if d.kind == 2 {
         d.crc = d.crc + b & 0xffffffff
     } else {
