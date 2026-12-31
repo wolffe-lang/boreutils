@@ -304,9 +304,10 @@ fn options() -> List[bore.Opt] {
     s
 }
 
-/// The bytes asked of the host per read (bu01's measured knee).
+/// The bytes asked of the host per read: 64 KiB stays in L2 cache and
+/// avoids per-chunk mmap churn on Linux while keeping RSS bounded.
 fn read_size() -> int {
-    262144
+    65536
 }
 
 /// `--follow`'s vocabulary, in GNU's order (its "Valid arguments" list
@@ -644,8 +645,74 @@ fn forward(out: bore.Out, src: bore.In, o: Opts) -> int {
     last_lines(out, src, o.count, o.delim)
 }
 
+/// Copy everything from `src`'s current cursor to EOF.
+///
+/// On a seekable input, uses `fs_copy_chunk` directly and rewinds to fall
+/// back to `read_chunk` + `write_direct` on any `io` error so the failing
+/// side and host errno are reported accurately.
+fn copy_rest(out: bore.Out, src: bore.In) -> int {
+    let start_pos = bore.position_of(src)
+    if start_pos >= 0 {
+        var copied = 0
+        var stop = false
+        var copy_failed = false
+        while !stop && !copy_failed {
+            let moved = fs_copy_chunk(src.fd, out.fd, 1048576) else |e| match e {
+                eof => {
+                    stop = true
+                    0
+                },
+                io => {
+                    copy_failed = true
+                    0
+                },
+            }
+            if moved == 0 {
+                if !copy_failed {
+                    stop = true
+                }
+            } else {
+                copied += moved
+            }
+        }
+        if !copy_failed {
+            return 0
+        }
+        bore.seek_to(src, start_pos + copied)
+    }
+    var why = 0
+    var stop = false
+    while !stop {
+        region pass {
+            let chunk = bore.read_chunk(src, read_size()) else |e| match e {
+                eof => {
+                    stop = true
+                    List[byte]()
+                },
+                io => {
+                    stop = true
+                    why = 1
+                    List[byte]()
+                },
+            }
+            if chunk.len == 0 {
+                stop = true
+            } else {
+                bore.write_direct(out, chunk) else |_| {
+                    stop = true
+                    why = 2
+                }
+            }
+        }
+    }
+    why
+}
+
 /// Everything after the first `skip` bytes.
 fn from_byte(out: bore.Out, src: bore.In, skip: int) -> int {
+    if skip <= 0 {
+        return copy_rest(out, src)
+    }
     var left = skip
     var why = 0
     var stop = false
@@ -682,12 +749,18 @@ fn from_byte(out: bore.Out, src: bore.In, skip: int) -> int {
                 }
             }
         }
+        if !stop && left == 0 {
+            return copy_rest(out, src)
+        }
     }
     why
 }
 
 /// Everything after the first `skip` delimiters.
 fn from_line(out: bore.Out, src: bore.In, skip: int, delim: byte) -> int {
+    if skip <= 0 {
+        return copy_rest(out, src)
+    }
     var left = skip
     var why = 0
     var stop = false
@@ -730,6 +803,9 @@ fn from_line(out: bore.Out, src: bore.In, skip: int, delim: byte) -> int {
                     }
                 }
             }
+        }
+        if !stop && left == 0 {
+            return copy_rest(out, src)
         }
     }
     why
