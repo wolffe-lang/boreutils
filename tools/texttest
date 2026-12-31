@@ -94,6 +94,68 @@ class StreamAndRefusals(unittest.TestCase):
                     decoded.seek(0)
                     self.assertEqual(decoded.read(),data)
 
+    def test_tee_work_and_edges(self):
+        import re
+        import shutil
+        tier = os.environ.get('BORE_TEXT_TIER', 'release')
+        exe = str(ROOT / 'target' / tier / 'tee')
+        env_c = dict(os.environ, LC_ALL='C')
+        with tempfile.TemporaryDirectory(prefix='bore-tee-work.') as td:
+            pdir = Path(td)
+            f1 = pdir / 'out1'
+            f2 = pdir / 'out2'
+            p = subprocess.run([exe, str(f1), str(f2)], input=b'hello\nworld\n',
+                               capture_output=True, env=env_c, timeout=15)
+            self.assertEqual((p.returncode, p.stdout, p.stderr), (0, b'hello\nworld\n', b''))
+            self.assertEqual(f1.read_bytes(), b'hello\nworld\n')
+            self.assertEqual(f2.read_bytes(), b'hello\nworld\n')
+            # Append mode.
+            p = subprocess.run([exe, '-a', str(f1)], input=b'more\n', capture_output=True, env=env_c, timeout=15)
+            self.assertEqual((p.returncode, p.stderr), (0, b''))
+            self.assertEqual(f1.read_bytes(), b'hello\nworld\nmore\n')
+            big4m = pdir / 'big4m'
+            big4m.write_bytes(b'01234567' * 524288)
+            # Write error on /dev/full stdout must still copy to f1 without --output-error=exit,
+            # and stop before writing to f2 with --output-error=exit.
+            if Path('/dev/full').exists():
+                f3 = pdir / 'out3'
+                with open(big4m, 'rb') as fin, open('/dev/full', 'wb') as full:
+                    p = subprocess.run([exe, str(f3)], stdin=fin, stdout=full, stderr=subprocess.PIPE, env=env_c, timeout=15)
+                self.assertEqual(p.returncode, 1)
+                self.assertIn(b'standard output', p.stderr)
+                self.assertEqual(f3.stat().st_size, 4194304)
+                f4 = pdir / 'out4'
+                with open(big4m, 'rb') as fin, open('/dev/full', 'wb') as full:
+                    p = subprocess.run([exe, '--output-error=exit', str(f4)], stdin=fin, stdout=full, stderr=subprocess.PIPE, env=env_c, timeout=15)
+                self.assertEqual(p.returncode, 1)
+                self.assertEqual(f4.stat().st_size, 0)
+            # No-file seekable tee must use fs_copy_chunk instead of user-space bulk reads,
+            # and file-copying tee must keep RSS bounded (no 256 KiB per-chunk mmap bloat).
+            if os.uname().sysname == 'Linux' and shutil.which('strace'):
+                with open(big4m, 'rb') as fin:
+                    p = subprocess.run(['strace', '-e', 'trace=read', exe], stdin=fin,
+                                       stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, env=env_c, timeout=15)
+                self.assertEqual(p.returncode, 0, p.stderr)
+                big_reads = [
+                    int(m.group(1))
+                    for m in re.finditer(rb'^read\(\d+,.*,\s*(\d+)\)\s*=\s*(\d+)', p.stderr, re.M)
+                    if int(m.group(2)) > 4096
+                ]
+                self.assertEqual(len(big_reads), 0, f'tee no-file: {len(big_reads)} bulk reads instead of fs_copy_chunk')
+            else:
+                self.skipTest('read syscall count requires Linux strace')
+            if os.uname().sysname == 'Linux' and Path('/usr/bin/time').exists():
+                fout = pdir / 'sink'
+                with open(big4m, 'rb') as fin:
+                    p = subprocess.run(['/usr/bin/time', '-v', exe, str(fout)], stdin=fin,
+                                       stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, env=env_c, timeout=15)
+                self.assertEqual(p.returncode, 0, p.stderr)
+                rm = re.search(rb'Maximum resident set size \(kbytes\):\s+([0-9]+)', p.stderr)
+                self.assertIsNotNone(rm, p.stderr)
+                rss = int(rm.group(1))
+                self.assertLessEqual(rss, 2400, f'tee 1-file peak RSS={rss} KiB > 2400 KiB')
+
+
 # The existing CI entrypoint discovers the new utility witnesses as tests;
 # neither CI configuration nor differential-harness semantics change.
 _splitters = runpy.run_path(str(ROOT / 'tools/splittertest'))
