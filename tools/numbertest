@@ -100,6 +100,143 @@ class NumberStreaming(unittest.TestCase):
             self.assertTrue(all(row.split()[1:] == [b'1'] * 4 for row in rows[:-1]))
             self.assertEqual(rows[-1], b'1000000\n')
 
+    def test_seq_fast_path_boundaries(self):
+        cases = [
+            (['1', '12'], '\n'.join(str(i) for i in range(1, 13)) + '\n'),
+            (['95', '105'], '\n'.join(str(i) for i in range(95, 106)) + '\n'),
+            (['995', '1005'], '\n'.join(str(i) for i in range(995, 1006)) + '\n'),
+            (['99995', '100005'], '\n'.join(str(i) for i in range(99995, 100006)) + '\n'),
+            (['999995', '1000005'], '\n'.join(str(i) for i in range(999995, 1000006)) + '\n'),
+            (['-5', '5'], '\n'.join(str(i) for i in range(-5, 6)) + '\n'),
+            (['12', '-1', '-3'], '\n'.join(str(i) for i in range(12, -4, -1)) + '\n'),
+            (['-10', '-3', '-22'], '\n'.join(str(i) for i in range(-10, -23, -3)) + '\n'),
+            (['-0', '1', '2'], '-0\n1\n2\n'),
+            (['-w', '1', '105'], '\n'.join(f'{i:03d}' for i in range(1, 106)) + '\n'),
+            (['-w', '-3', '12'], '\n'.join(f'-{-i:01d}' if i < 0 else f'{i:02d}' for i in range(-3, 13)) + '\n'),
+            (['-w', '998', '1002'], '\n'.join(f'{i:04d}' for i in range(998, 1003)) + '\n'),
+            (['-s', ',', '1', '105'], ','.join(str(i) for i in range(1, 106)) + '\n'),
+            (['-s', '', '1', '20'], ''.join(str(i) for i in range(1, 21)) + '\n'),
+            (['-s', '::', '98', '102'], '::'.join(str(i) for i in range(98, 103)) + '\n'),
+            (['0', '0.001', '0.025'], '\n'.join(f'{i / 1000:.3f}' for i in range(26)) + '\n'),
+            (['9.995', '0.001', '10.005'], '\n'.join(f'{i / 1000:.3f}' for i in range(9995, 10006)) + '\n'),
+            (['-w', '0', '0.05', '1'], '\n'.join(f'{i * 5 / 100:04.2f}' for i in range(21)) + '\n'),
+            (['-f', '%g', '999995', '1000005'],
+             '\n'.join(f'{i:g}' for i in range(999995, 1000006)) + '\n'),
+            (['-f', 'x=%g!', '1', '15'], '\n'.join(f'x={i:g}!' for i in range(1, 16)) + '\n'),
+            (['100000000000000000000', '100000000000000000005'],
+             '\n'.join(str(10**20 + i) for i in range(6)) + '\n'),
+            # 18-digit fast-path handoff into exact decimal renderer and signed/zero-padding edges.
+            (['999999999999999998', '1000000000000000002'],
+             '\n'.join(str(999999999999999998 + i) for i in range(5)) + '\n'),
+            (['-1000000000000000002', '-999999999999999998'],
+             '\n'.join(str(-1000000000000000002 + i) for i in range(5)) + '\n'),
+            (['-w', '-10', '10'],
+             '\n'.join(f'-{-i:02d}' if i < 0 else f'{i:03d}' for i in range(-10, 11)) + '\n'),
+            (['-w', '-1000', '-995'],
+             '\n'.join(f'-{-i:04d}' for i in range(-1000, -994)) + '\n'),
+            (['-w', '-3', '1', '0'], '-3\n-2\n-1\n00\n'),
+            (['-w', '-3', '1', '-0'], '-3\n-2\n-1\n00\n'),
+            (['-w', '-0', '1', '2'], '-0\n01\n02\n'),
+            (['-w', '0', '0.1', '30'],
+             '\n'.join(f'{i / 10:04.1f}' for i in range(301)) + '\n'),
+            (['-w', '1', '300'],
+             '\n'.join(f'{i:03d}' for i in range(1, 301)) + '\n'),
+            (['-f', '%g', '999990', '100', '1000100'], '999990\n1.00009e+06\n'),
+            (['-f', '%g', '999999', '100', '1000050'], '999999\n'),
+            (['1', '1', '3.5'], '1\n2\n3\n'),
+            (['0', '1', '0'], '0\n'),
+            (['5', '2'], ''),
+        ]
+        for args, want in cases:
+            with self.subTest(args=args):
+                p = subprocess.run([BIN / 'seq', *args], capture_output=True, timeout=10)
+                self.assertEqual((p.returncode, p.stdout, p.stderr), (0, want.encode(), b''))
+        # Early-closing pipe (finite and infinite handoffs, including 4e18 and %g)
+        # must end naturally by SIGPIPE with empty stderr.
+        import signal
+        inf_cases = [
+            (['1', '10000000'], [b'1\n', b'2\n', b'3\n', b'4\n', b'5\n']),
+            (['1', 'inf'], [b'1\n', b'2\n', b'3\n', b'4\n', b'5\n']),
+            (['999999999999999999', '999999999999999999', 'inf'],
+             [f'{999999999999999999 * k}\n'.encode() for k in range(1, 9)]),
+            (['-999999999999999999', '-999999999999999999', '-inf'],
+             [f'{-999999999999999999 * k}\n'.encode() for k in range(1, 9)]),
+            (['-f', '%g', '999995', 'inf'],
+             [b'999995\n', b'999996\n', b'999997\n', b'999998\n', b'999999\n',
+              b'1e+06\n', b'1e+06\n', b'1e+06\n']),
+            (['-f', '%g', '999990', '10', 'inf'],
+             [b'999990\n', b'1e+06\n', b'1.00001e+06\n', b'1.00002e+06\n']),
+        ]
+        for seq_args, want_lines in inf_cases:
+            with self.subTest(early_close=seq_args):
+                proc = subprocess.Popen([BIN / 'seq', *seq_args], stdout=subprocess.PIPE,
+                                        stderr=subprocess.PIPE)
+                try:
+                    lines = [proc.stdout.readline() for _ in range(len(want_lines))]
+                    proc.stdout.close()
+                    rc = proc.wait(timeout=10)
+                    err = proc.stderr.read()
+                    proc.stderr.close()
+                except subprocess.TimeoutExpired:
+                    proc.terminate()
+                    proc.wait(timeout=5)
+                    if proc.stderr and not proc.stderr.closed:
+                        proc.stderr.close()
+                    raise
+                finally:
+                    if proc.stdout and not proc.stdout.closed:
+                        proc.stdout.close()
+                    if proc.stderr and not proc.stderr.closed:
+                        proc.stderr.close()
+                self.assertEqual(lines, want_lines)
+                self.assertEqual(err, b'')
+                self.assertEqual(rc, -signal.SIGPIPE)
+        if Path('/dev/full').exists():
+            with open('/dev/full', 'wb') as full:
+                p = subprocess.run([BIN / 'seq', '1', '50000'], stdout=full,
+                                   stderr=subprocess.PIPE, timeout=10)
+                self.assertEqual(p.returncode, 1)
+                self.assertIn(b'write error', p.stderr)
+
+    def test_seq_work_count(self):
+        import re
+        import shutil
+        if os.uname().sysname != 'Linux' or not shutil.which('valgrind'):
+            self.skipTest('callgrind instruction count requires Linux valgrind')
+        # Count total instructions (Ir) on 10,000 values across the core seq
+        # forms. Per-value exact-decimal allocation and rendering takes ~14M Ir;
+        # an in-place ASCII stepper with a reused 64 KiB buffer stays well under
+        # 2.5M Ir on every fast-path form.
+        for args, limit in [
+            (['1', '10000'], 2500000),
+            (['-w', '1', '10000'], 2500000),
+            (['-s', ',', '1', '10000'], 2500000),
+            (['0', '0.001', '10'], 3000000),
+            (['-f', '%g', '1', '10000'], 2500000),
+        ]:
+            with self.subTest(args=args), tempfile.TemporaryDirectory(prefix='bore-seq-ir.') as td:
+                cg = Path(td) / 'cg.out'
+                p = subprocess.run(
+                    ['valgrind', '--tool=callgrind', f'--callgrind-out-file={cg}',
+                     str(BIN / 'seq'), *args],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=60,
+                )
+                self.assertEqual(p.returncode, 0, p.stderr)
+                m = re.search(rb'I\s+refs:\s+([0-9,]+)', p.stderr)
+                self.assertIsNotNone(m, p.stderr)
+                ir = int(m.group(1).replace(b',', b''))
+                self.assertLessEqual(ir, limit, f'seq {args}: Ir={ir} > {limit}')
+        if shutil.which('strace'):
+            p = subprocess.run(
+                ['strace', '-e', 'trace=write', str(BIN / 'seq'), '1', '200000'],
+                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=30,
+            )
+            self.assertEqual(p.returncode, 0)
+            writes = len(re.findall(rb'^write\(1,', p.stderr, re.M))
+            self.assertLessEqual(writes, 24, f'seq 1 200000: write(1) calls={writes} > 24')
+        else:
+            self.skipTest('write syscall count requires strace')
+
 
 class BasencRefusals(unittest.TestCase):
     def test_unrequested_base58_is_named(self):
