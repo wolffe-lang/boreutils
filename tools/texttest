@@ -690,6 +690,103 @@ class StreamAndRefusals(unittest.TestCase):
                 self.skipTest('callgrind instruction count requires Linux valgrind')
 
 
+    def test_cut_work_and_edges(self):
+        import re
+        import shutil
+        tier = os.environ.get('BORE_TEXT_TIER', 'release')
+        exe = str(ROOT / 'target' / tier / 'cut')
+        c_env = dict(os.environ, LC_ALL='C')
+        u_env = dict(os.environ, LC_ALL='C.UTF-8')
+        with tempfile.TemporaryDirectory(prefix='bore-cut-work.') as td:
+            pdir = Path(td)
+            # Chunk-boundary straddling at 32 KiB for -b, -f, -s, missing final newline.
+            prefix = b'ab cd\n' * 5460  # 32,760 bytes
+            data = prefix + b'0123456789abcdef\nno_delim_line\nxy zw'
+            f = pdir / 'straddle'
+            f.write_bytes(data)
+            p = subprocess.run([exe, '-b1-10', str(f)], env=c_env, capture_output=True, timeout=15)
+            self.assertEqual((p.returncode, p.stderr), (0, b''))
+            self.assertEqual(p.stdout, prefix + b'0123456789\nno_delim_l\nxy zw\n')
+            p = subprocess.run([exe, '-f1', '-d', ' ', str(f)], env=c_env, capture_output=True, timeout=15)
+            self.assertEqual((p.returncode, p.stderr), (0, b''))
+            self.assertEqual(p.stdout, b'ab\n' * 5460 + b'0123456789abcdef\nno_delim_line\nxy\n')
+            p = subprocess.run([exe, '-f1', '-s', '-d', ' ', str(f)], env=c_env, capture_output=True, timeout=15)
+            self.assertEqual((p.returncode, p.stderr), (0, b''))
+            self.assertEqual(p.stdout, b'ab\n' * 5460 + b'xy\n')
+            # Multi-field, --output-delimiter (including empty=NUL), --complement, -z.
+            p = subprocess.run(
+                [exe, '-f1,3', '-d', ':', '--output-delimiter='],
+                input=b'a:b:c:d\nplain\n', env=c_env, capture_output=True, timeout=15,
+            )
+            self.assertEqual((p.returncode, p.stdout, p.stderr), (0, b'a\x00c\nplain\n', b''))
+            p = subprocess.run(
+                [exe, '--complement', '-b2-3', '--output-delimiter=,'],
+                input=b'abcd\n', env=c_env, capture_output=True, timeout=15,
+            )
+            self.assertEqual((p.returncode, p.stdout, p.stderr), (0, b'a,d\n', b''))
+            p = subprocess.run(
+                [exe, '-z', '-b1-2'],
+                input=b'hello\x00world', env=c_env, capture_output=True, timeout=15,
+            )
+            self.assertEqual((p.returncode, p.stdout, p.stderr), (0, b'he\x00wo\x00', b''))
+            # UTF-8 -c, -n -b, and multibyte -d.
+            p = subprocess.run(
+                [exe, '-c1-3'], input='héllo\n'.encode('utf-8'),
+                env=u_env, capture_output=True, timeout=15,
+            )
+            self.assertEqual((p.returncode, p.stdout, p.stderr), (0, 'hél\n'.encode('utf-8'), b''))
+            p = subprocess.run(
+                [exe, '-n', '-b2-3'], input='世界\n'.encode('utf-8'),
+                env=u_env, capture_output=True, timeout=15,
+            )
+            self.assertEqual((p.returncode, p.stdout, p.stderr), (0, '世\n'.encode('utf-8'), b''))
+            p = subprocess.run(
+                [exe, '-d', '·', '-f2'], input='alpha·beta·gamma\n'.encode('utf-8'),
+                env=u_env, capture_output=True, timeout=15,
+            )
+            self.assertEqual((p.returncode, p.stdout, p.stderr), (0, b'beta\n', b''))
+            # Long line > 70 KiB.
+            long_f = pdir / 'long'
+            long_f.write_bytes(b'A' * 70000 + b' ' + b'B' * 10 + b'\n')
+            p = subprocess.run([exe, '-b1-5', str(long_f)], env=c_env, capture_output=True, timeout=15)
+            self.assertEqual((p.returncode, p.stdout, p.stderr), (0, b'AAAAA\n', b''))
+            p = subprocess.run([exe, '-f2', '-d', ' ', str(long_f)], env=c_env, capture_output=True, timeout=15)
+            self.assertEqual((p.returncode, p.stdout, p.stderr), (0, b'BBBBBBBBBB\n', b''))
+            # 1-byte pipe and /dev/full.
+            r_fd, w_fd = os.pipe()
+            p = subprocess.Popen([exe, '-f1', '-d', ','], stdin=r_fd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=c_env)
+            os.close(r_fd)
+            for b in b'one,two\nthree':
+                os.write(w_fd, bytes([b]))
+            os.close(w_fd)
+            out, err = p.communicate(timeout=15)
+            self.assertEqual((p.returncode, out, err), (0, b'one\nthree\n', b''))
+            if Path('/dev/full').exists():
+                with open('/dev/full', 'wb') as full:
+                    p = subprocess.run([exe, '-b1-5', str(f)], env=c_env, stdout=full, stderr=subprocess.PIPE, timeout=15)
+                    self.assertEqual(p.returncode, 1)
+                    self.assertIn(b'write error', p.stderr)
+            # Callgrind work-count gate on 1 MiB short lines.
+            if os.uname().sysname == 'Linux' and shutil.which('valgrind'):
+                short = pdir / 'short1m'
+                short.write_bytes(b'a b\n' * 262144)
+                for label, args, limit in [
+                    ('cut -b1-10', ['-b1-10', str(short)], 25000000),
+                    ('cut -f1 -d sp', ['-f1', '-d', ' ', str(short)], 30000000),
+                ]:
+                    cg = pdir / 'cg.out'
+                    p = subprocess.run(
+                        ['valgrind', '--tool=callgrind', f'--callgrind-out-file={cg}', exe] + args,
+                        env=c_env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=60,
+                    )
+                    self.assertEqual(p.returncode, 0, p.stderr)
+                    m = re.search(rb'I\s+refs:\s+([0-9,]+)', p.stderr)
+                    self.assertIsNotNone(m, p.stderr)
+                    ir = int(m.group(1).replace(b',', b''))
+                    self.assertLessEqual(ir, limit, f'{label} 1 MiB: Ir={ir} > {limit}')
+            else:
+                self.skipTest('callgrind instruction count requires Linux valgrind')
+
 
 class CpDestinationValidationTests(unittest.TestCase):
     """cp -r must run per-entry pre-action destination checks even in fresh directories."""
@@ -1011,6 +1108,27 @@ class LiveOutputReadiness(unittest.TestCase):
                 (b'\n\nab', b'     1\t\n     2\tab', True),
                 (b'c\n\n\n', b'c\n     3\t\n', True),
             ],
+        )
+
+    def test_cut_live_output(self):
+        self._run_live_steps(
+            'cut',
+            ['-b1-10'],
+            [(b'abc\nX\ndef\n', b'abc\nX\ndef\n', False)],
+        )
+        # Split record: hold unfinished line until newline arrives.
+        self._run_live_steps(
+            'cut',
+            ['-b1-3'],
+            [
+                (b'abcdef\npar', b'abc\n', True),
+                (b'tial\n', b'par\n', True),
+            ],
+        )
+        self._run_live_steps(
+            'cut',
+            ['-f1', '-d:'],
+            [(b'k1:v1\nk2:v2\n', b'k1\nk2\n', True)],
         )
 
 
