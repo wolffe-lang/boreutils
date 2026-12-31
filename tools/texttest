@@ -1020,6 +1020,76 @@ class StreamAndRefusals(unittest.TestCase):
             else:
                 self.skipTest('callgrind instruction count requires Linux valgrind')
 
+    def test_head_pipe_work_and_edges(self):
+        import re
+        import shutil
+        tier = os.environ.get('BORE_TEXT_TIER', 'release')
+        exe = str(ROOT / 'target' / tier / 'head')
+        # -n -0 / -c -0 pass-through, unterminated trailing line, shorter-than-K, -z.
+        p = subprocess.run([exe, '-n', '-0'], input=b'a\nb\nc', capture_output=True, timeout=15)
+        self.assertEqual((p.returncode, p.stdout, p.stderr), (0, b'a\nb\nc', b''))
+        p = subprocess.run([exe, '-c', '-0'], input=b'abc', capture_output=True, timeout=15)
+        self.assertEqual((p.returncode, p.stdout, p.stderr), (0, b'abc', b''))
+        p = subprocess.run([exe, '-n', '-1'], input=b'a\nb\nc', capture_output=True, timeout=15)
+        self.assertEqual((p.returncode, p.stdout, p.stderr), (0, b'a\nb\n', b''))
+        p = subprocess.run([exe, '-n', '-5'], input=b'a\nb\n', capture_output=True, timeout=15)
+        self.assertEqual((p.returncode, p.stdout, p.stderr), (0, b'', b''))
+        p = subprocess.run([exe, '-c', '-100'], input=b'short', capture_output=True, timeout=15)
+        self.assertEqual((p.returncode, p.stdout, p.stderr), (0, b'', b''))
+        p = subprocess.run([exe, '-z', '-n', '-1'], input=b'x\x00y\x00z\x00', capture_output=True, timeout=15)
+        self.assertEqual((p.returncode, p.stdout, p.stderr), (0, b'x\x00y\x00', b''))
+        # Multi-chunk pipe (> 150 KiB) with line straddling 64 KiB boundary, plus > 80 KiB single line.
+        big = b''.join(f'line-{i:06d}\n'.encode() for i in range(16000))
+        p = subprocess.run([exe, '-n', '-3'], input=big, capture_output=True, timeout=15)
+        self.assertEqual((p.returncode, p.stderr), (0, b''))
+        self.assertEqual(p.stdout, b''.join(f'line-{i:06d}\n'.encode() for i in range(15997)))
+        p = subprocess.run([exe, '-c', '-1024'], input=big, capture_output=True, timeout=15)
+        self.assertEqual((p.returncode, p.stderr), (0, b''))
+        self.assertEqual(p.stdout, big[:-1024])
+        long_data = b'A' * 80000 + b'\n' + b'B' * 80000 + b'\nlast\n'
+        p = subprocess.run([exe, '-n', '-1'], input=long_data, capture_output=True, timeout=15)
+        self.assertEqual((p.returncode, p.stderr), (0, b''))
+        self.assertEqual(p.stdout, b'A' * 80000 + b'\n' + b'B' * 80000 + b'\n')
+        # 1-byte-at-a-time pipe.
+        r_fd, w_fd = os.pipe()
+        p = subprocess.Popen([exe, '-n', '-1'], stdin=r_fd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        os.close(r_fd)
+        for ch in b'one\ntwo\nthree\n':
+            os.write(w_fd, bytes([ch]))
+        os.close(w_fd)
+        out, err = p.communicate(timeout=15)
+        self.assertEqual((p.returncode, out, err), (0, b'one\ntwo\n', b''))
+        # /dev/full write error on pipe.
+        if Path('/dev/full').exists():
+            for args in (['-n', '-1'], ['-c', '-1024']):
+                with open('/dev/full', 'wb') as full:
+                    p = subprocess.run([exe] + args, input=big, stdout=full, stderr=subprocess.PIPE, timeout=15)
+                    self.assertEqual(p.returncode, 1)
+                    self.assertIn(b'write error', p.stderr)
+        # Callgrind work-count gate on 2 MiB pipe.
+        if os.uname().sysname == 'Linux' and shutil.which('valgrind'):
+            with tempfile.TemporaryDirectory(prefix='bore-head-pipe.') as td:
+                pdir = Path(td)
+                unit = b'the quick brown fox jumps over the lazy dog 0123456789\n'
+                two_mib = (unit * (2097152 // len(unit) + 1))[:2097152]
+                for label, args, limit in [
+                    ('head -n -1 pipe', ['-n', '-1'], 9000000),
+                    ('head -c -1024 pipe', ['-c', '-1024'], 9000000),
+                ]:
+                    cg = pdir / 'cg.out'
+                    p = subprocess.run(
+                        ['valgrind', '--tool=callgrind', f'--callgrind-out-file={cg}', exe] + args,
+                        input=two_mib, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=60,
+                    )
+                    self.assertEqual(p.returncode, 0, p.stderr)
+                    m = re.search(rb'I\s+refs:\s+([0-9,]+)', p.stderr)
+                    self.assertIsNotNone(m, p.stderr)
+                    ir = int(m.group(1).replace(b',', b''))
+                    self.assertLessEqual(ir, limit, f'{label} 2 MiB: Ir={ir} > {limit}')
+        else:
+            self.skipTest('callgrind instruction count requires Linux valgrind')
+
+
 
 class CpDestinationValidationTests(unittest.TestCase):
     """cp -r must run per-entry pre-action destination checks even in fresh directories."""
@@ -1574,6 +1644,47 @@ class LiveOutputReadiness(unittest.TestCase):
             ],
             final_tail=b'bb\n',
         )
+
+    def test_head_live_output(self):
+        # Positive live control.
+        self._run_live_steps(
+            'head',
+            ['-n', '1'],
+            [(b'abc\nX\ndef\n', b'abc\n', False)],
+            allow_early_exit=True,
+        )
+        # Keep only the unresolved last line pending.
+        self._run_live_steps(
+            'head',
+            ['-n', '-1'],
+            [
+                (b'abc\nX\ndef\n', b'abc\nX\n', True),
+                (b'ghi\n', b'def\n', True),
+            ],
+            final_tail=b'',
+        )
+        # Split record across writes: hold incomplete lines until a second delimiter releases line 1.
+        self._run_live_steps(
+            'head',
+            ['-n', '-1'],
+            [
+                (b'ab', b'', True),
+                (b'c\nxy', b'', True),
+                (b'z\n', b'abc\n', True),
+            ],
+            final_tail=b'',
+        )
+        # Byte window `-c -N` must also flush bytes past the trailing window before blocking.
+        self._run_live_steps(
+            'head',
+            ['-c', '-4'],
+            [
+                (b'abcdef', b'ab', True),
+                (b'ghij', b'cdef', True),
+            ],
+            final_tail=b'',
+        )
+
 
 class HeadMinusZeroBehaviorTests(unittest.TestCase):
     """head -n -0 on a pipe must preserve the entire input including trailing unterminated bytes."""
