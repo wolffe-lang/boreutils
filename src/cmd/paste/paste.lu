@@ -150,9 +150,195 @@ fn options() -> List[bore.Opt] {
     s
 }
 
-/// The bytes asked of the host per read (bu01's measured knee).
+/// The bytes asked of the host per read: 16 KiB per reader keeps 4-file
+/// peak RSS at or below GNU's 2,176 KiB while staying hot in L1/L2 cache.
 fn read_size() -> int {
-    262144
+    16384
+}
+
+fn make_outbuf() -> List[byte] {
+    var b = List[byte]()
+    (mut b).reserve(65536)
+    var i = 0
+    while i < 65536 {
+        (mut b).push(0 as byte)
+        i += 1
+    }
+    b
+}
+
+fn flush_buf(out: bore.Out, obuf: List[byte], pos: int) -> () ! {io} {
+    if pos <= 0 {
+        return
+    }
+    if pos == obuf.len {
+        bore.write_direct(out, obuf)?
+        return
+    }
+    var failed = false
+    region tail {
+        bore.write_direct(out, obuf[0..pos]) else |_| {
+            failed = true
+        }
+    }
+    if failed {
+        return io
+    }
+}
+
+fn copy_span16(mut dst: List[byte], dp: int, src: List[byte], sp: int, n: int) {
+    if dst.len != 16384 {
+        return
+    }
+    if dp < 0 {
+        return
+    }
+    if sp < 0 {
+        return
+    }
+    if n <= 0 {
+        return
+    }
+    if dp + n > 16384 {
+        return
+    }
+    if sp + n > src.len {
+        return
+    }
+    var d = dp
+    var s = sp
+    let se = sp + n
+    if src.len == 16384 {
+        while s < se {
+            if s >= 16384 {
+                break
+            }
+            if d >= 16384 {
+                break
+            }
+            dst[d] = src[s]
+            d += 1
+            s += 1
+        }
+        return
+    }
+    while s < se {
+        if d >= 16384 {
+            break
+        }
+        dst[d] = src[s]
+        d += 1
+        s += 1
+    }
+}
+
+fn copy_span64(mut dst: List[byte], dp: int, src: List[byte], sp: int, n: int) {
+    if dst.len != 65536 {
+        return
+    }
+    if dp < 0 {
+        return
+    }
+    if sp < 0 {
+        return
+    }
+    if n <= 0 {
+        return
+    }
+    if dp + n > 65536 {
+        return
+    }
+    if sp + n > src.len {
+        return
+    }
+    var d = dp
+    var s = sp
+    let se = sp + n
+    if src.len == 65536 {
+        while s < se {
+            if s >= 65536 {
+                break
+            }
+            if d >= 65536 {
+                break
+            }
+            dst[d] = src[s]
+            d += 1
+            s += 1
+        }
+        return
+    }
+    if src.len == 16384 {
+        while s < se {
+            if s >= 16384 {
+                break
+            }
+            if d >= 65536 {
+                break
+            }
+            dst[d] = src[s]
+            d += 1
+            s += 1
+        }
+        return
+    }
+    while s < se {
+        if d >= 65536 {
+            break
+        }
+        dst[d] = src[s]
+        d += 1
+        s += 1
+    }
+}
+
+fn obuf_push(out: bore.Out, mut obuf: List[byte], mut opos: int, b: byte) -> () ! {io} {
+    if obuf.len != 65536 {
+        return
+    }
+    if opos < 0 {
+        return
+    }
+    if opos >= 65536 {
+        bore.write_direct(out, obuf)?
+        opos = 0
+    }
+    obuf[opos] = b
+    opos += 1
+    if opos == 65536 {
+        bore.write_direct(out, obuf)?
+        opos = 0
+    }
+}
+
+fn obuf_copy(
+    out: bore.Out,
+    mut obuf: List[byte],
+    mut opos: int,
+    src: List[byte],
+    sp: int,
+    n: int,
+) -> () ! {io} {
+    if obuf.len != 65536 {
+        return
+    }
+    var at = sp
+    var left = n
+    while left > 0 {
+        let avail = 65536 - opos
+        var take_n = left
+        if take_n > avail {
+            take_n = avail
+        }
+        copy_span64(mut obuf, opos, src, at, take_n)
+        opos += take_n
+        at += take_n
+        left -= take_n
+        if opos == 65536 {
+            bore.write_direct(out, obuf)?
+            opos = 0
+        }
+    }
 }
 
 // -------------------------------------------------------- the delimiters
@@ -299,11 +485,7 @@ fn refill(mut r: Reader) -> bool {
             got = chunk.len
         }
         if got > 0 {
-            var k = 0
-            while k < got {
-                r.chunk[k] = chunk[k]
-                k += 1
-            }
+            copy_span16(mut r.chunk, 0, chunk, 0, got)
         }
     }
     if got <= 0 {
@@ -342,16 +524,8 @@ fn next_line(mut r: Reader, mut f: Field, delim: byte, keeper: region) {
                 continue
             }
         }
-        var k = r.pos
-        var hit = -1
-        while k < r.len {
-            if r.chunk[k] == delim {
-                hit = k
-                k = r.len
-            } else {
-                k += 1
-            }
-        }
+        let raw_hit = bytes_find(r.chunk, delim, r.pos) else -1
+        let hit = if raw_hit >= 0 && raw_hit < r.len then raw_hit else -1
         let stop = if hit >= 0 then hit else r.len
         let n = stop - r.pos
         if n > 0 {
@@ -376,87 +550,806 @@ fn next_line(mut r: Reader, mut f: Field, delim: byte, keeper: region) {
 
 // ------------------------------------------------------------- the modes
 
+struct SerialStep {
+    at: int,
+    opos: int,
+    didx: int,
+}
+
+/// Replace `ld` with `d0` over `chunk[at0..end0]` into 64 KiB `obuf`, 4x unrolled
+/// with zero bounds checks for exact 16 KiB chunks.
+fn serial_replace_batch(
+    mut obuf: List[byte],
+    opos0: int,
+    chunk: List[byte],
+    at0: int,
+    end0: int,
+    ld: byte,
+    d0: byte,
+) -> SerialStep {
+    if obuf.len != 65536 {
+        return SerialStep { at: at0, opos: opos0, didx: 0 }
+    }
+    if opos0 < 0 {
+        return SerialStep { at: at0, opos: opos0, didx: 0 }
+    }
+    if at0 < 0 {
+        return SerialStep { at: at0, opos: opos0, didx: 0 }
+    }
+    if end0 > chunk.len {
+        return SerialStep { at: at0, opos: opos0, didx: 0 }
+    }
+    var at = at0
+    var op = opos0
+    if chunk.len == 16384 {
+        let end4 = end0 - 3
+        while at < end4 {
+            if at > 16380 {
+                break
+            }
+            if op > 65532 {
+                break
+            }
+            let b0 = chunk[at]
+            obuf[op] = if b0 == ld then d0 else b0
+            let b1 = chunk[at + 1]
+            obuf[op + 1] = if b1 == ld then d0 else b1
+            let b2 = chunk[at + 2]
+            obuf[op + 2] = if b2 == ld then d0 else b2
+            let b3 = chunk[at + 3]
+            obuf[op + 3] = if b3 == ld then d0 else b3
+            at += 4
+            op += 4
+        }
+        while at < end0 {
+            if at >= 16384 {
+                break
+            }
+            if op >= 65536 {
+                break
+            }
+            let b = chunk[at]
+            obuf[op] = if b == ld then d0 else b
+            at += 1
+            op += 1
+        }
+        return SerialStep { at: at, opos: op, didx: 0 }
+    }
+    while at < end0 {
+        if op >= 65536 {
+            break
+        }
+        let b = chunk[at]
+        obuf[op] = if b == ld then d0 else b
+        at += 1
+        op += 1
+    }
+    SerialStep { at: at, opos: op, didx: 0 }
+}
+
+/// Drop `ld` over `chunk[at0..end0]` into 64 KiB `obuf` (`-s -d '\0'`).
+fn serial_drop_batch(
+    mut obuf: List[byte],
+    opos0: int,
+    chunk: List[byte],
+    at0: int,
+    end0: int,
+    ld: byte,
+) -> SerialStep {
+    if obuf.len != 65536 {
+        return SerialStep { at: at0, opos: opos0, didx: 0 }
+    }
+    if opos0 < 0 {
+        return SerialStep { at: at0, opos: opos0, didx: 0 }
+    }
+    if at0 < 0 {
+        return SerialStep { at: at0, opos: opos0, didx: 0 }
+    }
+    if end0 > chunk.len {
+        return SerialStep { at: at0, opos: opos0, didx: 0 }
+    }
+    var at = at0
+    var op = opos0
+    if chunk.len == 16384 {
+        while at < end0 {
+            if at >= 16384 {
+                break
+            }
+            if op >= 65536 {
+                break
+            }
+            let b = chunk[at]
+            obuf[op] = b
+            if b != ld {
+                op += 1
+            }
+            at += 1
+        }
+        return SerialStep { at: at, opos: op, didx: 0 }
+    }
+    while at < end0 {
+        if op >= 65536 {
+            break
+        }
+        let b = chunk[at]
+        obuf[op] = b
+        if b != ld {
+            op += 1
+        }
+        at += 1
+    }
+    SerialStep { at: at, opos: op, didx: 0 }
+}
+
+/// Replace `ld` with cycling `delims` over `chunk[at0..end0]` into 64 KiB `obuf`.
+fn serial_cycle_batch(
+    mut obuf: List[byte],
+    opos0: int,
+    chunk: List[byte],
+    at0: int,
+    end0: int,
+    ld: byte,
+    delims: List[int],
+    didx0: int,
+) -> SerialStep {
+    if obuf.len != 65536 {
+        return SerialStep { at: at0, opos: opos0, didx: didx0 }
+    }
+    if opos0 < 0 {
+        return SerialStep { at: at0, opos: opos0, didx: didx0 }
+    }
+    if at0 < 0 {
+        return SerialStep { at: at0, opos: opos0, didx: didx0 }
+    }
+    if end0 > chunk.len {
+        return SerialStep { at: at0, opos: opos0, didx: didx0 }
+    }
+    let dlen = delims.len
+    if dlen <= 0 {
+        return SerialStep { at: at0, opos: opos0, didx: didx0 }
+    }
+    var at = at0
+    var op = opos0
+    var didx = didx0
+    if chunk.len == 16384 {
+        while at < end0 {
+            if at >= 16384 {
+                break
+            }
+            if op >= 65536 {
+                break
+            }
+            let b = chunk[at]
+            if b != ld {
+                obuf[op] = b
+                op += 1
+            } else {
+                let d = delims[didx]
+                didx += 1
+                if didx == dlen {
+                    didx = 0
+                }
+                if d >= 0 {
+                    obuf[op] = d as byte
+                    op += 1
+                }
+            }
+            at += 1
+        }
+        return SerialStep { at: at, opos: op, didx: didx }
+    }
+    while at < end0 {
+        if op >= 65536 {
+            break
+        }
+        let b = chunk[at]
+        if b != ld {
+            obuf[op] = b
+            op += 1
+        } else {
+            let d = delims[didx]
+            didx += 1
+            if didx == dlen {
+                didx = 0
+            }
+            if d >= 0 {
+                obuf[op] = d as byte
+                op += 1
+            }
+        }
+        at += 1
+    }
+    SerialStep { at: at, opos: op, didx: didx }
+}
+
+/// Find the last index of `ld` in `chunk`, or -1 if absent.
+fn last_delim_in(chunk: List[byte], ld: byte) -> int {
+    var i = chunk.len - 1
+    while i >= 0 {
+        if chunk[i] == ld {
+            return i
+        }
+        i -= 1
+    }
+    -1
+}
+
 /// `-s`: one file at a time, its lines joined by the cycling list.
+///
+/// Streams 16 KiB chunks into a reused 64 KiB output buffer matching
+/// `bore.Sink`'s 64 KiB flush policy: complete lines up through the last
+/// `line_delim` in each chunk are processed in place, while any trailing
+/// unterminated fragment stays pending until the next `line_delim` or EOF.
 fn serial(mut out: bore.Out, paths: List[str], o: Opts) -> int {
     let keeper = region()
-    var sink = bore.sink(keeper)
+    var pending = List[byte]()
+    in keeper {
+        pending = List[byte]()
+    }
+    var obuf = make_outbuf()
+    var opos = 0
     var status = 0
     var wfail = false
+    var wcode = 0
+    let dlen = o.delims.len
+    let single_d = dlen == 1
+    let d0_val = o.delims[0]
+    let d0_byte = if d0_val >= 0 then d0_val as byte else 0 as byte
     for path in paths {
-        var r = open_reader(path, keeper)
-        if r.failed {
-            status = 1
-            continue
+        let src = bore.open_input(path) else |e| match e {
+            not_found => {
+                bore.input_error("paste", path, bore.no_such_file())
+                status = 1
+                continue
+            },
+            denied => {
+                bore.input_error("paste", path, bore.permission_denied())
+                status = 1
+                continue
+            },
+            is_dir => {
+                bore.input_error("paste", path, bore.directory_reason())
+                status = 1
+                continue
+            },
+            io => {
+                bore.input_error("paste", path, bore.io_error())
+                status = 1
+                continue
+            },
         }
-        var f = Field { bytes: List[byte](), len: 0, present: false }
-        var n = 0
-        var going = true
-        while going {
-            next_line(mut r, mut f, o.line_delim, keeper)
-            if !f.present {
-                going = false
-            } else {
-                if n > 0 {
-                    put_delim(mut sink, o.delims, n - 1, out) else |_| {
-                        wfail = true
-                        going = false
+        var pending_len = 0
+        var pending_delim = false
+        var didx = 0
+        var rfail = false
+        var stop = false
+        while !stop && !wfail {
+            region pass {
+                let chunk = bore.read_chunk(src, read_size()) else |e| match e {
+                    eof => {
+                        stop = true
+                        List[byte]()
+                    },
+                    io => {
+                        stop = true
+                        rfail = true
+                        List[byte]()
+                    },
+                }
+                let clen = chunk.len
+                if clen == 0 {
+                    stop = true
+                } else {
+                    let last_ld = last_delim_in(chunk, o.line_delim)
+                    if last_ld < 0 {
+                        in keeper {
+                            var j = 0
+                            while j < clen {
+                                if pending_len < pending.len {
+                                    pending[pending_len] = chunk[j]
+                                } else {
+                                    (mut pending).push(chunk[j])
+                                }
+                                pending_len += 1
+                                j += 1
+                            }
+                        }
+                    } else {
+                        if pending_delim {
+                            let dv = o.delims[didx]
+                            didx += 1
+                            if didx == dlen {
+                                didx = 0
+                            }
+                            if dv >= 0 {
+                                obuf_push(out, mut obuf, mut opos, dv as byte) else |_| {
+                                    wfail = true
+                                    wcode = bore.host_code()
+                                    stop = true
+                                }
+                            }
+                            pending_delim = false
+                        }
+                        if !wfail && pending_len > 0 {
+                            obuf_copy(out, mut obuf, mut opos, pending, 0, pending_len) else |_| {
+                                wfail = true
+                                wcode = bore.host_code()
+                                stop = true
+                            }
+                            pending_len = 0
+                        }
+                        var at = 0
+                        while at < last_ld && !wfail {
+                            var st = SerialStep { at: at, opos: opos, didx: didx }
+                            if single_d {
+                                if d0_val >= 0 {
+                                    st = serial_replace_batch(
+                                        mut obuf,
+                                        opos,
+                                        chunk,
+                                        at,
+                                        last_ld,
+                                        o.line_delim,
+                                        d0_byte,
+                                    )
+                                } else {
+                                    st = serial_drop_batch(
+                                        mut obuf,
+                                        opos,
+                                        chunk,
+                                        at,
+                                        last_ld,
+                                        o.line_delim,
+                                    )
+                                }
+                            } else {
+                                st = serial_cycle_batch(
+                                    mut obuf,
+                                    opos,
+                                    chunk,
+                                    at,
+                                    last_ld,
+                                    o.line_delim,
+                                    o.delims,
+                                    didx,
+                                )
+                            }
+                            at = st.at
+                            opos = st.opos
+                            if !single_d {
+                                didx = st.didx
+                            }
+                            if opos == 65536 {
+                                bore.write_direct(out, obuf) else |_| {
+                                    wfail = true
+                                    wcode = bore.host_code()
+                                    stop = true
+                                }
+                                opos = 0
+                            }
+                        }
+                        if !wfail {
+                            pending_delim = true
+                            if last_ld + 1 < clen {
+                                in keeper {
+                                    var j = last_ld + 1
+                                    while j < clen {
+                                        if pending_len < pending.len {
+                                            pending[pending_len] = chunk[j]
+                                        } else {
+                                            (mut pending).push(chunk[j])
+                                        }
+                                        pending_len += 1
+                                        j += 1
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
-                put_field(mut sink, f, out) else |_| {
-                    wfail = true
-                    going = false
+            }
+        }
+        if !wfail && pending_len > 0 {
+            if pending_delim {
+                let dv = o.delims[didx]
+                if dv >= 0 {
+                    obuf_push(out, mut obuf, mut opos, dv as byte) else |_| {
+                        wfail = true
+                        wcode = bore.host_code()
+                    }
                 }
-                n += 1
+            }
+            if !wfail {
+                obuf_copy(out, mut obuf, mut opos, pending, 0, pending_len) else |_| {
+                    wfail = true
+                    wcode = bore.host_code()
+                }
             }
         }
         // Measured: a file with NO lines still ends a record, so
-        // `paste -s empty` writes one bare delimiter. The count is not
-        // what decides it; having opened the file is.
+        // `paste -s empty` writes one bare delimiter.
         if !wfail {
-            bore.sink_push(mut sink, o.line_delim, out) else |_| {
+            obuf_push(out, mut obuf, mut opos, o.line_delim) else |_| {
                 wfail = true
+                wcode = bore.host_code()
             }
         }
-        if r.failed {
+        if rfail {
             bore.input_error("paste", path, bore.io_error())
             status = 1
         }
-        bore.close_input(r.src)
+        bore.close_input(src)
         if wfail {
-            bore.write_error(out, "paste", "write error")
+            bore.write_error_code(out, "paste", "write error", wcode)
             return 1
         }
     }
-    bore.sink_done(mut sink, out) else |_| {
-        wfail = true
+    if !wfail && opos > 0 {
+        flush_buf(out, obuf, opos) else |_| {
+            wfail = true
+            wcode = bore.host_code()
+        }
     }
     if wfail {
-        bore.write_error(out, "paste", "write error")
+        bore.write_error_code(out, "paste", "write error", wcode)
         return 1
     }
     bore.finish(mut out, "paste", status)
 }
 
+/// 1-file parallel mode: bulk-copy completed lines through a reused 64 KiB
+/// output buffer matching `bore.Sink`'s flush policy, holding any trailing
+/// unterminated line fragment until its delimiter or EOF.
+fn parallel_one(mut out: bore.Out, path: str, ld: byte) -> int {
+    let src = bore.open_input(path) else |e| match e {
+        not_found => {
+            bore.input_error("paste", path, bore.no_such_file())
+            return 1
+        },
+        denied => {
+            bore.input_error("paste", path, bore.permission_denied())
+            return 1
+        },
+        is_dir => {
+            bore.input_error("paste", path, bore.directory_reason())
+            return 1
+        },
+        io => {
+            bore.input_error("paste", path, bore.io_error())
+            return 1
+        },
+    }
+    let keeper = region()
+    var pending = List[byte]()
+    in keeper {
+        pending = List[byte]()
+    }
+    var pending_len = 0
+    var obuf = make_outbuf()
+    var opos = 0
+    var wfail = false
+    var wcode = 0
+    var rfail = false
+    var stop = false
+    while !stop {
+        region pass {
+            let chunk = bore.read_chunk(src, 65536) else |e| match e {
+                eof => {
+                    stop = true
+                    List[byte]()
+                },
+                io => {
+                    stop = true
+                    rfail = true
+                    List[byte]()
+                },
+            }
+            let clen = chunk.len
+            if clen == 0 {
+                stop = true
+            } else {
+                let last_ld = last_delim_in(chunk, ld)
+                if last_ld < 0 {
+                    in keeper {
+                        var j = 0
+                        while j < clen {
+                            if pending_len < pending.len {
+                                pending[pending_len] = chunk[j]
+                            } else {
+                                (mut pending).push(chunk[j])
+                            }
+                            pending_len += 1
+                            j += 1
+                        }
+                    }
+                } else {
+                    if pending_len > 0 {
+                        obuf_copy(out, mut obuf, mut opos, pending, 0, pending_len) else |_| {
+                            wfail = true
+                            wcode = bore.host_code()
+                            stop = true
+                        }
+                        pending_len = 0
+                    }
+                    if !wfail {
+                        obuf_copy(out, mut obuf, mut opos, chunk, 0, last_ld + 1) else |_| {
+                            wfail = true
+                            wcode = bore.host_code()
+                            stop = true
+                        }
+                    }
+                    if !wfail && last_ld + 1 < clen {
+                        in keeper {
+                            var j = last_ld + 1
+                            while j < clen {
+                                if pending_len < pending.len {
+                                    pending[pending_len] = chunk[j]
+                                } else {
+                                    (mut pending).push(chunk[j])
+                                }
+                                pending_len += 1
+                                j += 1
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    bore.close_input(src)
+    if !wfail && pending_len > 0 {
+        obuf_copy(out, mut obuf, mut opos, pending, 0, pending_len) else |_| {
+            wfail = true
+            wcode = bore.host_code()
+        }
+        if !wfail {
+            obuf_push(out, mut obuf, mut opos, ld) else |_| {
+                wfail = true
+                wcode = bore.host_code()
+            }
+        }
+    }
+    if !wfail && opos > 0 {
+        flush_buf(out, obuf, opos) else |_| {
+            wfail = true
+            wcode = bore.host_code()
+        }
+    }
+    if wfail {
+        bore.write_error_code(out, "paste", "write error", wcode)
+        return 1
+    }
+    let status = if rfail then 1 else 0
+    bore.finish(mut out, "paste", status)
+}
+
+struct TwoStep {
+    p0: int,
+    p1: int,
+    opos: int,
+    /// 0: output buffer full, 1: a line reached chunk end (refill/straddle), 2: both done.
+    state: int,
+}
+
+/// Zero-call batch loop for pasting two distinct readers directly from
+/// their 16 KiB chunks into a reused 64 KiB `obuf`.
+fn paste_two_batch(
+    mut obuf: List[byte],
+    opos0: int,
+    c0: List[byte],
+    p0_in: int,
+    len0: int,
+    c1: List[byte],
+    p1_in: int,
+    len1: int,
+    delim_b: byte,
+    has_delim: bool,
+    ld: byte,
+) -> TwoStep {
+    if obuf.len != 65536 {
+        return TwoStep { p0: p0_in, p1: p1_in, opos: opos0, state: 1 }
+    }
+    if c0.len != 16384 {
+        return TwoStep { p0: p0_in, p1: p1_in, opos: opos0, state: 1 }
+    }
+    if c1.len != 16384 {
+        return TwoStep { p0: p0_in, p1: p1_in, opos: opos0, state: 1 }
+    }
+    if opos0 < 0 {
+        return TwoStep { p0: p0_in, p1: p1_in, opos: opos0, state: 1 }
+    }
+    if p0_in < 0 {
+        return TwoStep { p0: p0_in, p1: p1_in, opos: opos0, state: 1 }
+    }
+    if p1_in < 0 {
+        return TwoStep { p0: p0_in, p1: p1_in, opos: opos0, state: 1 }
+    }
+    if len0 > 16384 {
+        return TwoStep { p0: p0_in, p1: p1_in, opos: opos0, state: 1 }
+    }
+    if len1 > 16384 {
+        return TwoStep { p0: p0_in, p1: p1_in, opos: opos0, state: 1 }
+    }
+    var p0 = p0_in
+    var p1 = p1_in
+    var op = opos0
+    while p0 < len0 {
+        if p1 >= len1 {
+            return TwoStep { p0: p0, p1: p1, opos: op, state: 1 }
+        }
+        if op >= 65536 {
+            return TwoStep { p0: p0, p1: p1, opos: op, state: 0 }
+        }
+        let s0 = p0
+        let s1 = p1
+        let sop = op
+        var hit0 = false
+        while p0 < len0 {
+            if p0 >= 16384 {
+                break
+            }
+            if op >= 65536 {
+                return TwoStep { p0: s0, p1: s1, opos: sop, state: 0 }
+            }
+            let b = c0[p0]
+            p0 += 1
+            if b == ld {
+                hit0 = true
+                break
+            }
+            obuf[op] = b
+            op += 1
+        }
+        if !hit0 {
+            return TwoStep { p0: s0, p1: s1, opos: sop, state: 1 }
+        }
+        if has_delim {
+            if op >= 65536 {
+                return TwoStep { p0: s0, p1: s1, opos: sop, state: 0 }
+            }
+            obuf[op] = delim_b
+            op += 1
+        }
+        var hit1 = false
+        while p1 < len1 {
+            if p1 >= 16384 {
+                break
+            }
+            if op >= 65536 {
+                return TwoStep { p0: s0, p1: s1, opos: sop, state: 0 }
+            }
+            let b = c1[p1]
+            p1 += 1
+            if b == ld {
+                hit1 = true
+                break
+            }
+            obuf[op] = b
+            op += 1
+        }
+        if !hit1 {
+            return TwoStep { p0: s0, p1: s1, opos: sop, state: 1 }
+        }
+        if op >= 65536 {
+            return TwoStep { p0: s0, p1: s1, opos: sop, state: 0 }
+        }
+        obuf[op] = ld
+        op += 1
+    }
+    TwoStep { p0: p0, p1: p1, opos: op, state: 1 }
+}
+
+/// Zero-call batch loop for `paste - -` (two operands sharing one stream).
+fn paste_pair_same_batch(
+    mut obuf: List[byte],
+    opos0: int,
+    c0: List[byte],
+    p0_in: int,
+    len0: int,
+    delim_b: byte,
+    has_delim: bool,
+    ld: byte,
+) -> TwoStep {
+    if obuf.len != 65536 {
+        return TwoStep { p0: p0_in, p1: 0, opos: opos0, state: 1 }
+    }
+    if c0.len != 16384 {
+        return TwoStep { p0: p0_in, p1: 0, opos: opos0, state: 1 }
+    }
+    if opos0 < 0 {
+        return TwoStep { p0: p0_in, p1: 0, opos: opos0, state: 1 }
+    }
+    if p0_in < 0 {
+        return TwoStep { p0: p0_in, p1: 0, opos: opos0, state: 1 }
+    }
+    if len0 > 16384 {
+        return TwoStep { p0: p0_in, p1: 0, opos: opos0, state: 1 }
+    }
+    var p = p0_in
+    var op = opos0
+    while p < len0 {
+        if op >= 65536 {
+            return TwoStep { p0: p, p1: 0, opos: op, state: 0 }
+        }
+        let s0 = p
+        let sop = op
+        var hit0 = false
+        while p < len0 {
+            if p >= 16384 {
+                break
+            }
+            if op >= 65536 {
+                return TwoStep { p0: s0, p1: 0, opos: sop, state: 0 }
+            }
+            let b = c0[p]
+            p += 1
+            if b == ld {
+                hit0 = true
+                break
+            }
+            obuf[op] = b
+            op += 1
+        }
+        if !hit0 {
+            return TwoStep { p0: s0, p1: 0, opos: sop, state: 1 }
+        }
+        if has_delim {
+            if op >= 65536 {
+                return TwoStep { p0: s0, p1: 0, opos: sop, state: 0 }
+            }
+            obuf[op] = delim_b
+            op += 1
+        }
+        var hit1 = false
+        while p < len0 {
+            if p >= 16384 {
+                break
+            }
+            if op >= 65536 {
+                return TwoStep { p0: s0, p1: 0, opos: sop, state: 0 }
+            }
+            let b = c0[p]
+            p += 1
+            if b == ld {
+                hit1 = true
+                break
+            }
+            obuf[op] = b
+            op += 1
+        }
+        if !hit1 {
+            return TwoStep { p0: s0, p1: 0, opos: sop, state: 1 }
+        }
+        if op >= 65536 {
+            return TwoStep { p0: s0, p1: 0, opos: sop, state: 0 }
+        }
+        obuf[op] = ld
+        op += 1
+    }
+    TwoStep { p0: p, p1: 0, opos: op, state: 1 }
+}
+
 /// The default: one record of corresponding lines at a time.
 fn parallel(mut out: bore.Out, paths: List[str], o: Opts) -> int {
+    if paths.len == 1 {
+        return parallel_one(mut out, paths[0], o.line_delim)
+    }
     let keeper = region()
-    var sink = bore.sink(keeper)
+    var obuf = make_outbuf()
+    var opos = 0
     var readers = List[Reader]()
     var slot = List[int]()
     var fields = List[Field]()
     var status = 0
     var stdin_at = -1
+    var all_distinct = true
     // Measured: an operand that cannot be opened ENDS the run, with the
     // diagnostic and status 1 and NOTHING on standard output — even
-    // when the operands before it opened. `paste A nope B` writes no
-    // record at all and names only `nope`, so the opens happen up
-    // front and the first failure is the last thing that happens.
+    // when the operands before it opened.
     for path in paths {
         if path == "-" && stdin_at >= 0 {
-            // Every `-` shares ONE standard input, as GNU's single
-            // stream does: the second one continues where the first
-            // stopped.
             (mut slot).push(stdin_at)
+            all_distinct = false
         } else {
             let r = open_reader(path, keeper)
             if r.failed {
@@ -474,41 +1367,322 @@ fn parallel(mut out: bore.Out, paths: List[str], o: Opts) -> int {
         (mut fields).push(Field { bytes: List[byte](), len: 0, present: false })
     }
     var wfail = false
-    var going = true
-    while going {
-        var any = false
+    var wcode = 0
+    let nops = slot.len
+    if nops == 2 {
+        let d0_val = o.delims[0]
+        let has_delim = d0_val >= 0
+        let delim_b = if has_delim then d0_val as byte else 0 as byte
+        var going = true
+        if slot[0] != slot[1] {
+            while going {
+                if !readers[0].ended && !readers[1].ended {
+                    if readers[0].pos >= readers[0].len {
+                        let _ = refill(mut readers[0])
+                    }
+                    if readers[1].pos >= readers[1].len {
+                        let _ = refill(mut readers[1])
+                    }
+                    if !readers[0].ended && !readers[1].ended {
+                        let st = paste_two_batch(
+                            mut obuf,
+                            opos,
+                            readers[0].chunk,
+                            readers[0].pos,
+                            readers[0].len,
+                            readers[1].chunk,
+                            readers[1].pos,
+                            readers[1].len,
+                            delim_b,
+                            has_delim,
+                            o.line_delim,
+                        )
+                        readers[0].pos = st.p0
+                        readers[1].pos = st.p1
+                        opos = st.opos
+                        if st.state == 0 && opos == 65536 {
+                            bore.write_direct(out, obuf) else |_| {
+                                wfail = true
+                                wcode = bore.host_code()
+                                going = false
+                            }
+                            opos = 0
+                            continue
+                        }
+                    }
+                }
+                // Boundary / straddling / tail record.
+                next_line(mut readers[0], mut fields[0], o.line_delim, keeper)
+                next_line(mut readers[1], mut fields[1], o.line_delim, keeper)
+                if !fields[0].present && !fields[1].present {
+                    going = false
+                } else {
+                    if fields[0].len > 0 {
+                        obuf_copy(
+                            out,
+                            mut obuf,
+                            mut opos,
+                            fields[0].bytes,
+                            0,
+                            fields[0].len,
+                        ) else |_| {
+                            wfail = true
+                            wcode = bore.host_code()
+                            going = false
+                        }
+                    }
+                    if going && has_delim {
+                        obuf_push(out, mut obuf, mut opos, delim_b) else |_| {
+                            wfail = true
+                            wcode = bore.host_code()
+                            going = false
+                        }
+                    }
+                    if going && fields[1].len > 0 {
+                        obuf_copy(
+                            out,
+                            mut obuf,
+                            mut opos,
+                            fields[1].bytes,
+                            0,
+                            fields[1].len,
+                        ) else |_| {
+                            wfail = true
+                            wcode = bore.host_code()
+                            going = false
+                        }
+                    }
+                    if going {
+                        obuf_push(out, mut obuf, mut opos, o.line_delim) else |_| {
+                            wfail = true
+                            wcode = bore.host_code()
+                            going = false
+                        }
+                    }
+                }
+            }
+        } else {
+            // `paste - -`: two operands sharing reader 0.
+            while going {
+                if !readers[0].ended {
+                    if readers[0].pos >= readers[0].len {
+                        let _ = refill(mut readers[0])
+                    }
+                    if !readers[0].ended {
+                        let st = paste_pair_same_batch(
+                            mut obuf,
+                            opos,
+                            readers[0].chunk,
+                            readers[0].pos,
+                            readers[0].len,
+                            delim_b,
+                            has_delim,
+                            o.line_delim,
+                        )
+                        readers[0].pos = st.p0
+                        opos = st.opos
+                        if st.state == 0 && opos == 65536 {
+                            bore.write_direct(out, obuf) else |_| {
+                                wfail = true
+                                wcode = bore.host_code()
+                                going = false
+                            }
+                            opos = 0
+                            continue
+                        }
+                    }
+                }
+                next_line(mut readers[0], mut fields[0], o.line_delim, keeper)
+                next_line(mut readers[0], mut fields[1], o.line_delim, keeper)
+                if !fields[0].present && !fields[1].present {
+                    going = false
+                } else {
+                    if fields[0].len > 0 {
+                        obuf_copy(
+                            out,
+                            mut obuf,
+                            mut opos,
+                            fields[0].bytes,
+                            0,
+                            fields[0].len,
+                        ) else |_| {
+                            wfail = true
+                            wcode = bore.host_code()
+                            going = false
+                        }
+                    }
+                    if going && has_delim {
+                        obuf_push(out, mut obuf, mut opos, delim_b) else |_| {
+                            wfail = true
+                            wcode = bore.host_code()
+                            going = false
+                        }
+                    }
+                    if going && fields[1].len > 0 {
+                        obuf_copy(
+                            out,
+                            mut obuf,
+                            mut opos,
+                            fields[1].bytes,
+                            0,
+                            fields[1].len,
+                        ) else |_| {
+                            wfail = true
+                            wcode = bore.host_code()
+                            going = false
+                        }
+                    }
+                    if going {
+                        obuf_push(out, mut obuf, mut opos, o.line_delim) else |_| {
+                            wfail = true
+                            wcode = bore.host_code()
+                            going = false
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        // General N-file parallel (`nops >= 3`): zero-copy directly from
+        // `readers[k].chunk` when all operands have distinct readers and
+        // the line does not straddle a 16 KiB chunk boundary.
+        var in_chunk = List[bool]()
+        var fstart = List[int]()
+        var flen = List[int]()
+        var gap_delim = List[int]()
         var k = 0
-        while k < slot.len {
-            next_line(mut readers[slot[k]], mut fields[k], o.line_delim, keeper)
-            if fields[k].present {
-                any = true
+        while k < nops {
+            (mut in_chunk).push(false)
+            (mut fstart).push(0)
+            (mut flen).push(0)
+            if k > 0 {
+                (mut gap_delim).push(o.delims[(k - 1) % o.delims.len])
             }
             k += 1
         }
-        if !any {
-            going = false
-        } else {
-            var j = 0
-            while j < slot.len {
-                if j > 0 {
-                    put_delim(mut sink, o.delims, j - 1, out) else |_| {
-                        wfail = true
-                        j = slot.len
-                        going = false
+        var going = true
+        while going {
+            var any = false
+            k = 0
+            while k < nops {
+                let ri = slot[k]
+                if all_distinct {
+                    if !readers[ri].ended && readers[ri].pos >= readers[ri].len {
+                        let _ = refill(mut readers[ri])
+                    }
+                    if !readers[ri].ended && readers[ri].pos < readers[ri].len {
+                        let p0 = readers[ri].pos
+                        let raw_hit = bytes_find(readers[ri].chunk, o.line_delim, p0) else -1
+                        if raw_hit >= 0 && raw_hit < readers[ri].len {
+                            in_chunk[k] = true
+                            fstart[k] = p0
+                            flen[k] = raw_hit - p0
+                            readers[ri].pos = raw_hit + 1
+                            any = true
+                            k += 1
+                            continue
+                        }
                     }
                 }
-                if j < slot.len {
-                    put_field(mut sink, fields[j], out) else |_| {
-                        wfail = true
-                        going = false
-                    }
+                in_chunk[k] = false
+                next_line(mut readers[ri], mut fields[k], o.line_delim, keeper)
+                if fields[k].present {
+                    any = true
                 }
-                j += 1
+                k += 1
             }
-            if going {
-                bore.sink_push(mut sink, o.line_delim, out) else |_| {
-                    wfail = true
-                    going = false
+            if !any {
+                going = false
+            } else {
+                var j = 0
+                while j < nops && going {
+                    if j > 0 {
+                        let dv = gap_delim[j - 1]
+                        if dv >= 0 {
+                            if opos < 65536 {
+                                obuf[opos] = dv as byte
+                                opos += 1
+                                if opos == 65536 {
+                                    bore.write_direct(out, obuf) else |_| {
+                                        wfail = true
+                                        wcode = bore.host_code()
+                                        going = false
+                                    }
+                                    opos = 0
+                                }
+                            } else {
+                                obuf_push(out, mut obuf, mut opos, dv as byte) else |_| {
+                                    wfail = true
+                                    wcode = bore.host_code()
+                                    going = false
+                                }
+                            }
+                        }
+                    }
+                    if going {
+                        if in_chunk[j] {
+                            let n = flen[j]
+                            if n > 0 {
+                                if opos + n < 65536 {
+                                    copy_span64(
+                                        mut obuf,
+                                        opos,
+                                        readers[slot[j]].chunk,
+                                        fstart[j],
+                                        n,
+                                    )
+                                    opos += n
+                                } else {
+                                    obuf_copy(
+                                        out,
+                                        mut obuf,
+                                        mut opos,
+                                        readers[slot[j]].chunk,
+                                        fstart[j],
+                                        n,
+                                    ) else |_| {
+                                        wfail = true
+                                        wcode = bore.host_code()
+                                        going = false
+                                    }
+                                }
+                            }
+                        } else if fields[j].len > 0 {
+                            obuf_copy(
+                                out,
+                                mut obuf,
+                                mut opos,
+                                fields[j].bytes,
+                                0,
+                                fields[j].len,
+                            ) else |_| {
+                                wfail = true
+                                wcode = bore.host_code()
+                                going = false
+                            }
+                        }
+                    }
+                    j += 1
+                }
+                if going {
+                    if opos < 65536 {
+                        obuf[opos] = o.line_delim
+                        opos += 1
+                        if opos == 65536 {
+                            bore.write_direct(out, obuf) else |_| {
+                                wfail = true
+                                wcode = bore.host_code()
+                                going = false
+                            }
+                            opos = 0
+                        }
+                    } else {
+                        obuf_push(out, mut obuf, mut opos, o.line_delim) else |_| {
+                            wfail = true
+                            wcode = bore.host_code()
+                            going = false
+                        }
+                    }
                 }
             }
         }
@@ -519,35 +1693,17 @@ fn parallel(mut out: bore.Out, paths: List[str], o: Opts) -> int {
         }
         bore.close_input(r.src)
     }
-    bore.sink_done(mut sink, out) else |_| {
-        wfail = true
+    if !wfail && opos > 0 {
+        flush_buf(out, obuf, opos) else |_| {
+            wfail = true
+            wcode = bore.host_code()
+        }
     }
     if wfail {
-        bore.write_error(out, "paste", "write error")
+        bore.write_error_code(out, "paste", "write error", wcode)
         return 1
     }
     bore.finish(mut out, "paste", status)
-}
-
-/// Write the `n`-th delimiter of the cycling list. `-1` is no delimiter.
-///
-/// Write to the same sink as the field contents so delimiters remain
-/// in order with buffered fields.
-fn put_delim(mut sink: bore.Sink, delims: List[int], n: int, out: bore.Out) -> () ! {io} {
-    let d = delims[n % delims.len]
-    if d < 0 {
-        return
-    }
-    bore.sink_push(mut sink, d as byte, out)?
-}
-
-/// Write a field's bytes, through the sink as `put_delim`.
-fn put_field(mut sink: bore.Sink, f: Field, out: bore.Out) -> () ! {io} {
-    var i = 0
-    while i < f.len {
-        bore.sink_push(mut sink, f.bytes[i], out)?
-        i += 1
-    }
 }
 
 /// Write `s` straight out.
