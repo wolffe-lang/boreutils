@@ -1029,7 +1029,6 @@ fn parallel_one(mut out: bore.Out, path: str, ld: byte) -> int {
     var opos = 0
     var wfail = false
     var wcode = 0
-    var rfail = false
     var stop = false
     while !stop {
         region pass {
@@ -1040,7 +1039,6 @@ fn parallel_one(mut out: bore.Out, path: str, ld: byte) -> int {
                 },
                 io => {
                     stop = true
-                    rfail = true
                     List[byte]()
                 },
             }
@@ -1119,8 +1117,9 @@ fn parallel_one(mut out: bore.Out, path: str, ld: byte) -> int {
         bore.write_error_code(out, "paste", "write error", wcode)
         return 1
     }
-    let status = if rfail then 1 else 0
-    bore.finish(mut out, "paste", status)
+    // A read that fails ends the input like its end does, and the status
+    // stays 0, as with more than one operand.
+    bore.finish(mut out, "paste", 0)
 }
 
 struct TwoStep {
