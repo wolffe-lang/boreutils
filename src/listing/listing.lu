@@ -898,24 +898,26 @@ fn list_operands(
             (mut file_at).push(at)
         }
     }
+    // What is buffered goes out before streaming any listing directly.
+    bore.flush(mut out) else |_| {
+        failed = true
+    }
     let headers = operands.len > 1 || o.recursive
     var printed = false
     if file_at.len > 0 {
         let file_order = sorted(ops, o, file_at)
         var bytes = List[byte]()
+        (mut bytes).reserve(32768)
         // Measured: the columns of the files' listing are as wide as
         // the widest OPERAND needs, a directory among them included,
         // though its row is not printed here (`ls -l a .`).
-        print_entries(mut bytes, ops, file_order, o, cx, false, dir_at)
-        bore.write_all(mut out, bytes) else |_| {
-            failed = true
+        print_entries(out, mut failed, mut bytes, ops, file_order, o, cx, false, dir_at)
+        if !failed && bytes.len > 0 {
+            bore.write_direct(out, bytes) else |_| {
+                failed = true
+            }
         }
         printed = true
-    }
-    // What is buffered goes out before the first directory, which each
-    // write straight out of their own region.
-    bore.flush(mut out) else |_| {
-        failed = true
     }
     let dir_order = sorted(ops, o, dir_at)
     let ancestors = List[int]()
@@ -999,6 +1001,7 @@ fn list_here(
         return if operand then 2 else 1
     }
     var bytes = List[byte]()
+    (mut bytes).reserve(32768)
     if headers {
         if printed {
             (mut bytes).push(10 as byte)
@@ -1012,6 +1015,7 @@ fn list_here(
         status = s0
     }
     var every = List[int]()
+    (mut every).reserve(d.es.len)
     var k = 0
     while k < d.es.len {
         (mut every).push(k)
@@ -1019,7 +1023,7 @@ fn list_here(
     }
     let order = sorted(d, o, every)
     let nothing = List[int]()
-    print_entries(mut bytes, d, order, o, cx, true, nothing)
+    print_entries(out, mut failed, mut bytes, d, order, o, cx, true, nothing)
     if !failed && bytes.len > 0 {
         bore.write_direct(out, bytes) else |_| {
             failed = true
@@ -1079,6 +1083,7 @@ fn read_directory(mut d: Dir, path: str, o: Opts, mut status: int) -> bool {
             },
         }
         if plain {
+            (mut d.es).reserve(d.es.len + names.len)
             for n in names {
                 if o.all == 0 && n.starts_with(".") {
                     continue
@@ -1092,23 +1097,49 @@ fn read_directory(mut d: Dir, path: str, o: Opts, mut status: int) -> bool {
             return true
         }
     }
-    let raw = fs_read_dir_entries(path) else |_| {
-        bore.warn(o.prog, "cannot open directory {quote_always(path)}: {bore.io_error()}")
+    var names = List[str]()
+    var kinds = List[int]()
+    var open_ok = true
+    region dir_raw {
+        let raw = fs_read_dir_entries(path) else |_| {
+            bore.warn(o.prog, "cannot open directory {quote_always(path)}: {bore.io_error()}")
+            open_ok = false
+            List[List[byte]]()
+        }
+        if open_ok {
+            (mut names).reserve(raw.len)
+            (mut kinds).reserve(raw.len)
+            for r in raw {
+                if o.all == 0 && r.len > 1 && r[1] as int == 46 {
+                    continue
+                }
+                region ent {
+                    var ok_name = true
+                    let n = str_from_utf8(r[1..]) else |_| {
+                        bore.warn(
+                            o.prog,
+                            "{quote_always(path)}: a name here is not UTF-8, which no path call can name yet (wolf-lang#687)",
+                        )
+                        status = 1
+                        ok_name = false
+                        ""
+                    }
+                    if ok_name {
+                        (mut names).push(copy n)
+                        (mut kinds).push(r[0] as int)
+                    }
+                }
+            }
+        }
+    }
+    if !open_ok {
         return false
     }
-    for r in raw {
-        if o.all == 0 && r.len > 1 && r[1] as int == 46 {
-            continue
-        }
-        let n = str_from_utf8(r[1..]) else |_| {
-            bore.warn(
-                o.prog,
-                "{quote_always(path)}: a name here is not UTF-8, which no path call can name yet (wolf-lang#687)",
-            )
-            status = 1
-            continue
-        }
-        (mut d.es).push(entry(n, path, r[0] as int))
+    (mut d.es).reserve(d.es.len + names.len)
+    var i = 0
+    while i < names.len {
+        (mut d.es).push(entry(names[i], path, kinds[i]))
+        i += 1
     }
     true
 }
@@ -1442,7 +1473,7 @@ fn stat_all(mut d: Dir, o: Opts) -> int {
     if !records && !needs_kind(o) {
         return 0
     }
-    if records {
+    if records || o.indicator == classify() {
         // A full listing has at most one slot per entry. Retain one
         // allocation for the table, not every capacity it grew through.
         (mut d.recs).reserve(d.es.len * slot_words())
@@ -1522,6 +1553,7 @@ fn sorted(d: Dir, o: Opts, subset: List[int]) -> List[int] {
         lead: List[int](),
     }
     if o.sort != by_extension() {
+        (mut keys.lead).reserve(d.es.len)
         var k = 0
         while k < d.es.len {
             (mut keys.lead).push(lead_of(d.es[k].name))
@@ -1529,6 +1561,8 @@ fn sorted(d: Dir, o: Opts, subset: List[int]) -> List[int] {
         }
     }
     if o.sort == by_size() || o.sort == by_time() {
+        (mut keys.first).reserve(d.es.len)
+        (mut keys.second).reserve(d.es.len)
         var k = 0
         while k < d.es.len {
             if d.es[k].slot < 0 {
@@ -1546,6 +1580,7 @@ fn sorted(d: Dir, o: Opts, subset: List[int]) -> List[int] {
         }
     }
     if o.group_dirs {
+        (mut keys.front).reserve(d.es.len)
         var k = 0
         while k < d.es.len {
             var is_dir = d.es[k].kind == bore.kind_dir()
@@ -1747,12 +1782,25 @@ fn push_prefix(mut bytes: List[byte], d: Dir, at: int, o: Opts, cx: Ctx, ino_w: 
     }
 }
 
+fn flush_chunk(out: bore.Out, mut failed: bool, mut bytes: List[byte]) {
+    if bytes.len >= 32768 {
+        if !failed {
+            bore.write_direct(out, bytes) else |_| {
+                failed = true
+            }
+        }
+        (mut bytes).clear()
+    }
+}
+
 /// One listing (the files among the operands, or one directory) in the
-/// chosen format, onto `bytes`. `total` says it is a directory's, which
-/// a long or `-s` listing heads with the blocks it holds; `also` names
-/// entries that are not printed here but whose columns count (the
-/// directories among the operands).
+/// chosen format, streamed through `bytes` in 32 KiB chunks. `total` says
+/// it is a directory's, which a long or `-s` listing heads with the
+/// blocks it holds; `also` names entries that are not printed here but
+/// whose columns count (the directories among the operands).
 fn print_entries(
+    out: bore.Out,
+    mut failed: bool,
     mut bytes: List[byte],
     d: Dir,
     order: List[int],
@@ -1783,9 +1831,11 @@ fn print_entries(
                 }
             }
             if o.blocks {
-                let w = blocks_width(d, at, o, cx)
-                if w > blk_w {
-                    blk_w = w
+                region bw {
+                    let w = blocks_width(d, at, o, cx)
+                    if w > blk_w {
+                        blk_w = w
+                    }
                 }
             }
             sum += word(d, at, 8)
@@ -1801,32 +1851,42 @@ fn print_entries(
                 }
             }
             if o.blocks {
-                let w = blocks_width(d, at, o, cx)
-                if w > blk_w {
-                    blk_w = w
+                region bw {
+                    let w = blocks_width(d, at, o, cx)
+                    if w > blk_w {
+                        blk_w = w
+                    }
                 }
             }
         }
     }
     if total && (long || o.blocks) {
-        push_text(mut bytes, "total {blocks_text(sum, o, cx)}\n")
+        region hdr {
+            push_text(mut bytes, "total {blocks_text(sum, o, cx)}\n")
+        }
     }
     if long {
-        print_long(mut bytes, d, order, o, cx, ino_w, blk_w, also)
+        print_long(out, mut failed, mut bytes, d, order, o, cx, ino_w, blk_w, also)
         return
     }
     if o.format == one_per_line() {
-        // Straight onto the bytes: no list of items to lay out.
+        // Straight onto the bytes: no list of items to lay out, streaming
+        // in 32 KiB chunks with per-row temporary reclamation.
         for at in order {
-            push_prefix(mut bytes, d, at, o, cx, ino_w, blk_w)
-            push_text(mut bytes, label(d.es[at].name, o))
-            push_text(mut bytes, indicator(d, at, o))
-            (mut bytes).push(10 as byte)
+            region row {
+                push_prefix(mut bytes, d, at, o, cx, ino_w, blk_w)
+                push_text(mut bytes, label(d.es[at].name, o))
+                push_text(mut bytes, indicator(d, at, o))
+                (mut bytes).push(10 as byte)
+            }
+            flush_chunk(out, mut failed, mut bytes)
         }
         return
     }
     var items = List[str]()
     var widths = List[int]()
+    (mut items).reserve(order.len)
+    (mut widths).reserve(order.len)
     // In columns, when any name in the listing is quoted, every name that
     // is not gains one leading space, so the names line up past the
     // quote (measured, 9.11 on a terminal: `'x y'   z`); `-1` and `-m`
@@ -1834,40 +1894,55 @@ fn print_entries(
     var pad = false
     if o.quote && (o.format == vertical() || o.format == across()) {
         for at in order {
-            if bore.quote_name(d.es[at].name) != d.es[at].name {
-                pad = true
+            region qchk {
+                if bore.quote_name(d.es[at].name) != d.es[at].name {
+                    pad = true
+                }
+            }
+            if pad {
+                break
             }
         }
     }
     for at in order {
-        let name = d.es[at].name
-        var text = label(name, o)
-        var w = label_width(name, o)
-        if pad && text == name {
-            text = " {text}"
-            w += 1
+        region cell {
+            let name = d.es[at].name
+            var text = label(name, o)
+            var w = label_width(name, o)
+            if pad && text == name {
+                text = " {text}"
+                w += 1
+            }
+            let mark = indicator(d, at, o)
+            if mark.len > 0 {
+                text += mark
+                w += 1
+            }
+            if o.inode || o.blocks {
+                var before = List[byte]()
+                push_prefix(mut before, d, at, o, cx, ino_w, blk_w)
+                w += before.len
+                text = (str_from_utf8(before) else "") + text
+            }
+            (mut items).push(copy text)
+            (mut widths).push(w)
         }
-        let mark = indicator(d, at, o)
-        if mark.len > 0 {
-            text += mark
-            w += 1
-        }
-        if o.inode || o.blocks {
-            var before = List[byte]()
-            push_prefix(mut before, d, at, o, cx, ino_w, blk_w)
-            w += before.len
-            text = (str_from_utf8(before) else "") + text
-        }
-        (mut items).push(text)
-        (mut widths).push(w)
     }
-    if o.format == vertical() || o.format == across() {
-        for b in bore.grid(items, widths, o.width, o.format == across(), o.tab) {
-            (mut bytes).push(b)
-        }
-    } else {
-        for b in bore.commas(items, widths, o.width) {
-            (mut bytes).push(b)
+    region grid_reg {
+        if o.format == vertical() || o.format == across() {
+            for b in bore.grid(items, widths, o.width, o.format == across(), o.tab) {
+                (mut bytes).push(b)
+                if bytes.len >= 32768 {
+                    flush_chunk(out, mut failed, mut bytes)
+                }
+            }
+        } else {
+            for b in bore.commas(items, widths, o.width) {
+                (mut bytes).push(b)
+                if bytes.len >= 32768 {
+                    flush_chunk(out, mut failed, mut bytes)
+                }
+            }
         }
     }
 }
@@ -1990,8 +2065,11 @@ fn time_width(o: Opts) -> int {
 }
 
 /// The long format: one row per entry, each column as wide as its
-/// widest entry in this listing (and in `also`).
+/// widest entry in this listing (and in `also`), streamed in 32 KiB
+/// chunks with per-row temporary reclamation.
 fn print_long(
+    out: bore.Out,
+    mut failed: bool,
     mut bytes: List[byte],
     d: Dir,
     order: List[int],
@@ -2056,12 +2134,15 @@ fn print_long(
                 if mi > minor_w {
                     minor_w = mi
                 }
-            } else {
-                let sw = if o.human != 0 || o.block_size > 0 {
-                    human_size(d.recs[base + 1], o).len
-                } else {
-                    digits(d.recs[base + 1])
+            } else if o.human != 0 || o.block_size > 0 {
+                region hsz {
+                    let sw = human_size(d.recs[base + 1], o).len
+                    if sw > size_w {
+                        size_w = sw
+                    }
                 }
+            } else {
+                let sw = digits(d.recs[base + 1])
                 if sw > size_w {
                     size_w = sw
                 }
@@ -2077,118 +2158,129 @@ fn print_long(
     var pad = false
     if o.quote {
         for at in order {
-            if bore.quote_name(d.es[at].name) != d.es[at].name {
-                pad = true
+            region qchk {
+                if bore.quote_name(d.es[at].name) != d.es[at].name {
+                    pad = true
+                }
+            }
+            if pad {
+                break
             }
         }
     }
     let which = bore.time_at(o.time_kind)
     for at in order {
-        push_prefix(mut bytes, d, at, o, cx, ino_w, blk_w)
-        if d.es[at].slot < 0 {
-            // Nothing reached it: the directory's word for its type, and
-            // `?` in every column.
-            let shown_kind = d.es[at].kind
-            push_text(mut bytes, bore.kind_letter(if shown_kind < 0 then 2 else shown_kind))
-            push_text(mut bytes, "?????????")
-            (mut bytes).push(32 as byte)
-            push_right(mut bytes, "?", nlink_w)
-            if o.owner {
-                (mut bytes).push(32 as byte)
-                push_left(mut bytes, "?", owner_w)
-            }
-            if o.group {
-                (mut bytes).push(32 as byte)
-                push_left(mut bytes, "?", group_w)
-            }
-            if o.author {
-                (mut bytes).push(32 as byte)
-                push_left(mut bytes, "?", owner_w)
-            }
-            (mut bytes).push(32 as byte)
-            push_right(mut bytes, "?", size_w)
-            (mut bytes).push(32 as byte)
-            push_right(mut bytes, "?", time_width(o))
-            (mut bytes).push(32 as byte)
-            push_name(mut bytes, d.es[at].name, o, pad)
-            push_text(mut bytes, mark_of(shown_kind, 0, o.indicator, true))
-            (mut bytes).push(10 as byte)
-            continue
-        }
-        let base = d.es[at].slot * slot_words()
-        let kind = d.recs[base]
-        bore.push_mode(mut bytes, kind, d.recs[base + 4])
-        (mut bytes).push(32 as byte)
-        push_count(mut bytes, d.recs[base + 5], nlink_w)
-        if o.owner {
-            (mut bytes).push(32 as byte)
-            if d.recs[base + 6] != uid {
+        if d.es[at].slot >= 0 {
+            let base = d.es[at].slot * slot_words()
+            if o.owner && d.recs[base + 6] != uid {
                 uid = d.recs[base + 6]
                 user = owner_text(uid, o, cx)
             }
-            if is_number(user) {
-                push_right(mut bytes, user, owner_w)
-            } else {
-                push_left(mut bytes, user, owner_w)
-            }
-        }
-        if o.group {
-            (mut bytes).push(32 as byte)
-            if d.recs[base + 7] != gid {
+            if o.group && d.recs[base + 7] != gid {
                 gid = d.recs[base + 7]
                 group = group_text(gid, o, cx)
             }
-            if is_number(group) {
-                push_right(mut bytes, group, group_w)
-            } else {
-                push_left(mut bytes, group, group_w)
-            }
         }
-        if o.author {
-            let author = owner_text(d.recs[base + 6], o, cx)
-            (mut bytes).push(32 as byte)
-            if is_number(author) {
-                push_right(mut bytes, author, owner_w)
-            } else {
-                push_left(mut bytes, author, owner_w)
-            }
-        }
-        (mut bytes).push(32 as byte)
-        if kind == bore.kind_char() || kind == bore.kind_block() {
-            push_spaces(mut bytes, size_w - (major_w + 2 + minor_w))
-            push_count(mut bytes, bore.dev_major(d.recs[base + 11], cx.linux), major_w)
-            push_text(mut bytes, ", ")
-            push_count(mut bytes, bore.dev_minor(d.recs[base + 11], cx.linux), minor_w)
-        } else if o.human != 0 || o.block_size > 0 {
-            push_right(mut bytes, human_size(d.recs[base + 1], o), size_w)
-        } else {
-            push_count(mut bytes, d.recs[base + 1], size_w)
-        }
-        (mut bytes).push(32 as byte)
-        if bore.mask_has(d.recs[base + 3], which) {
-            push_time(mut bytes, d.recs[base + which], d.recs[base + which + 1], o, cx)
-        } else {
-            // A time the host does not keep (a birth time, on some
-            // filesystems).
-            push_right(mut bytes, "?", time_width(o))
-        }
-        (mut bytes).push(32 as byte)
-        push_name(mut bytes, d.es[at].name, o, pad)
-        if kind == bore.kind_link() {
-            if has(d.es[at].state, arrow()) {
-                push_text(mut bytes, " -> ")
-                push_text(mut bytes, label(d.es[at].target, o))
-                if o.indicator == classify() || o.indicator == file_type() {
-                    push_text(
-                        mut bytes,
-                        mark_of(d.recs[base + 20], d.recs[base + 21], o.indicator, true),
-                    )
+        region row {
+            push_prefix(mut bytes, d, at, o, cx, ino_w, blk_w)
+            if d.es[at].slot < 0 {
+                // Nothing reached it: the directory's word for its type, and
+                // `?` in every column.
+                let shown_kind = d.es[at].kind
+                push_text(mut bytes, bore.kind_letter(if shown_kind < 0 then 2 else shown_kind))
+                push_text(mut bytes, "?????????")
+                (mut bytes).push(32 as byte)
+                push_right(mut bytes, "?", nlink_w)
+                if o.owner {
+                    (mut bytes).push(32 as byte)
+                    push_left(mut bytes, "?", owner_w)
                 }
+                if o.group {
+                    (mut bytes).push(32 as byte)
+                    push_left(mut bytes, "?", group_w)
+                }
+                if o.author {
+                    (mut bytes).push(32 as byte)
+                    push_left(mut bytes, "?", owner_w)
+                }
+                (mut bytes).push(32 as byte)
+                push_right(mut bytes, "?", size_w)
+                (mut bytes).push(32 as byte)
+                push_right(mut bytes, "?", time_width(o))
+                (mut bytes).push(32 as byte)
+                push_name(mut bytes, d.es[at].name, o, pad)
+                push_text(mut bytes, mark_of(shown_kind, 0, o.indicator, true))
+                (mut bytes).push(10 as byte)
+            } else {
+                let base = d.es[at].slot * slot_words()
+                let kind = d.recs[base]
+                bore.push_mode(mut bytes, kind, d.recs[base + 4])
+                (mut bytes).push(32 as byte)
+                push_count(mut bytes, d.recs[base + 5], nlink_w)
+                if o.owner {
+                    (mut bytes).push(32 as byte)
+                    if is_number(user) {
+                        push_right(mut bytes, user, owner_w)
+                    } else {
+                        push_left(mut bytes, user, owner_w)
+                    }
+                }
+                if o.group {
+                    (mut bytes).push(32 as byte)
+                    if is_number(group) {
+                        push_right(mut bytes, group, group_w)
+                    } else {
+                        push_left(mut bytes, group, group_w)
+                    }
+                }
+                if o.author {
+                    let author = owner_text(d.recs[base + 6], o, cx)
+                    (mut bytes).push(32 as byte)
+                    if is_number(author) {
+                        push_right(mut bytes, author, owner_w)
+                    } else {
+                        push_left(mut bytes, author, owner_w)
+                    }
+                }
+                (mut bytes).push(32 as byte)
+                if kind == bore.kind_char() || kind == bore.kind_block() {
+                    push_spaces(mut bytes, size_w - (major_w + 2 + minor_w))
+                    push_count(mut bytes, bore.dev_major(d.recs[base + 11], cx.linux), major_w)
+                    push_text(mut bytes, ", ")
+                    push_count(mut bytes, bore.dev_minor(d.recs[base + 11], cx.linux), minor_w)
+                } else if o.human != 0 || o.block_size > 0 {
+                    push_right(mut bytes, human_size(d.recs[base + 1], o), size_w)
+                } else {
+                    push_count(mut bytes, d.recs[base + 1], size_w)
+                }
+                (mut bytes).push(32 as byte)
+                if bore.mask_has(d.recs[base + 3], which) {
+                    push_time(mut bytes, d.recs[base + which], d.recs[base + which + 1], o, cx)
+                } else {
+                    // A time the host does not keep (a birth time, on some
+                    // filesystems).
+                    push_right(mut bytes, "?", time_width(o))
+                }
+                (mut bytes).push(32 as byte)
+                push_name(mut bytes, d.es[at].name, o, pad)
+                if kind == bore.kind_link() {
+                    if has(d.es[at].state, arrow()) {
+                        push_text(mut bytes, " -> ")
+                        push_text(mut bytes, label(d.es[at].target, o))
+                        if o.indicator == classify() || o.indicator == file_type() {
+                            push_text(
+                                mut bytes,
+                                mark_of(d.recs[base + 20], d.recs[base + 21], o.indicator, true),
+                            )
+                        }
+                    }
+                } else {
+                    push_text(mut bytes, mark_of(kind, d.recs[base + 4], o.indicator, true))
+                }
+                (mut bytes).push(10 as byte)
             }
-        } else {
-            push_text(mut bytes, mark_of(kind, d.recs[base + 4], o.indicator, true))
         }
-        (mut bytes).push(10 as byte)
+        flush_chunk(out, mut failed, mut bytes)
     }
 }
 
