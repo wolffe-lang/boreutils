@@ -1090,6 +1090,159 @@ class StreamAndRefusals(unittest.TestCase):
             self.skipTest('callgrind instruction count requires Linux valgrind')
 
 
+    def test_tac_boundaries(self):
+        import random
+        tier = os.environ.get('BORE_TEXT_TIER', 'release')
+        exe = str(ROOT / 'target' / tier / 'tac')
+
+        def ref_tac(data: bytes, sep: bytes = b'\n', before: bool = False) -> bytes:
+            if not data or not sep:
+                return data
+            out = bytearray()
+            region_end = len(data)
+            bound = len(data)
+            while True:
+                s = data.rfind(sep, 0, bound)
+                if s < 0:
+                    break
+                if before:
+                    out.extend(data[s:region_end])
+                    region_end = s
+                else:
+                    out.extend(data[s + len(sep):region_end])
+                    region_end = s + len(sep)
+                bound = s
+            out.extend(data[0:region_end])
+            return bytes(out)
+
+        rng = random.Random(0x7AC0)
+        with tempfile.TemporaryDirectory(prefix='bore-tac-edge.') as td:
+            pdir = Path(td)
+            # Offsets 0..70 with NULs and optional trailing newline.
+            for sz in range(71):
+                buf = bytearray(rng.choices(b'ab\n\x00', k=sz))
+                if sz >= 3:
+                    buf[sz // 2] = 0
+                data = bytes(buf)
+                f = pdir / 'in'
+                f.write_bytes(data)
+                for flags, before in [([], False), (['-b'], True)]:
+                    want = ref_tac(data, b'\n', before)
+                    for args in [[*flags, str(f)], [*flags]]:
+                        p = subprocess.run([exe, *args], input=None if args[-1:] == [str(f)] else data,
+                                           capture_output=True, timeout=15)
+                        self.assertEqual((p.returncode, p.stdout, p.stderr), (0, want, b''), (sz, args))
+
+            # Chunk-boundary sizes, giant record > 64 KiB, and multi-byte separator
+            # straddling a 65536-byte boundary.
+            sep3 = b'SEP'
+            straddle = bytearray(b'a' * 131100)
+            straddle[65535:65538] = sep3
+            straddle[65530:65533] = sep3
+            straddle[0:3] = sep3
+            straddle[-3:] = sep3
+            overlap = b'x' * 65534 + b'ababa' + b'y' * 65534
+            giant = b'head\n' + b'Z' * 140000 + b'\ntail'
+            for name, payload, flags, sep, before in [
+                ('65535', (b'line-1234567890\n' * 4096)[:65535], [], b'\n', False),
+                ('65536', (b'line-1234567890\n' * 4096)[:65536], [], b'\n', False),
+                ('65537', (b'line-1234567890\n' * 4097)[:65537], ['-b'], b'\n', True),
+                ('straddle', bytes(straddle), ['-s', 'SEP'], sep3, False),
+                ('straddle-b', bytes(straddle), ['-b', '-s', 'SEP'], sep3, True),
+                ('overlap', overlap, ['-s', 'aba'], b'aba', False),
+                ('giant', giant, [], b'\n', False),
+                ('giant-nosep', b'Q' * 140000, [], b'\n', False),
+                ('empty-sep', b'a\nb\nc\n', ['-s', ''], b'', False),
+            ]:
+                f = pdir / name
+                f.write_bytes(payload)
+                want = ref_tac(payload, sep, before)
+                for via_file in (True, False):
+                    args = [*flags, str(f)] if via_file else [*flags]
+                    p = subprocess.run([exe, *args], input=None if via_file else payload,
+                                       capture_output=True, timeout=30)
+                    self.assertEqual((p.returncode, p.stdout, p.stderr), (0, want, b''), (name, via_file))
+
+            # Regex separator across chunk boundary: digits straddling 65536.
+            reg_in = b'a' * 65534 + b'123' + b'b' * 65534
+            rf = pdir / 'reg'
+            rf.write_bytes(reg_in)
+            # Backward greedy match bounded by prior match splits 1, 2, 3 individually.
+            want_reg = b'b' * 65534 + b'32' + b'a' * 65534 + b'1'
+            for via_file in (True, False):
+                args = ['-r', '-s', '[0-9][0-9]*', *([str(rf)] if via_file else [])]
+                p = subprocess.run([exe, *args], input=None if via_file else reg_in,
+                                   capture_output=True, timeout=30)
+                self.assertEqual((p.returncode, p.stdout, p.stderr), (0, want_reg, b''), via_file)
+
+            # Seekable stdin: `tac - - < file` reads stdin once; non-zero start offset
+            # reverses only from the current offset.
+            sf = pdir / 'stdin_file'
+            sf.write_bytes(b'first\nsecond\nthird\n')
+            with sf.open('rb') as fp:
+                p = subprocess.run([exe, '-', '-'], stdin=fp, capture_output=True, timeout=15)
+                self.assertEqual((p.returncode, p.stdout, p.stderr), (0, b'third\nsecond\nfirst\n', b''))
+            with sf.open('rb', buffering=0) as fp:
+                self.assertEqual(fp.read(6), b'first\n')
+                p = subprocess.run([exe], stdin=fp, capture_output=True, timeout=15)
+                self.assertEqual((p.returncode, p.stdout, p.stderr), (0, b'third\nsecond\n', b''))
+
+            # 1-byte-at-a-time pipe and /dev/full.
+            r_fd, w_fd = os.pipe()
+            p = subprocess.Popen([exe], stdin=r_fd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            os.close(r_fd)
+            for b in b'one\ntwo\nthree':
+                os.write(w_fd, bytes([b]))
+            os.close(w_fd)
+            out, err = p.communicate(timeout=15)
+            self.assertEqual((p.returncode, out, err), (0, b'threetwo\none\n', b''))
+            if Path('/dev/full').exists():
+                with open('/dev/full', 'wb') as full:
+                    p = subprocess.run([exe, str(sf)], stdout=full, stderr=subprocess.PIPE, timeout=15)
+                    self.assertEqual(p.returncode, 1)
+                    self.assertIn(b'write error', p.stderr)
+
+    def test_tac_bounded_memory_and_work(self):
+        import re
+        import shutil
+        if os.uname().sysname != 'Linux':
+            self.skipTest('RLIMIT_AS and callgrind gates are Linux-only')
+        tier = os.environ.get('BORE_TEXT_TIER', 'release')
+        exe = str(ROOT / 'target' / tier / 'tac')
+        line = b'the quick brown fox jumps over the lazy dog 0123456789\n'
+        data = line * (32 * 1024 * 1024 // len(line))
+
+        def cap():
+            resource.setrlimit(resource.RLIMIT_AS, (48 * 1024 * 1024, 48 * 1024 * 1024))
+
+        with tempfile.TemporaryDirectory(prefix='bore-tac-mem.') as td:
+            f = Path(td) / 'big32'
+            f.write_bytes(data)
+            # File operand must run in bounded memory (<= 48 MiB VA) without holding the file.
+            p = subprocess.run([exe, str(f)], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                               preexec_fn=cap, timeout=60)
+            self.assertEqual((p.returncode, p.stderr), (0, b''), 'tac file exceeded memory cap')
+            # Pipe operand must spill to $TMPDIR rather than holding 32 MiB in RAM.
+            env = dict(os.environ, TMPDIR=td)
+            p = subprocess.run([exe], input=data, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                               env=env, preexec_fn=cap, timeout=60)
+            self.assertEqual((p.returncode, p.stderr), (0, b''), 'tac pipe exceeded memory cap')
+            if shutil.which('valgrind'):
+                small = Path(td) / 'one_mib'
+                small.write_bytes(line * (1024 * 1024 // len(line)))
+                cg = Path(td) / 'cg.out'
+                p = subprocess.run(
+                    ['valgrind', '--tool=callgrind', f'--callgrind-out-file={cg}', exe, str(small)],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=60,
+                )
+                self.assertEqual(p.returncode, 0, p.stderr)
+                m = re.search(rb'I\s+refs:\s+([0-9,]+)', p.stderr)
+                self.assertIsNotNone(m, p.stderr)
+                ir = int(m.group(1).replace(b',', b''))
+                self.assertLessEqual(ir, 12000000, f'tac 1 MiB file: Ir={ir} > 12000000')
+            else:
+                self.skipTest('callgrind instruction count requires Linux valgrind')
+
 
 class CpDestinationValidationTests(unittest.TestCase):
     """cp -r must run per-entry pre-action destination checks even in fresh directories."""
@@ -1713,6 +1866,288 @@ class HeadMinusZeroBehaviorTests(unittest.TestCase):
                 p = subprocess.run([exe, '-n', '-0'], input=payload, capture_output=True, env=env_c, timeout=15)
                 self.assertEqual((p.returncode, p.stderr), (0, b''))
                 self.assertEqual(p.stdout, payload, f'head -n -0 pipe dropped bytes at n={n}: got {len(p.stdout)} vs {len(payload)}')
+
+class TacRegexAndSpoolTests(unittest.TestCase):
+    """tac -r unmatched-window memory bound, straddling matches, and temp-file spooling."""
+
+    def _bin(self):
+        override = os.environ.get('BORE_BIN_DIR')
+        if override:
+            return str(Path(override) / 'tac')
+        tier = os.environ.get('BORE_TEXT_TIER', 'release')
+        return str(ROOT / 'target' / tier / 'tac')
+
+    def test_tac_regex_unmatched_memory_and_boundaries(self):
+        exe = self._bin()
+        env_c = dict(os.environ, LC_ALL='C')
+        # Preserve anchored `^x.*` behavior (`x\nY` stays `x\nY`).
+        p = subprocess.run([exe, '-r', '-s', '^x.*'], input=b'x\nY', capture_output=True, env=env_c, timeout=15)
+        self.assertEqual((p.returncode, p.stdout, p.stderr), (0, b'x\nY', b''))
+
+        with tempfile.TemporaryDirectory(prefix='bore-tac-re.') as td:
+            pdir = Path(td)
+            # 16 MiB unmatched seekable file under 96 MiB RLIMIT_AS must succeed without quadratic window growth.
+            big_y = pdir / 'y16m'
+            big_y.write_bytes(b'Y' * (16 * 1024 * 1024))
+            def cap96():
+                resource.setrlimit(resource.RLIMIT_AS, (96 * 1024 * 1024, 96 * 1024 * 1024))
+            before = cap96 if os.uname().sysname == 'Linux' else None
+            for pat in ('z[ab]', '^x.*'):
+                with self.subTest(pat=pat), tempfile.TemporaryFile() as outf:
+                    p = subprocess.run(
+                        [exe, '-r', '-s', pat, str(big_y)],
+                        stdout=outf,
+                        stderr=subprocess.PIPE,
+                        env=env_c,
+                        preexec_fn=before,
+                        timeout=60,
+                    )
+                    self.assertEqual((p.returncode, p.stderr), (0, b''), f'tac -r -s {pat} failed: rc={p.returncode} err={p.stderr!r}')
+                    self.assertEqual(outf.tell(), 16 * 1024 * 1024)
+                    outf.seek(0)
+                    head_b = outf.read(4096)
+                    outf.seek(-4096, os.SEEK_END)
+                    tail_b = outf.read(4096)
+                    self.assertEqual(head_b, b'Y' * 4096)
+                    self.assertEqual(tail_b, b'Y' * 4096)
+
+            # Regex match straddling a 64 KiB block boundary, plus fallback after an earlier match.
+            seg0 = b'A' * 100
+            seg1 = b'Y' * 65435  # seg0 + seg1 = 65535 -> 'z' at 65535, 'a' at 65536
+            seg2 = b'B' * 90000  # > 64 KiB unmatched stretch between matches
+            seg3 = b'C' * 40
+            straddle = seg0 + seg1 + b'za' + seg2 + b'zb' + seg3
+            sf = pdir / 'straddle'
+            sf.write_bytes(straddle)
+            want_after = seg3 + (seg2 + b'zb') + (seg0 + seg1 + b'za')
+            want_before = (b'zb' + seg3) + (b'za' + seg2) + (seg0 + seg1)
+            for label, flags, want in [
+                ('file-after', ['-r', '-s', 'z[ab]', str(sf)], want_after),
+                ('file-before', ['-b', '-r', '-s', 'z[ab]', str(sf)], want_before),
+            ]:
+                with self.subTest(case=label):
+                    p = subprocess.run([exe] + flags, capture_output=True, env=env_c, timeout=30)
+                    self.assertEqual((p.returncode, p.stderr), (0, b''))
+                    self.assertEqual(p.stdout, want)
+
+            # Pipe case past the 256 KiB spill threshold with regex matching across block boundaries.
+            pipe_seg0 = b'P' * 65535
+            pipe_seg1 = b'Q' * 200000
+            pipe_seg2 = b'R' * 60000
+            pipe_data = pipe_seg0 + b'za' + pipe_seg1 + b'zb' + pipe_seg2
+            want_pipe_after = pipe_seg2 + (pipe_seg1 + b'zb') + (pipe_seg0 + b'za')
+            want_pipe_before = (b'zb' + pipe_seg2) + (b'za' + pipe_seg1) + pipe_seg0
+            for label, flags, want in [
+                ('pipe-after', ['-r', '-s', 'z[ab]'], want_pipe_after),
+                ('pipe-before', ['-b', '-r', '-s', 'z[ab]'], want_pipe_before),
+            ]:
+                with self.subTest(case=label):
+                    p = subprocess.run([exe] + flags, input=pipe_data, capture_output=True, env=env_c, timeout=30)
+                    self.assertEqual((p.returncode, p.stderr), (0, b''))
+                    self.assertEqual(p.stdout, want)
+
+    def test_tac_spool_temp_boundaries(self):
+        import signal
+        exe = self._bin()
+        with tempfile.TemporaryDirectory(prefix='bore-tac-spool.') as td:
+            pdir = Path(td)
+            tdir = pdir / 'tmp'
+            tdir.mkdir()
+            ro_dir = pdir / 'ro'
+            ro_dir.mkdir()
+            ro_dir.chmod(0o500)
+            try:
+                # Just below (262143), at (262144), and above (262145, 300000) the 256 KiB spill threshold.
+                for size in (262143, 262144, 262145, 300000):
+                    lines = []
+                    total = 0
+                    idx = 0
+                    while total < size:
+                        line = f'L{idx:06d}\n'.encode()
+                        lines.append(line)
+                        total += len(line)
+                        idx += 1
+                    raw = b''.join(lines)[:size]
+                    # Compute expected tac output (default '\n' separator).
+                    parts = raw.split(b'\n')
+                    recs = []
+                    for i, part in enumerate(parts[:-1]):
+                        recs.append(part + b'\n')
+                    if parts[-1]:
+                        recs.append(parts[-1])
+                    want = b''.join(reversed(recs))
+
+                    with self.subTest(case=f'normal-{size}'):
+                        env_ok = dict(os.environ, LC_ALL='C', TMPDIR=str(tdir))
+                        p = subprocess.run([exe], input=raw, capture_output=True, env=env_ok, timeout=30)
+                        self.assertEqual((p.returncode, p.stderr), (0, b''))
+                        self.assertEqual(p.stdout, want)
+                        self.assertEqual(list(tdir.iterdir()), [], 'temp file leaked in TMPDIR')
+
+                    # Unwritable TMPDIR must fall back to memory and succeed.
+                    if os.geteuid() != 0:
+                        with self.subTest(case=f'ro-tmpdir-{size}'):
+                            env_ro = dict(os.environ, LC_ALL='C', TMPDIR=str(ro_dir))
+                            p = subprocess.run([exe], input=raw, capture_output=True, env=env_ro, timeout=30)
+                            self.assertEqual((p.returncode, p.stderr), (0, b''))
+                            self.assertEqual(p.stdout, want)
+
+                    # Missing TMPDIR must also succeed cleanly.
+                    with self.subTest(case=f'missing-tmpdir-{size}'):
+                        env_missing = dict(os.environ, LC_ALL='C', TMPDIR=str(pdir / 'nonexistent'))
+                        p = subprocess.run([exe], input=raw, capture_output=True, env=env_missing, timeout=30)
+                        self.assertEqual((p.returncode, p.stderr), (0, b''))
+                        self.assertEqual(p.stdout, want)
+
+                # Full-at-start TMPDIR (RLIMIT_FSIZE=0 with SIGXFSZ ignored): cannot write to temp file
+                # at the start, so falls back to memory and succeeds with exact output and no leaked files.
+                raw_over = b''.join(f'R{i:06d}\n'.encode() for i in range(40000))
+                want_over = b''.join(f'R{i:06d}\n'.encode() for i in range(39999, -1, -1))
+                if os.uname().sysname == 'Linux':
+                    def cap_fsize_zero():
+                        signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+                        resource.setrlimit(resource.RLIMIT_FSIZE, (0, 0))
+                    with self.subTest(case='full-at-start-tmpdir'):
+                        env_ok = dict(os.environ, LC_ALL='C', TMPDIR=str(tdir))
+                        p = subprocess.run(
+                            [exe], input=raw_over, capture_output=True, env=env_ok,
+                            preexec_fn=cap_fsize_zero, timeout=30,
+                        )
+                        self.assertEqual((p.returncode, p.stderr), (0, b''))
+                        self.assertEqual(p.stdout, want_over)
+                        self.assertEqual(list(tdir.iterdir()), [], 'temp file leaked after full-at-start fallback')
+
+                    # Mid-spill disk full (file created and initial data written, then RLIMIT_FSIZE hit):
+                    # must exit 1 with a clear write error and empty stdout, never short output with status 0.
+                    raw_big = b''.join(f'M{i:06d}\n'.encode() for i in range(70000))  # 560 KiB
+                    for limit in (65536, 300000):
+                        def cap_fsize_mid(lim=limit):
+                            signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+                            resource.setrlimit(resource.RLIMIT_FSIZE, (lim, lim))
+                        with self.subTest(case=f'mid-spill-full-{limit}'):
+                            env_ok = dict(os.environ, LC_ALL='C', TMPDIR=str(tdir))
+                            p = subprocess.run(
+                                [exe], input=raw_big, capture_output=True, env=env_ok,
+                                preexec_fn=cap_fsize_mid, timeout=30,
+                            )
+                            self.assertEqual(p.returncode, 1, f'expected status 1 when temp file fills at {limit}')
+                            self.assertEqual(p.stdout, b'', 'must never emit short output on mid-spill failure')
+                            self.assertIn(b'tac: write error:', p.stderr)
+                            self.assertEqual(list(tdir.iterdir()), [], 'temp file leaked after mid-spill failure')
+
+                    # Missing TMPDIR with 32 MiB of newlines under 256 MiB RLIMIT_AS must succeed
+                    # (windowed in-memory hit scan avoids materializing all 33M offsets at once).
+                    nl32m = b'\n' * (32 * 1024 * 1024)
+                    def cap256():
+                        resource.setrlimit(resource.RLIMIT_AS, (256 * 1024 * 1024, 256 * 1024 * 1024))
+                    with self.subTest(case='missing-tmpdir-32m-newlines'), tempfile.TemporaryFile() as outf:
+                        env_missing = dict(os.environ, LC_ALL='C', TMPDIR=str(pdir / 'nonexistent'))
+                        p = subprocess.run(
+                            [exe], input=nl32m, stdout=outf, stderr=subprocess.PIPE,
+                            env=env_missing, preexec_fn=cap256, timeout=60,
+                        )
+                        self.assertEqual((p.returncode, p.stderr), (0, b''))
+                        self.assertEqual(outf.tell(), len(nl32m))
+                        outf.seek(0)
+                        self.assertEqual(outf.read(4096), b'\n' * 4096)
+                        outf.seek(-4096, os.SEEK_END)
+                        self.assertEqual(outf.read(4096), b'\n' * 4096)
+            finally:
+                ro_dir.chmod(0o700)
+
+    def test_tac_block_straddling_separator_carry(self):
+        """Multi-byte literal separators straddling a 64 KiB block boundary must not duplicate carry bytes."""
+        exe = self._bin()
+        env_c = dict(os.environ, LC_ALL='C')
+        with tempfile.TemporaryDirectory(prefix='bore-tac-carry.') as td:
+            pdir = Path(td)
+            for sep in (b'--', b'::', b'ab', b'L0'):
+                # 65,540 bytes: sep + b'x' + sep + 65,535 bytes of b'c' (straddles the 64 KiB block edge).
+                body = sep + b'x' + sep + (b'c' * 65535)
+                want_file = (b'c' * 65535) + (b'x' + sep) + sep
+                f = pdir / f'f_{sep.decode()}'
+                f.write_bytes(body)
+                for extra in ([], ['-r']):
+                    with self.subTest(mode='file', sep=sep, extra=extra):
+                        p = subprocess.run(
+                            [exe, *extra, '-s', sep.decode(), str(f)],
+                            capture_output=True, env=env_c, timeout=30,
+                        )
+                        self.assertEqual((p.returncode, p.stderr), (0, b''))
+                        self.assertEqual(len(p.stdout), len(want_file))
+                        self.assertEqual(p.stdout, want_file)
+
+                # Same straddling tail over a >256 KiB pipe (exercises temp-file spool + reverse_fd_lit).
+                prefix = b'p' * 200000
+                pipe_in = prefix + body
+                want_pipe = (b'c' * 65535) + (b'x' + sep) + (prefix + sep)
+                for extra in ([], ['-r']):
+                    with self.subTest(mode='pipe', sep=sep, extra=extra):
+                        p = subprocess.run(
+                            [exe, *extra, '-s', sep.decode()],
+                            input=pipe_in, capture_output=True, env=env_c, timeout=30,
+                        )
+                        self.assertEqual((p.returncode, p.stderr), (0, b''))
+                        self.assertEqual(len(p.stdout), len(want_pipe))
+                        self.assertEqual(p.stdout, want_pipe)
+
+    def test_tac_write_error_errno(self):
+        if os.uname().sysname != 'Linux' or not Path('/dev/full').exists():
+            self.skipTest('/dev/full write-error errno check requires Linux /dev/full')
+        exe = self._bin()
+        env_c = dict(os.environ, LC_ALL='C')
+        want_err = b'tac: write error: No space left on device\n'
+        with tempfile.TemporaryDirectory(prefix='bore-tac-full.') as td:
+            pdir = Path(td)
+            f = pdir / 'in110k'
+            f.write_bytes(b'line\n' * 22000)
+            empty = pdir / 'empty'
+            empty.write_bytes(b'')
+            # Seekable 110,000-byte shapes to /dev/full must preserve ENOSPC.
+            for label, args in [
+                ('seek-default', [str(f)]),
+                ('seek-sep-aa', ['-s', 'aa', str(f)]),
+                ('seek-before-colons', ['-b', '-s', '::', str(f)]),
+                ('seek-regex-aab', ['-r', '-s', 'a[ab]+', str(f)]),
+                ('seek-regex-anchored', ['-r', '-s', '^x.*', str(f)]),
+                ('seek-two-operands-once', ['-s', 'aa', str(f), str(f)]),
+            ]:
+                with self.subTest(case=label), open('/dev/full', 'wb') as full:
+                    p = subprocess.run([exe] + args, stdout=full, stderr=subprocess.PIPE, env=env_c, timeout=15)
+                    self.assertEqual((p.returncode, p.stderr), (1, want_err), f'{label}: rc={p.returncode} err={p.stderr!r}')
+
+            # Pipe in-memory (< 256 KiB) and spilled (> 256 KiB) paths to /dev/full must preserve ENOSPC.
+            pipe_mem = b'line\n' * 20000
+            pipe_spill = b'line\n' * 60000
+            for label, args, data in [
+                ('pipe-mem-default', [], pipe_mem),
+                ('pipe-spill-default', [], pipe_spill),
+                ('pipe-spill-sep-aa', ['-s', 'aa'], pipe_spill),
+                ('pipe-spill-regex-aab', ['-r', '-s', 'a[ab]+'], pipe_spill),
+            ]:
+                with self.subTest(case=label), open('/dev/full', 'wb') as full:
+                    p = subprocess.run([exe] + args, input=data, stdout=full, stderr=subprocess.PIPE, env=env_c, timeout=20)
+                    self.assertEqual((p.returncode, p.stderr), (1, want_err), f'{label}: rc={p.returncode} err={p.stderr!r}')
+
+            # No-output controls: empty file / empty stdin to /dev/full must succeed silently.
+            for label, args, data in [
+                ('empty-file', [str(empty)], None),
+                ('empty-stdin', [], b''),
+            ]:
+                with self.subTest(case=label), open('/dev/full', 'wb') as full:
+                    p = subprocess.run([exe] + args, input=data, stdout=full, stderr=subprocess.PIPE, env=env_c, timeout=15)
+                    self.assertEqual((p.returncode, p.stderr), (0, b''))
+
+            # Closed-reader control: SIGPIPE with empty stderr.
+            p = subprocess.Popen([exe, str(f)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env_c)
+            got16 = p.stdout.read(16)
+            p.stdout.close()
+            err = p.stderr.read()
+            p.stderr.close()
+            rc = p.wait(timeout=10)
+            self.assertEqual(len(got16), 16)
+            self.assertEqual(err, b'')
+            self.assertIn(rc, (-13, 141))
 
 
 class PasteUnreadableInputTests(unittest.TestCase):
