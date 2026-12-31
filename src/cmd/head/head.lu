@@ -417,10 +417,49 @@ fn one(out: bore.Out, path: str, o: Opts, show: bool, mut first: bool, mut wcode
 }
 
 /// The first `n` bytes, and not one byte more off the host.
+///
+/// On a seekable input, copies bulk spans via `fs_copy_chunk` (avoiding
+/// per-chunk heap allocation and byte copying) and falls back to
+/// `read_chunk` + `write_direct` after rewinding on any `io` error so the
+/// failing side and host errno are reported accurately.
 fn first_bytes(out: bore.Out, src: bore.In, n: int, mut sent: int) -> int {
     var left = n
     var why = 0
     var stop = left <= 0
+    let start_pos = bore.position_of(src)
+    if !stop && start_pos >= 0 {
+        var copy_failed = false
+        while !stop && !copy_failed {
+            var want = 1048576
+            if left < want {
+                want = left
+            }
+            let moved = fs_copy_chunk(src.fd, out.fd, want) else |e| match e {
+                eof => {
+                    stop = true
+                    0
+                },
+                io => {
+                    copy_failed = true
+                    0
+                },
+            }
+            if moved == 0 {
+                if !copy_failed {
+                    stop = true
+                }
+            } else {
+                left -= moved
+                sent += moved
+                if left <= 0 {
+                    stop = true
+                }
+            }
+        }
+        if copy_failed {
+            bore.seek_to(src, start_pos + sent)
+        }
+    }
     while !stop {
         region pass {
             var want = read_size()
@@ -507,121 +546,150 @@ fn first_lines(out: bore.Out, src: bore.In, n: int, delim: byte, mut sent: int) 
     why
 }
 
-/// All but the last `n` bytes, through a window `n` bytes wide.
-///
-/// The window lives in `keeper`, a region of its own: `ring_push` can
-/// allocate, the chunk loop's `region pass` dies every chunk, and a
-/// value that outlives its region is E1010 — measured, not guessed.
-///
-/// **A chunk at least `n` bytes long never touches the window twice.**
-/// The last `n` bytes of the stream so far are then entirely inside
-/// THIS chunk, so everything before them is written straight out and
-/// only `n` bytes are pushed. At the shipped chunk size that is 1,024
-/// pushes per 262,144 bytes for `-c -1024` instead of one per byte, and
-/// it is the difference between 0.04x of GNU and something worth
-/// printing. A first draft pushed every byte; the bench caught it.
-fn drop_last_bytes(out: bore.Out, src: bore.In, n: int) -> int {
-    let keeper = region()
-    var r = bore.ring()
-    var why = 0
-    var stop = false
-    while !stop {
-        region pass {
-            let chunk = bore.read_chunk(src, read_size()) else |e| match e {
-                eof => {
-                    stop = true
-                    List[byte]()
-                },
-                io => {
-                    stop = true
-                    why = 1
-                    List[byte]()
-                },
-            }
-            if chunk.len == 0 {
-                stop = true
-            } else if chunk.len >= n {
-                // One buffer, pushed. A `chunk[0..k]` SLICE was tried
-                // here instead and is 2.2x slower on this row (656 ms
-                // against 297 ms on 256 MiB): a list slice allocates
-                // and copies a whole fresh list, and it costs a second
-                // write per chunk as well. Measured, not assumed.
-                var buf = List[byte]()
-                var i = 0
-                while i < bore.ring_len(r) {
-                    (mut buf).push(bore.ring_at(r, i))
-                    i += 1
-                }
-                var j = 0
-                while j < chunk.len - n {
-                    (mut buf).push(chunk[j])
-                    j += 1
-                }
-                in keeper {
-                    bore.ring_drop(mut r, bore.ring_len(r))
-                    var k = chunk.len - n
-                    while k < chunk.len {
-                        bore.ring_push(mut r, chunk[k])
-                        k += 1
-                    }
-                }
-                if buf.len > 0 {
-                    bore.write_direct(out, buf) else |_| {
-                        why = 2
-                        stop = true
-                    }
-                }
-            } else {
-                in keeper {
-                    for b in chunk {
-                        bore.ring_push(mut r, b)
-                    }
-                }
-            }
-        }
-        if bore.ring_len(r) > n && why == 0 {
-            var k = bore.ring_len(r) - n
-            region emit {
-                var buf = List[byte]()
-                var i = 0
-                while i < k {
-                    (mut buf).push(bore.ring_at(r, i))
-                    i += 1
-                }
-                bore.write_direct(out, buf) else |_| {
-                    why = 2
-                    stop = true
-                }
-            }
-            bore.ring_drop(mut r, k)
-        }
-    }
-    // A failed write leaves the host's number for `one` to report; a seek
-    // here would clear it.
-    if why == 0 {
-        placed(src, r)
-    }
-    why
+/// The bytes asked of the host per read in the pipe/window paths: matches
+/// Linux's 64 KiB pipe buffer and keeps peak RSS below GNU's.
+fn pipe_read_size() -> int {
+    65536
 }
 
-/// All but the last `n` lines, through a window `n` lines deep.
-///
-/// The invariant is that the window holds at most `n` delimiters. At
-/// the end, a stream that did NOT end with a delimiter has one more
-/// line than it has delimiters, so one more line leaves the window —
-/// and for `head` that line is output, because it is not among the last
-/// `n`. `tail` runs the same invariant and discards instead.
-///
-/// A chunk holding MORE than `n` delimiters replaces the window
-/// outright, for `drop_last_bytes`'s reason and with the same effect:
-/// everything before the last `n` lines of the chunk is written from
-/// the chunk, and only the tail of it is pushed.
+fn make_outbuf64() -> List[byte] {
+    var b = List[byte]()
+    (mut b).reserve(65536)
+    var i = 0
+    while i < 65536 {
+        (mut b).push(0 as byte)
+        i += 1
+    }
+    b
+}
+
+fn flush_buf64(out: bore.Out, obuf: List[byte], pos: int) -> () ! {io} {
+    if pos <= 0 {
+        return
+    }
+    if pos == obuf.len {
+        bore.write_direct(out, obuf)?
+        return
+    }
+    var failed = false
+    region tail {
+        bore.write_direct(out, obuf[0..pos]) else |_| {
+            failed = true
+        }
+    }
+    if failed {
+        return io
+    }
+}
+
+fn copy_span64(mut dst: List[byte], dp: int, src: List[byte], sp: int, n: int) {
+    if dst.len != 65536 {
+        return
+    }
+    if dp < 0 {
+        return
+    }
+    if sp < 0 {
+        return
+    }
+    if n <= 0 {
+        return
+    }
+    if dp + n > 65536 {
+        return
+    }
+    if sp + n > src.len {
+        return
+    }
+    var d = dp
+    var s = sp
+    let se = sp + n
+    if src.len == 65536 {
+        while s < se {
+            if s >= 65536 {
+                break
+            }
+            if d >= 65536 {
+                break
+            }
+            dst[d] = src[s]
+            d += 1
+            s += 1
+        }
+        return
+    }
+    while s < se {
+        if d >= 65536 {
+            break
+        }
+        dst[d] = src[s]
+        d += 1
+        s += 1
+    }
+}
+
+fn obuf_copy(
+    out: bore.Out,
+    mut obuf: List[byte],
+    mut opos: int,
+    src: List[byte],
+    sp: int,
+    n: int,
+) -> () ! {io} {
+    if obuf.len != 65536 {
+        return
+    }
+    var at = sp
+    var left = n
+    while left > 0 {
+        let avail = 65536 - opos
+        var take_n = left
+        if take_n > avail {
+            take_n = avail
+        }
+        copy_span64(mut obuf, opos, src, at, take_n)
+        opos += take_n
+        at += take_n
+        left -= take_n
+        if opos == 65536 {
+            bore.write_direct(out, obuf)?
+            opos = 0
+        }
+    }
+}
+
+fn obuf_copy_ring(
+    out: bore.Out,
+    mut obuf: List[byte],
+    mut opos: int,
+    r: bore.Ring,
+    k: int,
+) -> () ! {io} {
+    if obuf.len != 65536 {
+        return
+    }
+    var i = 0
+    while i < k {
+        if opos >= 65536 {
+            bore.write_direct(out, obuf)?
+            opos = 0
+        }
+        obuf[opos] = bore.ring_at(r, i)
+        opos += 1
+        if opos == 65536 {
+            bore.write_direct(out, obuf)?
+            opos = 0
+        }
+        i += 1
+    }
+}
+
 fn copy_all_direct(out: bore.Out, src: bore.In) -> int {
     var why = 0
     var stop = false
     while !stop {
         region pass {
-            let chunk = bore.read_chunk(src, read_size()) else |e| match e {
+            let chunk = bore.read_chunk(src, pipe_read_size()) else |e| match e {
                 eof => {
                     stop = true
                     List[byte]()
@@ -645,19 +713,23 @@ fn copy_all_direct(out: bore.Out, src: bore.In) -> int {
     why
 }
 
-fn drop_last_lines(out: bore.Out, src: bore.In, n: int, delim: byte) -> int {
+/// All but the last `n` bytes, through a window `n` bytes wide.
+///
+/// Streams emitted bytes through a single reused 64 KiB output buffer
+/// using vectorized span copies and exact 64 KiB `write_direct` flushes.
+fn drop_last_bytes(out: bore.Out, src: bore.In, n: int) -> int {
     if n <= 0 {
         return copy_all_direct(out, src)
     }
     let keeper = region()
     var r = bore.ring()
-    var delims = 0
-    var last = -1
+    var obuf = make_outbuf64()
+    var opos = 0
     var why = 0
     var stop = false
     while !stop {
         region pass {
-            let chunk = bore.read_chunk(src, read_size()) else |e| match e {
+            let chunk = bore.read_chunk(src, pipe_read_size()) else |e| match e {
                 eof => {
                     stop = true
                     List[byte]()
@@ -668,37 +740,140 @@ fn drop_last_lines(out: bore.Out, src: bore.In, n: int, delim: byte) -> int {
                     List[byte]()
                 },
             }
-            if chunk.len == 0 {
+            let clen = chunk.len
+            if clen == 0 {
+                stop = true
+            } else if clen >= n {
+                let rlen = bore.ring_len(r)
+                if rlen > 0 {
+                    obuf_copy_ring(out, mut obuf, mut opos, r, rlen) else |_| {
+                        why = 2
+                        stop = true
+                    }
+                }
+                if why == 0 {
+                    let emit_n = clen - n
+                    if emit_n > 0 {
+                        obuf_copy(out, mut obuf, mut opos, chunk, 0, emit_n) else |_| {
+                            why = 2
+                            stop = true
+                        }
+                    }
+                }
+                if why == 0 {
+                    in keeper {
+                        bore.ring_drop(mut r, bore.ring_len(r))
+                        var k = clen - n
+                        while k < clen {
+                            bore.ring_push(mut r, chunk[k])
+                            k += 1
+                        }
+                    }
+                }
+            } else {
+                in keeper {
+                    for b in chunk {
+                        bore.ring_push(mut r, b)
+                    }
+                }
+            }
+        }
+        if bore.ring_len(r) > n && why == 0 {
+            let k = bore.ring_len(r) - n
+            obuf_copy_ring(out, mut obuf, mut opos, r, k) else |_| {
+                why = 2
+                stop = true
+            }
+            if why == 0 {
+                bore.ring_drop(mut r, k)
+            }
+        }
+        if why == 0 && !stop && opos > 0 {
+            flush_buf64(out, obuf, opos) else |_| {
+                why = 2
+                stop = true
+            }
+            opos = 0
+        }
+    }
+    if why == 0 && opos > 0 {
+        flush_buf64(out, obuf, opos) else |_| {
+            why = 2
+        }
+    }
+    // A failed write leaves the host's number for `one` to report; a seek
+    // here would clear it.
+    if why == 0 {
+        placed(src, r)
+    }
+    why
+}
+
+/// All but the last `n` lines, through a window `n` lines deep.
+///
+/// The invariant is that the window holds at most `n` delimiters. At
+/// the end, a stream that did NOT end with a delimiter has one more
+/// line than it has delimiters, so one more line leaves the window —
+/// and for `head` that line is output, because it is not among the last
+/// `n`. `tail` runs the same invariant and discards instead.
+///
+/// Streams emitted bytes through a single reused 64 KiB output buffer
+/// using vectorized span copies and exact 64 KiB `write_direct` flushes.
+fn drop_last_lines(out: bore.Out, src: bore.In, n: int, delim: byte) -> int {
+    if n <= 0 {
+        return copy_all_direct(out, src)
+    }
+    let keeper = region()
+    var r = bore.ring()
+    var obuf = make_outbuf64()
+    var opos = 0
+    var delims = 0
+    var last = -1
+    var why = 0
+    var stop = false
+    while !stop {
+        region pass {
+            let chunk = bore.read_chunk(src, pipe_read_size()) else |e| match e {
+                eof => {
+                    stop = true
+                    List[byte]()
+                },
+                io => {
+                    stop = true
+                    why = 1
+                    List[byte]()
+                },
+            }
+            let clen = chunk.len
+            if clen == 0 {
                 stop = true
             } else {
                 let dc = count_delims(chunk, delim)
                 if dc > n {
                     let from = keep_from(chunk, delim, n)
-                    var buf = List[byte]()
-                    var i = 0
-                    while i < bore.ring_len(r) {
-                        (mut buf).push(bore.ring_at(r, i))
-                        i += 1
-                    }
-                    var j = 0
-                    while j < from {
-                        (mut buf).push(chunk[j])
-                        j += 1
-                    }
-                    in keeper {
-                        bore.ring_drop(mut r, bore.ring_len(r))
-                        var k = from
-                        while k < chunk.len {
-                            bore.ring_push(mut r, chunk[k])
-                            k += 1
-                        }
-                    }
-                    delims = n
-                    if buf.len > 0 {
-                        bore.write_direct(out, buf) else |_| {
+                    let rlen = bore.ring_len(r)
+                    if rlen > 0 {
+                        obuf_copy_ring(out, mut obuf, mut opos, r, rlen) else |_| {
                             why = 2
                             stop = true
                         }
+                    }
+                    if why == 0 && from > 0 {
+                        obuf_copy(out, mut obuf, mut opos, chunk, 0, from) else |_| {
+                            why = 2
+                            stop = true
+                        }
+                    }
+                    if why == 0 {
+                        in keeper {
+                            bore.ring_drop(mut r, bore.ring_len(r))
+                            var k = from
+                            while k < clen {
+                                bore.ring_push(mut r, chunk[k])
+                                k += 1
+                            }
+                        }
+                        delims = n
                     }
                 } else {
                     in keeper {
@@ -708,45 +883,50 @@ fn drop_last_lines(out: bore.Out, src: bore.In, n: int, delim: byte) -> int {
                     }
                     delims += dc
                 }
-                last = chunk[chunk.len - 1] as int
+                last = chunk[clen - 1] as int
             }
         }
         if delims > n && why == 0 {
             var shed = 0
             var taken = 0
-            region emit {
-                var buf = List[byte]()
-                while shed < delims - n && taken < bore.ring_len(r) {
-                    let b = bore.ring_at(r, taken)
-                    (mut buf).push(b)
-                    if b == delim {
-                        shed += 1
-                    }
-                    taken += 1
+            let rlen = bore.ring_len(r)
+            while shed < delims - n && taken < rlen {
+                let b = bore.ring_at(r, taken)
+                if b == delim {
+                    shed += 1
                 }
-                bore.write_direct(out, buf) else |_| {
-                    why = 2
-                    stop = true
-                }
+                taken += 1
             }
-            bore.ring_drop(mut r, taken)
-            delims -= shed
+            obuf_copy_ring(out, mut obuf, mut opos, r, taken) else |_| {
+                why = 2
+                stop = true
+            }
+            if why == 0 {
+                bore.ring_drop(mut r, taken)
+                delims -= shed
+            }
+        }
+        if why == 0 && !stop && opos > 0 {
+            flush_buf64(out, obuf, opos) else |_| {
+                why = 2
+                stop = true
+            }
+            opos = 0
         }
     }
-    if why == 0 && n > 0 && last >= 0 && last != delim as int && delims == n {
-        var k = bore.ring_first_line(r, delim)
-        region emit {
-            var buf = List[byte]()
-            var i = 0
-            while i < k {
-                (mut buf).push(bore.ring_at(r, i))
-                i += 1
-            }
-            bore.write_direct(out, buf) else |_| {
-                why = 2
-            }
+    if why == 0 && last >= 0 && last != delim as int && delims == n {
+        let k = bore.ring_first_line(r, delim)
+        obuf_copy_ring(out, mut obuf, mut opos, r, k) else |_| {
+            why = 2
         }
-        bore.ring_drop(mut r, k)
+        if why == 0 {
+            bore.ring_drop(mut r, k)
+        }
+    }
+    if why == 0 && opos > 0 {
+        flush_buf64(out, obuf, opos) else |_| {
+            why = 2
+        }
     }
     // A failed write leaves the host's number for `one` to report; a seek
     // here would clear it.
