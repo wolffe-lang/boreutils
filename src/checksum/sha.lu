@@ -350,56 +350,1113 @@ fn sha256_load(mut w: List[wrapping[u32]], data: List[byte], at: int) {
     }
 }
 
-fn sha256_rotr(x: wrapping[u32], n: wrapping[u32]) -> wrapping[u32] {
-    x >> n | x << 32 - n
+// FIPS 180-4 §6.2.2: single pre-loaded block in w[0..64].
+fn sha256_compress_w(mut h: List[wrapping[u64]], mut w: List[wrapping[u32]]) {
+    if h.len < 8 || w.len != 64 {
+        return
+    }
+    var h0 = h[0] as wrapping[u32]
+    var h1 = h[1] as wrapping[u32]
+    var h2 = h[2] as wrapping[u32]
+    var h3 = h[3] as wrapping[u32]
+    var h4 = h[4] as wrapping[u32]
+    var h5 = h[5] as wrapping[u32]
+    var h6 = h[6] as wrapping[u32]
+    var h7 = h[7] as wrapping[u32]
+    var si = 0
+    while si <= 44 {
+        let x0 = w[si + 1]
+        let y0 = w[si + 14]
+        let p0 = (x0 >> 11 | x0 << 21) ^ x0
+        let q0 = (y0 >> 2 | y0 << 30) ^ y0
+        let s0_0 = (p0 >> 7 | p0 << 25) ^ x0 >> 3
+        let s1_0 = (q0 >> 17 | q0 << 15) ^ y0 >> 10
+        w[si + 16] = w[si] + s0_0 + w[si + 9] + s1_0
+        let x1 = w[si + 2]
+        let y1 = w[si + 15]
+        let p1 = (x1 >> 11 | x1 << 21) ^ x1
+        let q1 = (y1 >> 2 | y1 << 30) ^ y1
+        let s0_1 = (p1 >> 7 | p1 << 25) ^ x1 >> 3
+        let s1_1 = (q1 >> 17 | q1 << 15) ^ y1 >> 10
+        w[si + 17] = w[si + 1] + s0_1 + w[si + 10] + s1_1
+        let x2 = w[si + 3]
+        let y2 = w[si + 16]
+        let p2 = (x2 >> 11 | x2 << 21) ^ x2
+        let q2 = (y2 >> 2 | y2 << 30) ^ y2
+        let s0_2 = (p2 >> 7 | p2 << 25) ^ x2 >> 3
+        let s1_2 = (q2 >> 17 | q2 << 15) ^ y2 >> 10
+        w[si + 18] = w[si + 2] + s0_2 + w[si + 11] + s1_2
+        let x3 = w[si + 4]
+        let y3 = w[si + 17]
+        let p3 = (x3 >> 11 | x3 << 21) ^ x3
+        let q3 = (y3 >> 2 | y3 << 30) ^ y3
+        let s0_3 = (p3 >> 7 | p3 << 25) ^ x3 >> 3
+        let s1_3 = (q3 >> 17 | q3 << 15) ^ y3 >> 10
+        w[si + 19] = w[si + 3] + s0_3 + w[si + 12] + s1_3
+        si += 4
+    }
+    var a = h0
+    var b = h1
+    var c = h2
+    var d = h3
+    var e = h4
+    var f = h5
+    var g = h6
+    var j = h7
+    let b1a0 = (e >> 14 | e << 18) ^ e
+    let b1b0 = (b1a0 >> 5 | b1a0 << 27) ^ e
+    let z0 = j + w[0] + 0x428a2f98 + (g ^ e & (f ^ g)) + (b1b0 >> 6 | b1b0 << 26)
+    d += z0
+    let b0a0 = (a >> 9 | a << 23) ^ a
+    let b0b0 = (b0a0 >> 11 | b0a0 << 21) ^ a
+    j = z0 + (a & b | c & (a | b)) + (b0b0 >> 2 | b0b0 << 30)
+    let b1a1 = (d >> 14 | d << 18) ^ d
+    let b1b1 = (b1a1 >> 5 | b1a1 << 27) ^ d
+    let z1 = g + w[1] + 0x71374491 + (f ^ d & (e ^ f)) + (b1b1 >> 6 | b1b1 << 26)
+    c += z1
+    let b0a1 = (j >> 9 | j << 23) ^ j
+    let b0b1 = (b0a1 >> 11 | b0a1 << 21) ^ j
+    g = z1 + (j & a | b & (j | a)) + (b0b1 >> 2 | b0b1 << 30)
+    let b1a2 = (c >> 14 | c << 18) ^ c
+    let b1b2 = (b1a2 >> 5 | b1a2 << 27) ^ c
+    let z2 = f + w[2] + 0xb5c0fbcf + (e ^ c & (d ^ e)) + (b1b2 >> 6 | b1b2 << 26)
+    b += z2
+    let b0a2 = (g >> 9 | g << 23) ^ g
+    let b0b2 = (b0a2 >> 11 | b0a2 << 21) ^ g
+    f = z2 + (g & j | a & (g | j)) + (b0b2 >> 2 | b0b2 << 30)
+    let b1a3 = (b >> 14 | b << 18) ^ b
+    let b1b3 = (b1a3 >> 5 | b1a3 << 27) ^ b
+    let z3 = e + w[3] + 0xe9b5dba5 + (d ^ b & (c ^ d)) + (b1b3 >> 6 | b1b3 << 26)
+    a += z3
+    let b0a3 = (f >> 9 | f << 23) ^ f
+    let b0b3 = (b0a3 >> 11 | b0a3 << 21) ^ f
+    e = z3 + (f & g | j & (f | g)) + (b0b3 >> 2 | b0b3 << 30)
+    let b1a4 = (a >> 14 | a << 18) ^ a
+    let b1b4 = (b1a4 >> 5 | b1a4 << 27) ^ a
+    let z4 = d + w[4] + 0x3956c25b + (c ^ a & (b ^ c)) + (b1b4 >> 6 | b1b4 << 26)
+    j += z4
+    let b0a4 = (e >> 9 | e << 23) ^ e
+    let b0b4 = (b0a4 >> 11 | b0a4 << 21) ^ e
+    d = z4 + (e & f | g & (e | f)) + (b0b4 >> 2 | b0b4 << 30)
+    let b1a5 = (j >> 14 | j << 18) ^ j
+    let b1b5 = (b1a5 >> 5 | b1a5 << 27) ^ j
+    let z5 = c + w[5] + 0x59f111f1 + (b ^ j & (a ^ b)) + (b1b5 >> 6 | b1b5 << 26)
+    g += z5
+    let b0a5 = (d >> 9 | d << 23) ^ d
+    let b0b5 = (b0a5 >> 11 | b0a5 << 21) ^ d
+    c = z5 + (d & e | f & (d | e)) + (b0b5 >> 2 | b0b5 << 30)
+    let b1a6 = (g >> 14 | g << 18) ^ g
+    let b1b6 = (b1a6 >> 5 | b1a6 << 27) ^ g
+    let z6 = b + w[6] + 0x923f82a4 + (a ^ g & (j ^ a)) + (b1b6 >> 6 | b1b6 << 26)
+    f += z6
+    let b0a6 = (c >> 9 | c << 23) ^ c
+    let b0b6 = (b0a6 >> 11 | b0a6 << 21) ^ c
+    b = z6 + (c & d | e & (c | d)) + (b0b6 >> 2 | b0b6 << 30)
+    let b1a7 = (f >> 14 | f << 18) ^ f
+    let b1b7 = (b1a7 >> 5 | b1a7 << 27) ^ f
+    let z7 = a + w[7] + 0xab1c5ed5 + (j ^ f & (g ^ j)) + (b1b7 >> 6 | b1b7 << 26)
+    e += z7
+    let b0a7 = (b >> 9 | b << 23) ^ b
+    let b0b7 = (b0a7 >> 11 | b0a7 << 21) ^ b
+    a = z7 + (b & c | d & (b | c)) + (b0b7 >> 2 | b0b7 << 30)
+    let b1a8 = (e >> 14 | e << 18) ^ e
+    let b1b8 = (b1a8 >> 5 | b1a8 << 27) ^ e
+    let z8 = j + w[8] + 0xd807aa98 + (g ^ e & (f ^ g)) + (b1b8 >> 6 | b1b8 << 26)
+    d += z8
+    let b0a8 = (a >> 9 | a << 23) ^ a
+    let b0b8 = (b0a8 >> 11 | b0a8 << 21) ^ a
+    j = z8 + (a & b | c & (a | b)) + (b0b8 >> 2 | b0b8 << 30)
+    let b1a9 = (d >> 14 | d << 18) ^ d
+    let b1b9 = (b1a9 >> 5 | b1a9 << 27) ^ d
+    let z9 = g + w[9] + 0x12835b01 + (f ^ d & (e ^ f)) + (b1b9 >> 6 | b1b9 << 26)
+    c += z9
+    let b0a9 = (j >> 9 | j << 23) ^ j
+    let b0b9 = (b0a9 >> 11 | b0a9 << 21) ^ j
+    g = z9 + (j & a | b & (j | a)) + (b0b9 >> 2 | b0b9 << 30)
+    let b1a10 = (c >> 14 | c << 18) ^ c
+    let b1b10 = (b1a10 >> 5 | b1a10 << 27) ^ c
+    let z10 = f + w[10] + 0x243185be + (e ^ c & (d ^ e)) + (b1b10 >> 6 | b1b10 << 26)
+    b += z10
+    let b0a10 = (g >> 9 | g << 23) ^ g
+    let b0b10 = (b0a10 >> 11 | b0a10 << 21) ^ g
+    f = z10 + (g & j | a & (g | j)) + (b0b10 >> 2 | b0b10 << 30)
+    let b1a11 = (b >> 14 | b << 18) ^ b
+    let b1b11 = (b1a11 >> 5 | b1a11 << 27) ^ b
+    let z11 = e + w[11] + 0x550c7dc3 + (d ^ b & (c ^ d)) + (b1b11 >> 6 | b1b11 << 26)
+    a += z11
+    let b0a11 = (f >> 9 | f << 23) ^ f
+    let b0b11 = (b0a11 >> 11 | b0a11 << 21) ^ f
+    e = z11 + (f & g | j & (f | g)) + (b0b11 >> 2 | b0b11 << 30)
+    let b1a12 = (a >> 14 | a << 18) ^ a
+    let b1b12 = (b1a12 >> 5 | b1a12 << 27) ^ a
+    let z12 = d + w[12] + 0x72be5d74 + (c ^ a & (b ^ c)) + (b1b12 >> 6 | b1b12 << 26)
+    j += z12
+    let b0a12 = (e >> 9 | e << 23) ^ e
+    let b0b12 = (b0a12 >> 11 | b0a12 << 21) ^ e
+    d = z12 + (e & f | g & (e | f)) + (b0b12 >> 2 | b0b12 << 30)
+    let b1a13 = (j >> 14 | j << 18) ^ j
+    let b1b13 = (b1a13 >> 5 | b1a13 << 27) ^ j
+    let z13 = c + w[13] + 0x80deb1fe + (b ^ j & (a ^ b)) + (b1b13 >> 6 | b1b13 << 26)
+    g += z13
+    let b0a13 = (d >> 9 | d << 23) ^ d
+    let b0b13 = (b0a13 >> 11 | b0a13 << 21) ^ d
+    c = z13 + (d & e | f & (d | e)) + (b0b13 >> 2 | b0b13 << 30)
+    let b1a14 = (g >> 14 | g << 18) ^ g
+    let b1b14 = (b1a14 >> 5 | b1a14 << 27) ^ g
+    let z14 = b + w[14] + 0x9bdc06a7 + (a ^ g & (j ^ a)) + (b1b14 >> 6 | b1b14 << 26)
+    f += z14
+    let b0a14 = (c >> 9 | c << 23) ^ c
+    let b0b14 = (b0a14 >> 11 | b0a14 << 21) ^ c
+    b = z14 + (c & d | e & (c | d)) + (b0b14 >> 2 | b0b14 << 30)
+    let b1a15 = (f >> 14 | f << 18) ^ f
+    let b1b15 = (b1a15 >> 5 | b1a15 << 27) ^ f
+    let z15 = a + w[15] + 0xc19bf174 + (j ^ f & (g ^ j)) + (b1b15 >> 6 | b1b15 << 26)
+    e += z15
+    let b0a15 = (b >> 9 | b << 23) ^ b
+    let b0b15 = (b0a15 >> 11 | b0a15 << 21) ^ b
+    a = z15 + (b & c | d & (b | c)) + (b0b15 >> 2 | b0b15 << 30)
+    let b1a16 = (e >> 14 | e << 18) ^ e
+    let b1b16 = (b1a16 >> 5 | b1a16 << 27) ^ e
+    let z16 = j + w[16] + 0xe49b69c1 + (g ^ e & (f ^ g)) + (b1b16 >> 6 | b1b16 << 26)
+    d += z16
+    let b0a16 = (a >> 9 | a << 23) ^ a
+    let b0b16 = (b0a16 >> 11 | b0a16 << 21) ^ a
+    j = z16 + (a & b | c & (a | b)) + (b0b16 >> 2 | b0b16 << 30)
+    let b1a17 = (d >> 14 | d << 18) ^ d
+    let b1b17 = (b1a17 >> 5 | b1a17 << 27) ^ d
+    let z17 = g + w[17] + 0xefbe4786 + (f ^ d & (e ^ f)) + (b1b17 >> 6 | b1b17 << 26)
+    c += z17
+    let b0a17 = (j >> 9 | j << 23) ^ j
+    let b0b17 = (b0a17 >> 11 | b0a17 << 21) ^ j
+    g = z17 + (j & a | b & (j | a)) + (b0b17 >> 2 | b0b17 << 30)
+    let b1a18 = (c >> 14 | c << 18) ^ c
+    let b1b18 = (b1a18 >> 5 | b1a18 << 27) ^ c
+    let z18 = f + w[18] + 0x0fc19dc6 + (e ^ c & (d ^ e)) + (b1b18 >> 6 | b1b18 << 26)
+    b += z18
+    let b0a18 = (g >> 9 | g << 23) ^ g
+    let b0b18 = (b0a18 >> 11 | b0a18 << 21) ^ g
+    f = z18 + (g & j | a & (g | j)) + (b0b18 >> 2 | b0b18 << 30)
+    let b1a19 = (b >> 14 | b << 18) ^ b
+    let b1b19 = (b1a19 >> 5 | b1a19 << 27) ^ b
+    let z19 = e + w[19] + 0x240ca1cc + (d ^ b & (c ^ d)) + (b1b19 >> 6 | b1b19 << 26)
+    a += z19
+    let b0a19 = (f >> 9 | f << 23) ^ f
+    let b0b19 = (b0a19 >> 11 | b0a19 << 21) ^ f
+    e = z19 + (f & g | j & (f | g)) + (b0b19 >> 2 | b0b19 << 30)
+    let b1a20 = (a >> 14 | a << 18) ^ a
+    let b1b20 = (b1a20 >> 5 | b1a20 << 27) ^ a
+    let z20 = d + w[20] + 0x2de92c6f + (c ^ a & (b ^ c)) + (b1b20 >> 6 | b1b20 << 26)
+    j += z20
+    let b0a20 = (e >> 9 | e << 23) ^ e
+    let b0b20 = (b0a20 >> 11 | b0a20 << 21) ^ e
+    d = z20 + (e & f | g & (e | f)) + (b0b20 >> 2 | b0b20 << 30)
+    let b1a21 = (j >> 14 | j << 18) ^ j
+    let b1b21 = (b1a21 >> 5 | b1a21 << 27) ^ j
+    let z21 = c + w[21] + 0x4a7484aa + (b ^ j & (a ^ b)) + (b1b21 >> 6 | b1b21 << 26)
+    g += z21
+    let b0a21 = (d >> 9 | d << 23) ^ d
+    let b0b21 = (b0a21 >> 11 | b0a21 << 21) ^ d
+    c = z21 + (d & e | f & (d | e)) + (b0b21 >> 2 | b0b21 << 30)
+    let b1a22 = (g >> 14 | g << 18) ^ g
+    let b1b22 = (b1a22 >> 5 | b1a22 << 27) ^ g
+    let z22 = b + w[22] + 0x5cb0a9dc + (a ^ g & (j ^ a)) + (b1b22 >> 6 | b1b22 << 26)
+    f += z22
+    let b0a22 = (c >> 9 | c << 23) ^ c
+    let b0b22 = (b0a22 >> 11 | b0a22 << 21) ^ c
+    b = z22 + (c & d | e & (c | d)) + (b0b22 >> 2 | b0b22 << 30)
+    let b1a23 = (f >> 14 | f << 18) ^ f
+    let b1b23 = (b1a23 >> 5 | b1a23 << 27) ^ f
+    let z23 = a + w[23] + 0x76f988da + (j ^ f & (g ^ j)) + (b1b23 >> 6 | b1b23 << 26)
+    e += z23
+    let b0a23 = (b >> 9 | b << 23) ^ b
+    let b0b23 = (b0a23 >> 11 | b0a23 << 21) ^ b
+    a = z23 + (b & c | d & (b | c)) + (b0b23 >> 2 | b0b23 << 30)
+    let b1a24 = (e >> 14 | e << 18) ^ e
+    let b1b24 = (b1a24 >> 5 | b1a24 << 27) ^ e
+    let z24 = j + w[24] + 0x983e5152 + (g ^ e & (f ^ g)) + (b1b24 >> 6 | b1b24 << 26)
+    d += z24
+    let b0a24 = (a >> 9 | a << 23) ^ a
+    let b0b24 = (b0a24 >> 11 | b0a24 << 21) ^ a
+    j = z24 + (a & b | c & (a | b)) + (b0b24 >> 2 | b0b24 << 30)
+    let b1a25 = (d >> 14 | d << 18) ^ d
+    let b1b25 = (b1a25 >> 5 | b1a25 << 27) ^ d
+    let z25 = g + w[25] + 0xa831c66d + (f ^ d & (e ^ f)) + (b1b25 >> 6 | b1b25 << 26)
+    c += z25
+    let b0a25 = (j >> 9 | j << 23) ^ j
+    let b0b25 = (b0a25 >> 11 | b0a25 << 21) ^ j
+    g = z25 + (j & a | b & (j | a)) + (b0b25 >> 2 | b0b25 << 30)
+    let b1a26 = (c >> 14 | c << 18) ^ c
+    let b1b26 = (b1a26 >> 5 | b1a26 << 27) ^ c
+    let z26 = f + w[26] + 0xb00327c8 + (e ^ c & (d ^ e)) + (b1b26 >> 6 | b1b26 << 26)
+    b += z26
+    let b0a26 = (g >> 9 | g << 23) ^ g
+    let b0b26 = (b0a26 >> 11 | b0a26 << 21) ^ g
+    f = z26 + (g & j | a & (g | j)) + (b0b26 >> 2 | b0b26 << 30)
+    let b1a27 = (b >> 14 | b << 18) ^ b
+    let b1b27 = (b1a27 >> 5 | b1a27 << 27) ^ b
+    let z27 = e + w[27] + 0xbf597fc7 + (d ^ b & (c ^ d)) + (b1b27 >> 6 | b1b27 << 26)
+    a += z27
+    let b0a27 = (f >> 9 | f << 23) ^ f
+    let b0b27 = (b0a27 >> 11 | b0a27 << 21) ^ f
+    e = z27 + (f & g | j & (f | g)) + (b0b27 >> 2 | b0b27 << 30)
+    let b1a28 = (a >> 14 | a << 18) ^ a
+    let b1b28 = (b1a28 >> 5 | b1a28 << 27) ^ a
+    let z28 = d + w[28] + 0xc6e00bf3 + (c ^ a & (b ^ c)) + (b1b28 >> 6 | b1b28 << 26)
+    j += z28
+    let b0a28 = (e >> 9 | e << 23) ^ e
+    let b0b28 = (b0a28 >> 11 | b0a28 << 21) ^ e
+    d = z28 + (e & f | g & (e | f)) + (b0b28 >> 2 | b0b28 << 30)
+    let b1a29 = (j >> 14 | j << 18) ^ j
+    let b1b29 = (b1a29 >> 5 | b1a29 << 27) ^ j
+    let z29 = c + w[29] + 0xd5a79147 + (b ^ j & (a ^ b)) + (b1b29 >> 6 | b1b29 << 26)
+    g += z29
+    let b0a29 = (d >> 9 | d << 23) ^ d
+    let b0b29 = (b0a29 >> 11 | b0a29 << 21) ^ d
+    c = z29 + (d & e | f & (d | e)) + (b0b29 >> 2 | b0b29 << 30)
+    let b1a30 = (g >> 14 | g << 18) ^ g
+    let b1b30 = (b1a30 >> 5 | b1a30 << 27) ^ g
+    let z30 = b + w[30] + 0x06ca6351 + (a ^ g & (j ^ a)) + (b1b30 >> 6 | b1b30 << 26)
+    f += z30
+    let b0a30 = (c >> 9 | c << 23) ^ c
+    let b0b30 = (b0a30 >> 11 | b0a30 << 21) ^ c
+    b = z30 + (c & d | e & (c | d)) + (b0b30 >> 2 | b0b30 << 30)
+    let b1a31 = (f >> 14 | f << 18) ^ f
+    let b1b31 = (b1a31 >> 5 | b1a31 << 27) ^ f
+    let z31 = a + w[31] + 0x14292967 + (j ^ f & (g ^ j)) + (b1b31 >> 6 | b1b31 << 26)
+    e += z31
+    let b0a31 = (b >> 9 | b << 23) ^ b
+    let b0b31 = (b0a31 >> 11 | b0a31 << 21) ^ b
+    a = z31 + (b & c | d & (b | c)) + (b0b31 >> 2 | b0b31 << 30)
+    let b1a32 = (e >> 14 | e << 18) ^ e
+    let b1b32 = (b1a32 >> 5 | b1a32 << 27) ^ e
+    let z32 = j + w[32] + 0x27b70a85 + (g ^ e & (f ^ g)) + (b1b32 >> 6 | b1b32 << 26)
+    d += z32
+    let b0a32 = (a >> 9 | a << 23) ^ a
+    let b0b32 = (b0a32 >> 11 | b0a32 << 21) ^ a
+    j = z32 + (a & b | c & (a | b)) + (b0b32 >> 2 | b0b32 << 30)
+    let b1a33 = (d >> 14 | d << 18) ^ d
+    let b1b33 = (b1a33 >> 5 | b1a33 << 27) ^ d
+    let z33 = g + w[33] + 0x2e1b2138 + (f ^ d & (e ^ f)) + (b1b33 >> 6 | b1b33 << 26)
+    c += z33
+    let b0a33 = (j >> 9 | j << 23) ^ j
+    let b0b33 = (b0a33 >> 11 | b0a33 << 21) ^ j
+    g = z33 + (j & a | b & (j | a)) + (b0b33 >> 2 | b0b33 << 30)
+    let b1a34 = (c >> 14 | c << 18) ^ c
+    let b1b34 = (b1a34 >> 5 | b1a34 << 27) ^ c
+    let z34 = f + w[34] + 0x4d2c6dfc + (e ^ c & (d ^ e)) + (b1b34 >> 6 | b1b34 << 26)
+    b += z34
+    let b0a34 = (g >> 9 | g << 23) ^ g
+    let b0b34 = (b0a34 >> 11 | b0a34 << 21) ^ g
+    f = z34 + (g & j | a & (g | j)) + (b0b34 >> 2 | b0b34 << 30)
+    let b1a35 = (b >> 14 | b << 18) ^ b
+    let b1b35 = (b1a35 >> 5 | b1a35 << 27) ^ b
+    let z35 = e + w[35] + 0x53380d13 + (d ^ b & (c ^ d)) + (b1b35 >> 6 | b1b35 << 26)
+    a += z35
+    let b0a35 = (f >> 9 | f << 23) ^ f
+    let b0b35 = (b0a35 >> 11 | b0a35 << 21) ^ f
+    e = z35 + (f & g | j & (f | g)) + (b0b35 >> 2 | b0b35 << 30)
+    let b1a36 = (a >> 14 | a << 18) ^ a
+    let b1b36 = (b1a36 >> 5 | b1a36 << 27) ^ a
+    let z36 = d + w[36] + 0x650a7354 + (c ^ a & (b ^ c)) + (b1b36 >> 6 | b1b36 << 26)
+    j += z36
+    let b0a36 = (e >> 9 | e << 23) ^ e
+    let b0b36 = (b0a36 >> 11 | b0a36 << 21) ^ e
+    d = z36 + (e & f | g & (e | f)) + (b0b36 >> 2 | b0b36 << 30)
+    let b1a37 = (j >> 14 | j << 18) ^ j
+    let b1b37 = (b1a37 >> 5 | b1a37 << 27) ^ j
+    let z37 = c + w[37] + 0x766a0abb + (b ^ j & (a ^ b)) + (b1b37 >> 6 | b1b37 << 26)
+    g += z37
+    let b0a37 = (d >> 9 | d << 23) ^ d
+    let b0b37 = (b0a37 >> 11 | b0a37 << 21) ^ d
+    c = z37 + (d & e | f & (d | e)) + (b0b37 >> 2 | b0b37 << 30)
+    let b1a38 = (g >> 14 | g << 18) ^ g
+    let b1b38 = (b1a38 >> 5 | b1a38 << 27) ^ g
+    let z38 = b + w[38] + 0x81c2c92e + (a ^ g & (j ^ a)) + (b1b38 >> 6 | b1b38 << 26)
+    f += z38
+    let b0a38 = (c >> 9 | c << 23) ^ c
+    let b0b38 = (b0a38 >> 11 | b0a38 << 21) ^ c
+    b = z38 + (c & d | e & (c | d)) + (b0b38 >> 2 | b0b38 << 30)
+    let b1a39 = (f >> 14 | f << 18) ^ f
+    let b1b39 = (b1a39 >> 5 | b1a39 << 27) ^ f
+    let z39 = a + w[39] + 0x92722c85 + (j ^ f & (g ^ j)) + (b1b39 >> 6 | b1b39 << 26)
+    e += z39
+    let b0a39 = (b >> 9 | b << 23) ^ b
+    let b0b39 = (b0a39 >> 11 | b0a39 << 21) ^ b
+    a = z39 + (b & c | d & (b | c)) + (b0b39 >> 2 | b0b39 << 30)
+    let b1a40 = (e >> 14 | e << 18) ^ e
+    let b1b40 = (b1a40 >> 5 | b1a40 << 27) ^ e
+    let z40 = j + w[40] + 0xa2bfe8a1 + (g ^ e & (f ^ g)) + (b1b40 >> 6 | b1b40 << 26)
+    d += z40
+    let b0a40 = (a >> 9 | a << 23) ^ a
+    let b0b40 = (b0a40 >> 11 | b0a40 << 21) ^ a
+    j = z40 + (a & b | c & (a | b)) + (b0b40 >> 2 | b0b40 << 30)
+    let b1a41 = (d >> 14 | d << 18) ^ d
+    let b1b41 = (b1a41 >> 5 | b1a41 << 27) ^ d
+    let z41 = g + w[41] + 0xa81a664b + (f ^ d & (e ^ f)) + (b1b41 >> 6 | b1b41 << 26)
+    c += z41
+    let b0a41 = (j >> 9 | j << 23) ^ j
+    let b0b41 = (b0a41 >> 11 | b0a41 << 21) ^ j
+    g = z41 + (j & a | b & (j | a)) + (b0b41 >> 2 | b0b41 << 30)
+    let b1a42 = (c >> 14 | c << 18) ^ c
+    let b1b42 = (b1a42 >> 5 | b1a42 << 27) ^ c
+    let z42 = f + w[42] + 0xc24b8b70 + (e ^ c & (d ^ e)) + (b1b42 >> 6 | b1b42 << 26)
+    b += z42
+    let b0a42 = (g >> 9 | g << 23) ^ g
+    let b0b42 = (b0a42 >> 11 | b0a42 << 21) ^ g
+    f = z42 + (g & j | a & (g | j)) + (b0b42 >> 2 | b0b42 << 30)
+    let b1a43 = (b >> 14 | b << 18) ^ b
+    let b1b43 = (b1a43 >> 5 | b1a43 << 27) ^ b
+    let z43 = e + w[43] + 0xc76c51a3 + (d ^ b & (c ^ d)) + (b1b43 >> 6 | b1b43 << 26)
+    a += z43
+    let b0a43 = (f >> 9 | f << 23) ^ f
+    let b0b43 = (b0a43 >> 11 | b0a43 << 21) ^ f
+    e = z43 + (f & g | j & (f | g)) + (b0b43 >> 2 | b0b43 << 30)
+    let b1a44 = (a >> 14 | a << 18) ^ a
+    let b1b44 = (b1a44 >> 5 | b1a44 << 27) ^ a
+    let z44 = d + w[44] + 0xd192e819 + (c ^ a & (b ^ c)) + (b1b44 >> 6 | b1b44 << 26)
+    j += z44
+    let b0a44 = (e >> 9 | e << 23) ^ e
+    let b0b44 = (b0a44 >> 11 | b0a44 << 21) ^ e
+    d = z44 + (e & f | g & (e | f)) + (b0b44 >> 2 | b0b44 << 30)
+    let b1a45 = (j >> 14 | j << 18) ^ j
+    let b1b45 = (b1a45 >> 5 | b1a45 << 27) ^ j
+    let z45 = c + w[45] + 0xd6990624 + (b ^ j & (a ^ b)) + (b1b45 >> 6 | b1b45 << 26)
+    g += z45
+    let b0a45 = (d >> 9 | d << 23) ^ d
+    let b0b45 = (b0a45 >> 11 | b0a45 << 21) ^ d
+    c = z45 + (d & e | f & (d | e)) + (b0b45 >> 2 | b0b45 << 30)
+    let b1a46 = (g >> 14 | g << 18) ^ g
+    let b1b46 = (b1a46 >> 5 | b1a46 << 27) ^ g
+    let z46 = b + w[46] + 0xf40e3585 + (a ^ g & (j ^ a)) + (b1b46 >> 6 | b1b46 << 26)
+    f += z46
+    let b0a46 = (c >> 9 | c << 23) ^ c
+    let b0b46 = (b0a46 >> 11 | b0a46 << 21) ^ c
+    b = z46 + (c & d | e & (c | d)) + (b0b46 >> 2 | b0b46 << 30)
+    let b1a47 = (f >> 14 | f << 18) ^ f
+    let b1b47 = (b1a47 >> 5 | b1a47 << 27) ^ f
+    let z47 = a + w[47] + 0x106aa070 + (j ^ f & (g ^ j)) + (b1b47 >> 6 | b1b47 << 26)
+    e += z47
+    let b0a47 = (b >> 9 | b << 23) ^ b
+    let b0b47 = (b0a47 >> 11 | b0a47 << 21) ^ b
+    a = z47 + (b & c | d & (b | c)) + (b0b47 >> 2 | b0b47 << 30)
+    let b1a48 = (e >> 14 | e << 18) ^ e
+    let b1b48 = (b1a48 >> 5 | b1a48 << 27) ^ e
+    let z48 = j + w[48] + 0x19a4c116 + (g ^ e & (f ^ g)) + (b1b48 >> 6 | b1b48 << 26)
+    d += z48
+    let b0a48 = (a >> 9 | a << 23) ^ a
+    let b0b48 = (b0a48 >> 11 | b0a48 << 21) ^ a
+    j = z48 + (a & b | c & (a | b)) + (b0b48 >> 2 | b0b48 << 30)
+    let b1a49 = (d >> 14 | d << 18) ^ d
+    let b1b49 = (b1a49 >> 5 | b1a49 << 27) ^ d
+    let z49 = g + w[49] + 0x1e376c08 + (f ^ d & (e ^ f)) + (b1b49 >> 6 | b1b49 << 26)
+    c += z49
+    let b0a49 = (j >> 9 | j << 23) ^ j
+    let b0b49 = (b0a49 >> 11 | b0a49 << 21) ^ j
+    g = z49 + (j & a | b & (j | a)) + (b0b49 >> 2 | b0b49 << 30)
+    let b1a50 = (c >> 14 | c << 18) ^ c
+    let b1b50 = (b1a50 >> 5 | b1a50 << 27) ^ c
+    let z50 = f + w[50] + 0x2748774c + (e ^ c & (d ^ e)) + (b1b50 >> 6 | b1b50 << 26)
+    b += z50
+    let b0a50 = (g >> 9 | g << 23) ^ g
+    let b0b50 = (b0a50 >> 11 | b0a50 << 21) ^ g
+    f = z50 + (g & j | a & (g | j)) + (b0b50 >> 2 | b0b50 << 30)
+    let b1a51 = (b >> 14 | b << 18) ^ b
+    let b1b51 = (b1a51 >> 5 | b1a51 << 27) ^ b
+    let z51 = e + w[51] + 0x34b0bcb5 + (d ^ b & (c ^ d)) + (b1b51 >> 6 | b1b51 << 26)
+    a += z51
+    let b0a51 = (f >> 9 | f << 23) ^ f
+    let b0b51 = (b0a51 >> 11 | b0a51 << 21) ^ f
+    e = z51 + (f & g | j & (f | g)) + (b0b51 >> 2 | b0b51 << 30)
+    let b1a52 = (a >> 14 | a << 18) ^ a
+    let b1b52 = (b1a52 >> 5 | b1a52 << 27) ^ a
+    let z52 = d + w[52] + 0x391c0cb3 + (c ^ a & (b ^ c)) + (b1b52 >> 6 | b1b52 << 26)
+    j += z52
+    let b0a52 = (e >> 9 | e << 23) ^ e
+    let b0b52 = (b0a52 >> 11 | b0a52 << 21) ^ e
+    d = z52 + (e & f | g & (e | f)) + (b0b52 >> 2 | b0b52 << 30)
+    let b1a53 = (j >> 14 | j << 18) ^ j
+    let b1b53 = (b1a53 >> 5 | b1a53 << 27) ^ j
+    let z53 = c + w[53] + 0x4ed8aa4a + (b ^ j & (a ^ b)) + (b1b53 >> 6 | b1b53 << 26)
+    g += z53
+    let b0a53 = (d >> 9 | d << 23) ^ d
+    let b0b53 = (b0a53 >> 11 | b0a53 << 21) ^ d
+    c = z53 + (d & e | f & (d | e)) + (b0b53 >> 2 | b0b53 << 30)
+    let b1a54 = (g >> 14 | g << 18) ^ g
+    let b1b54 = (b1a54 >> 5 | b1a54 << 27) ^ g
+    let z54 = b + w[54] + 0x5b9cca4f + (a ^ g & (j ^ a)) + (b1b54 >> 6 | b1b54 << 26)
+    f += z54
+    let b0a54 = (c >> 9 | c << 23) ^ c
+    let b0b54 = (b0a54 >> 11 | b0a54 << 21) ^ c
+    b = z54 + (c & d | e & (c | d)) + (b0b54 >> 2 | b0b54 << 30)
+    let b1a55 = (f >> 14 | f << 18) ^ f
+    let b1b55 = (b1a55 >> 5 | b1a55 << 27) ^ f
+    let z55 = a + w[55] + 0x682e6ff3 + (j ^ f & (g ^ j)) + (b1b55 >> 6 | b1b55 << 26)
+    e += z55
+    let b0a55 = (b >> 9 | b << 23) ^ b
+    let b0b55 = (b0a55 >> 11 | b0a55 << 21) ^ b
+    a = z55 + (b & c | d & (b | c)) + (b0b55 >> 2 | b0b55 << 30)
+    let b1a56 = (e >> 14 | e << 18) ^ e
+    let b1b56 = (b1a56 >> 5 | b1a56 << 27) ^ e
+    let z56 = j + w[56] + 0x748f82ee + (g ^ e & (f ^ g)) + (b1b56 >> 6 | b1b56 << 26)
+    d += z56
+    let b0a56 = (a >> 9 | a << 23) ^ a
+    let b0b56 = (b0a56 >> 11 | b0a56 << 21) ^ a
+    j = z56 + (a & b | c & (a | b)) + (b0b56 >> 2 | b0b56 << 30)
+    let b1a57 = (d >> 14 | d << 18) ^ d
+    let b1b57 = (b1a57 >> 5 | b1a57 << 27) ^ d
+    let z57 = g + w[57] + 0x78a5636f + (f ^ d & (e ^ f)) + (b1b57 >> 6 | b1b57 << 26)
+    c += z57
+    let b0a57 = (j >> 9 | j << 23) ^ j
+    let b0b57 = (b0a57 >> 11 | b0a57 << 21) ^ j
+    g = z57 + (j & a | b & (j | a)) + (b0b57 >> 2 | b0b57 << 30)
+    let b1a58 = (c >> 14 | c << 18) ^ c
+    let b1b58 = (b1a58 >> 5 | b1a58 << 27) ^ c
+    let z58 = f + w[58] + 0x84c87814 + (e ^ c & (d ^ e)) + (b1b58 >> 6 | b1b58 << 26)
+    b += z58
+    let b0a58 = (g >> 9 | g << 23) ^ g
+    let b0b58 = (b0a58 >> 11 | b0a58 << 21) ^ g
+    f = z58 + (g & j | a & (g | j)) + (b0b58 >> 2 | b0b58 << 30)
+    let b1a59 = (b >> 14 | b << 18) ^ b
+    let b1b59 = (b1a59 >> 5 | b1a59 << 27) ^ b
+    let z59 = e + w[59] + 0x8cc70208 + (d ^ b & (c ^ d)) + (b1b59 >> 6 | b1b59 << 26)
+    a += z59
+    let b0a59 = (f >> 9 | f << 23) ^ f
+    let b0b59 = (b0a59 >> 11 | b0a59 << 21) ^ f
+    e = z59 + (f & g | j & (f | g)) + (b0b59 >> 2 | b0b59 << 30)
+    let b1a60 = (a >> 14 | a << 18) ^ a
+    let b1b60 = (b1a60 >> 5 | b1a60 << 27) ^ a
+    let z60 = d + w[60] + 0x90befffa + (c ^ a & (b ^ c)) + (b1b60 >> 6 | b1b60 << 26)
+    j += z60
+    let b0a60 = (e >> 9 | e << 23) ^ e
+    let b0b60 = (b0a60 >> 11 | b0a60 << 21) ^ e
+    d = z60 + (e & f | g & (e | f)) + (b0b60 >> 2 | b0b60 << 30)
+    let b1a61 = (j >> 14 | j << 18) ^ j
+    let b1b61 = (b1a61 >> 5 | b1a61 << 27) ^ j
+    let z61 = c + w[61] + 0xa4506ceb + (b ^ j & (a ^ b)) + (b1b61 >> 6 | b1b61 << 26)
+    g += z61
+    let b0a61 = (d >> 9 | d << 23) ^ d
+    let b0b61 = (b0a61 >> 11 | b0a61 << 21) ^ d
+    c = z61 + (d & e | f & (d | e)) + (b0b61 >> 2 | b0b61 << 30)
+    let b1a62 = (g >> 14 | g << 18) ^ g
+    let b1b62 = (b1a62 >> 5 | b1a62 << 27) ^ g
+    let z62 = b + w[62] + 0xbef9a3f7 + (a ^ g & (j ^ a)) + (b1b62 >> 6 | b1b62 << 26)
+    f += z62
+    let b0a62 = (c >> 9 | c << 23) ^ c
+    let b0b62 = (b0a62 >> 11 | b0a62 << 21) ^ c
+    b = z62 + (c & d | e & (c | d)) + (b0b62 >> 2 | b0b62 << 30)
+    let b1a63 = (f >> 14 | f << 18) ^ f
+    let b1b63 = (b1a63 >> 5 | b1a63 << 27) ^ f
+    let z63 = a + w[63] + 0xc67178f2 + (j ^ f & (g ^ j)) + (b1b63 >> 6 | b1b63 << 26)
+    e += z63
+    let b0a63 = (b >> 9 | b << 23) ^ b
+    let b0b63 = (b0a63 >> 11 | b0a63 << 21) ^ b
+    a = z63 + (b & c | d & (b | c)) + (b0b63 >> 2 | b0b63 << 30)
+    h0 += a
+    h1 += b
+    h2 += c
+    h3 += d
+    h4 += e
+    h5 += f
+    h6 += g
+    h7 += j
+    h[0] = h0 as wrapping[u64]
+    h[1] = h1 as wrapping[u64]
+    h[2] = h2 as wrapping[u64]
+    h[3] = h3 as wrapping[u64]
+    h[4] = h4 as wrapping[u64]
+    h[5] = h5 as wrapping[u64]
+    h[6] = h6 as wrapping[u64]
+    h[7] = h7 as wrapping[u64]
 }
 
-// FIPS 180-4 §6.2.2: the schedule and the eight working words add
-// modulo 2^32. The caller chooses the IV and truncation for SHA-224.
-fn sha256_compress(mut state: Digest) {
-    var i = 16
-    while i < 64 {
-        let x = state.w32[i - 15]
-        let y = state.w32[i - 2]
-        let s0 = sha256_rotr(x, 7) ^ sha256_rotr(x, 18) ^ x >> 3
-        let s1 = sha256_rotr(y, 17) ^ sha256_rotr(y, 19) ^ y >> 10
-        state.w32[i] = state.w32[i - 16] + s0 + state.w32[i - 7] + s1
-        i += 1
+// FIPS 180-4 §6.2.2: full 64-byte blocks directly from src with zero bounds checks.
+fn sha256_blocks(mut h: List[wrapping[u64]], mut w: List[wrapping[u32]], src: List[byte]) -> int {
+    let total = src.len
+    if total < 64 || h.len < 8 || w.len != 64 {
+        return 0
     }
-    var a = state.h[0] as wrapping[u32]
-    var b = state.h[1] as wrapping[u32]
-    var c = state.h[2] as wrapping[u32]
-    var d = state.h[3] as wrapping[u32]
-    var e = state.h[4] as wrapping[u32]
-    var f = state.h[5] as wrapping[u32]
-    var g = state.h[6] as wrapping[u32]
-    var h = state.h[7] as wrapping[u32]
-    i = 0
-    while i < 64 {
-        let s1 = sha256_rotr(e, 6) ^ sha256_rotr(e, 11) ^ sha256_rotr(e, 25)
-        let ch = g ^ e & (f ^ g)
-        let t1 = h + s1 + ch + state.k[i] as wrapping[u32] + state.w32[i]
-        let s0 = sha256_rotr(a, 2) ^ sha256_rotr(a, 13) ^ sha256_rotr(a, 22)
-        let maj = a & b ^ a & c ^ b & c
-        let t2 = s0 + maj
-        h = g
-        g = f
-        f = e
-        e = d + t1
-        d = c
-        c = b
-        b = a
-        a = t1 + t2
-        i += 1
+    var h0 = h[0] as wrapping[u32]
+    var h1 = h[1] as wrapping[u32]
+    var h2 = h[2] as wrapping[u32]
+    var h3 = h[3] as wrapping[u32]
+    var h4 = h[4] as wrapping[u32]
+    var h5 = h[5] as wrapping[u32]
+    var h6 = h[6] as wrapping[u32]
+    var h7 = h[7] as wrapping[u32]
+    var at = 0
+    let stop = total - 64
+    while at <= stop {
+        w[0] = src[at] as int as wrapping[u32] << 24 |
+            src[at + 1] as int as wrapping[u32] << 16 |
+            src[at + 2] as int as wrapping[u32] << 8 |
+            src[at + 3] as int as wrapping[u32]
+        w[1] = src[at + 4] as int as wrapping[u32] << 24 |
+            src[at + 5] as int as wrapping[u32] << 16 |
+            src[at + 6] as int as wrapping[u32] << 8 |
+            src[at + 7] as int as wrapping[u32]
+        w[2] = src[at + 8] as int as wrapping[u32] << 24 |
+            src[at + 9] as int as wrapping[u32] << 16 |
+            src[at + 10] as int as wrapping[u32] << 8 |
+            src[at + 11] as int as wrapping[u32]
+        w[3] = src[at + 12] as int as wrapping[u32] << 24 |
+            src[at + 13] as int as wrapping[u32] << 16 |
+            src[at + 14] as int as wrapping[u32] << 8 |
+            src[at + 15] as int as wrapping[u32]
+        w[4] = src[at + 16] as int as wrapping[u32] << 24 |
+            src[at + 17] as int as wrapping[u32] << 16 |
+            src[at + 18] as int as wrapping[u32] << 8 |
+            src[at + 19] as int as wrapping[u32]
+        w[5] = src[at + 20] as int as wrapping[u32] << 24 |
+            src[at + 21] as int as wrapping[u32] << 16 |
+            src[at + 22] as int as wrapping[u32] << 8 |
+            src[at + 23] as int as wrapping[u32]
+        w[6] = src[at + 24] as int as wrapping[u32] << 24 |
+            src[at + 25] as int as wrapping[u32] << 16 |
+            src[at + 26] as int as wrapping[u32] << 8 |
+            src[at + 27] as int as wrapping[u32]
+        w[7] = src[at + 28] as int as wrapping[u32] << 24 |
+            src[at + 29] as int as wrapping[u32] << 16 |
+            src[at + 30] as int as wrapping[u32] << 8 |
+            src[at + 31] as int as wrapping[u32]
+        w[8] = src[at + 32] as int as wrapping[u32] << 24 |
+            src[at + 33] as int as wrapping[u32] << 16 |
+            src[at + 34] as int as wrapping[u32] << 8 |
+            src[at + 35] as int as wrapping[u32]
+        w[9] = src[at + 36] as int as wrapping[u32] << 24 |
+            src[at + 37] as int as wrapping[u32] << 16 |
+            src[at + 38] as int as wrapping[u32] << 8 |
+            src[at + 39] as int as wrapping[u32]
+        w[10] = src[at + 40] as int as wrapping[u32] << 24 |
+            src[at + 41] as int as wrapping[u32] << 16 |
+            src[at + 42] as int as wrapping[u32] << 8 |
+            src[at + 43] as int as wrapping[u32]
+        w[11] = src[at + 44] as int as wrapping[u32] << 24 |
+            src[at + 45] as int as wrapping[u32] << 16 |
+            src[at + 46] as int as wrapping[u32] << 8 |
+            src[at + 47] as int as wrapping[u32]
+        w[12] = src[at + 48] as int as wrapping[u32] << 24 |
+            src[at + 49] as int as wrapping[u32] << 16 |
+            src[at + 50] as int as wrapping[u32] << 8 |
+            src[at + 51] as int as wrapping[u32]
+        w[13] = src[at + 52] as int as wrapping[u32] << 24 |
+            src[at + 53] as int as wrapping[u32] << 16 |
+            src[at + 54] as int as wrapping[u32] << 8 |
+            src[at + 55] as int as wrapping[u32]
+        w[14] = src[at + 56] as int as wrapping[u32] << 24 |
+            src[at + 57] as int as wrapping[u32] << 16 |
+            src[at + 58] as int as wrapping[u32] << 8 |
+            src[at + 59] as int as wrapping[u32]
+        w[15] = src[at + 60] as int as wrapping[u32] << 24 |
+            src[at + 61] as int as wrapping[u32] << 16 |
+            src[at + 62] as int as wrapping[u32] << 8 |
+            src[at + 63] as int as wrapping[u32]
+        var si = 0
+        while si <= 44 {
+            let x0 = w[si + 1]
+            let y0 = w[si + 14]
+            let p0 = (x0 >> 11 | x0 << 21) ^ x0
+            let q0 = (y0 >> 2 | y0 << 30) ^ y0
+            let s0_0 = (p0 >> 7 | p0 << 25) ^ x0 >> 3
+            let s1_0 = (q0 >> 17 | q0 << 15) ^ y0 >> 10
+            w[si + 16] = w[si] + s0_0 + w[si + 9] + s1_0
+            let x1 = w[si + 2]
+            let y1 = w[si + 15]
+            let p1 = (x1 >> 11 | x1 << 21) ^ x1
+            let q1 = (y1 >> 2 | y1 << 30) ^ y1
+            let s0_1 = (p1 >> 7 | p1 << 25) ^ x1 >> 3
+            let s1_1 = (q1 >> 17 | q1 << 15) ^ y1 >> 10
+            w[si + 17] = w[si + 1] + s0_1 + w[si + 10] + s1_1
+            let x2 = w[si + 3]
+            let y2 = w[si + 16]
+            let p2 = (x2 >> 11 | x2 << 21) ^ x2
+            let q2 = (y2 >> 2 | y2 << 30) ^ y2
+            let s0_2 = (p2 >> 7 | p2 << 25) ^ x2 >> 3
+            let s1_2 = (q2 >> 17 | q2 << 15) ^ y2 >> 10
+            w[si + 18] = w[si + 2] + s0_2 + w[si + 11] + s1_2
+            let x3 = w[si + 4]
+            let y3 = w[si + 17]
+            let p3 = (x3 >> 11 | x3 << 21) ^ x3
+            let q3 = (y3 >> 2 | y3 << 30) ^ y3
+            let s0_3 = (p3 >> 7 | p3 << 25) ^ x3 >> 3
+            let s1_3 = (q3 >> 17 | q3 << 15) ^ y3 >> 10
+            w[si + 19] = w[si + 3] + s0_3 + w[si + 12] + s1_3
+            si += 4
+        }
+        var a = h0
+        var b = h1
+        var c = h2
+        var d = h3
+        var e = h4
+        var f = h5
+        var g = h6
+        var j = h7
+        let b1a0 = (e >> 14 | e << 18) ^ e
+        let b1b0 = (b1a0 >> 5 | b1a0 << 27) ^ e
+        let z0 = j + w[0] + 0x428a2f98 + (g ^ e & (f ^ g)) + (b1b0 >> 6 | b1b0 << 26)
+        d += z0
+        let b0a0 = (a >> 9 | a << 23) ^ a
+        let b0b0 = (b0a0 >> 11 | b0a0 << 21) ^ a
+        j = z0 + (a & b | c & (a | b)) + (b0b0 >> 2 | b0b0 << 30)
+        let b1a1 = (d >> 14 | d << 18) ^ d
+        let b1b1 = (b1a1 >> 5 | b1a1 << 27) ^ d
+        let z1 = g + w[1] + 0x71374491 + (f ^ d & (e ^ f)) + (b1b1 >> 6 | b1b1 << 26)
+        c += z1
+        let b0a1 = (j >> 9 | j << 23) ^ j
+        let b0b1 = (b0a1 >> 11 | b0a1 << 21) ^ j
+        g = z1 + (j & a | b & (j | a)) + (b0b1 >> 2 | b0b1 << 30)
+        let b1a2 = (c >> 14 | c << 18) ^ c
+        let b1b2 = (b1a2 >> 5 | b1a2 << 27) ^ c
+        let z2 = f + w[2] + 0xb5c0fbcf + (e ^ c & (d ^ e)) + (b1b2 >> 6 | b1b2 << 26)
+        b += z2
+        let b0a2 = (g >> 9 | g << 23) ^ g
+        let b0b2 = (b0a2 >> 11 | b0a2 << 21) ^ g
+        f = z2 + (g & j | a & (g | j)) + (b0b2 >> 2 | b0b2 << 30)
+        let b1a3 = (b >> 14 | b << 18) ^ b
+        let b1b3 = (b1a3 >> 5 | b1a3 << 27) ^ b
+        let z3 = e + w[3] + 0xe9b5dba5 + (d ^ b & (c ^ d)) + (b1b3 >> 6 | b1b3 << 26)
+        a += z3
+        let b0a3 = (f >> 9 | f << 23) ^ f
+        let b0b3 = (b0a3 >> 11 | b0a3 << 21) ^ f
+        e = z3 + (f & g | j & (f | g)) + (b0b3 >> 2 | b0b3 << 30)
+        let b1a4 = (a >> 14 | a << 18) ^ a
+        let b1b4 = (b1a4 >> 5 | b1a4 << 27) ^ a
+        let z4 = d + w[4] + 0x3956c25b + (c ^ a & (b ^ c)) + (b1b4 >> 6 | b1b4 << 26)
+        j += z4
+        let b0a4 = (e >> 9 | e << 23) ^ e
+        let b0b4 = (b0a4 >> 11 | b0a4 << 21) ^ e
+        d = z4 + (e & f | g & (e | f)) + (b0b4 >> 2 | b0b4 << 30)
+        let b1a5 = (j >> 14 | j << 18) ^ j
+        let b1b5 = (b1a5 >> 5 | b1a5 << 27) ^ j
+        let z5 = c + w[5] + 0x59f111f1 + (b ^ j & (a ^ b)) + (b1b5 >> 6 | b1b5 << 26)
+        g += z5
+        let b0a5 = (d >> 9 | d << 23) ^ d
+        let b0b5 = (b0a5 >> 11 | b0a5 << 21) ^ d
+        c = z5 + (d & e | f & (d | e)) + (b0b5 >> 2 | b0b5 << 30)
+        let b1a6 = (g >> 14 | g << 18) ^ g
+        let b1b6 = (b1a6 >> 5 | b1a6 << 27) ^ g
+        let z6 = b + w[6] + 0x923f82a4 + (a ^ g & (j ^ a)) + (b1b6 >> 6 | b1b6 << 26)
+        f += z6
+        let b0a6 = (c >> 9 | c << 23) ^ c
+        let b0b6 = (b0a6 >> 11 | b0a6 << 21) ^ c
+        b = z6 + (c & d | e & (c | d)) + (b0b6 >> 2 | b0b6 << 30)
+        let b1a7 = (f >> 14 | f << 18) ^ f
+        let b1b7 = (b1a7 >> 5 | b1a7 << 27) ^ f
+        let z7 = a + w[7] + 0xab1c5ed5 + (j ^ f & (g ^ j)) + (b1b7 >> 6 | b1b7 << 26)
+        e += z7
+        let b0a7 = (b >> 9 | b << 23) ^ b
+        let b0b7 = (b0a7 >> 11 | b0a7 << 21) ^ b
+        a = z7 + (b & c | d & (b | c)) + (b0b7 >> 2 | b0b7 << 30)
+        let b1a8 = (e >> 14 | e << 18) ^ e
+        let b1b8 = (b1a8 >> 5 | b1a8 << 27) ^ e
+        let z8 = j + w[8] + 0xd807aa98 + (g ^ e & (f ^ g)) + (b1b8 >> 6 | b1b8 << 26)
+        d += z8
+        let b0a8 = (a >> 9 | a << 23) ^ a
+        let b0b8 = (b0a8 >> 11 | b0a8 << 21) ^ a
+        j = z8 + (a & b | c & (a | b)) + (b0b8 >> 2 | b0b8 << 30)
+        let b1a9 = (d >> 14 | d << 18) ^ d
+        let b1b9 = (b1a9 >> 5 | b1a9 << 27) ^ d
+        let z9 = g + w[9] + 0x12835b01 + (f ^ d & (e ^ f)) + (b1b9 >> 6 | b1b9 << 26)
+        c += z9
+        let b0a9 = (j >> 9 | j << 23) ^ j
+        let b0b9 = (b0a9 >> 11 | b0a9 << 21) ^ j
+        g = z9 + (j & a | b & (j | a)) + (b0b9 >> 2 | b0b9 << 30)
+        let b1a10 = (c >> 14 | c << 18) ^ c
+        let b1b10 = (b1a10 >> 5 | b1a10 << 27) ^ c
+        let z10 = f + w[10] + 0x243185be + (e ^ c & (d ^ e)) + (b1b10 >> 6 | b1b10 << 26)
+        b += z10
+        let b0a10 = (g >> 9 | g << 23) ^ g
+        let b0b10 = (b0a10 >> 11 | b0a10 << 21) ^ g
+        f = z10 + (g & j | a & (g | j)) + (b0b10 >> 2 | b0b10 << 30)
+        let b1a11 = (b >> 14 | b << 18) ^ b
+        let b1b11 = (b1a11 >> 5 | b1a11 << 27) ^ b
+        let z11 = e + w[11] + 0x550c7dc3 + (d ^ b & (c ^ d)) + (b1b11 >> 6 | b1b11 << 26)
+        a += z11
+        let b0a11 = (f >> 9 | f << 23) ^ f
+        let b0b11 = (b0a11 >> 11 | b0a11 << 21) ^ f
+        e = z11 + (f & g | j & (f | g)) + (b0b11 >> 2 | b0b11 << 30)
+        let b1a12 = (a >> 14 | a << 18) ^ a
+        let b1b12 = (b1a12 >> 5 | b1a12 << 27) ^ a
+        let z12 = d + w[12] + 0x72be5d74 + (c ^ a & (b ^ c)) + (b1b12 >> 6 | b1b12 << 26)
+        j += z12
+        let b0a12 = (e >> 9 | e << 23) ^ e
+        let b0b12 = (b0a12 >> 11 | b0a12 << 21) ^ e
+        d = z12 + (e & f | g & (e | f)) + (b0b12 >> 2 | b0b12 << 30)
+        let b1a13 = (j >> 14 | j << 18) ^ j
+        let b1b13 = (b1a13 >> 5 | b1a13 << 27) ^ j
+        let z13 = c + w[13] + 0x80deb1fe + (b ^ j & (a ^ b)) + (b1b13 >> 6 | b1b13 << 26)
+        g += z13
+        let b0a13 = (d >> 9 | d << 23) ^ d
+        let b0b13 = (b0a13 >> 11 | b0a13 << 21) ^ d
+        c = z13 + (d & e | f & (d | e)) + (b0b13 >> 2 | b0b13 << 30)
+        let b1a14 = (g >> 14 | g << 18) ^ g
+        let b1b14 = (b1a14 >> 5 | b1a14 << 27) ^ g
+        let z14 = b + w[14] + 0x9bdc06a7 + (a ^ g & (j ^ a)) + (b1b14 >> 6 | b1b14 << 26)
+        f += z14
+        let b0a14 = (c >> 9 | c << 23) ^ c
+        let b0b14 = (b0a14 >> 11 | b0a14 << 21) ^ c
+        b = z14 + (c & d | e & (c | d)) + (b0b14 >> 2 | b0b14 << 30)
+        let b1a15 = (f >> 14 | f << 18) ^ f
+        let b1b15 = (b1a15 >> 5 | b1a15 << 27) ^ f
+        let z15 = a + w[15] + 0xc19bf174 + (j ^ f & (g ^ j)) + (b1b15 >> 6 | b1b15 << 26)
+        e += z15
+        let b0a15 = (b >> 9 | b << 23) ^ b
+        let b0b15 = (b0a15 >> 11 | b0a15 << 21) ^ b
+        a = z15 + (b & c | d & (b | c)) + (b0b15 >> 2 | b0b15 << 30)
+        let b1a16 = (e >> 14 | e << 18) ^ e
+        let b1b16 = (b1a16 >> 5 | b1a16 << 27) ^ e
+        let z16 = j + w[16] + 0xe49b69c1 + (g ^ e & (f ^ g)) + (b1b16 >> 6 | b1b16 << 26)
+        d += z16
+        let b0a16 = (a >> 9 | a << 23) ^ a
+        let b0b16 = (b0a16 >> 11 | b0a16 << 21) ^ a
+        j = z16 + (a & b | c & (a | b)) + (b0b16 >> 2 | b0b16 << 30)
+        let b1a17 = (d >> 14 | d << 18) ^ d
+        let b1b17 = (b1a17 >> 5 | b1a17 << 27) ^ d
+        let z17 = g + w[17] + 0xefbe4786 + (f ^ d & (e ^ f)) + (b1b17 >> 6 | b1b17 << 26)
+        c += z17
+        let b0a17 = (j >> 9 | j << 23) ^ j
+        let b0b17 = (b0a17 >> 11 | b0a17 << 21) ^ j
+        g = z17 + (j & a | b & (j | a)) + (b0b17 >> 2 | b0b17 << 30)
+        let b1a18 = (c >> 14 | c << 18) ^ c
+        let b1b18 = (b1a18 >> 5 | b1a18 << 27) ^ c
+        let z18 = f + w[18] + 0x0fc19dc6 + (e ^ c & (d ^ e)) + (b1b18 >> 6 | b1b18 << 26)
+        b += z18
+        let b0a18 = (g >> 9 | g << 23) ^ g
+        let b0b18 = (b0a18 >> 11 | b0a18 << 21) ^ g
+        f = z18 + (g & j | a & (g | j)) + (b0b18 >> 2 | b0b18 << 30)
+        let b1a19 = (b >> 14 | b << 18) ^ b
+        let b1b19 = (b1a19 >> 5 | b1a19 << 27) ^ b
+        let z19 = e + w[19] + 0x240ca1cc + (d ^ b & (c ^ d)) + (b1b19 >> 6 | b1b19 << 26)
+        a += z19
+        let b0a19 = (f >> 9 | f << 23) ^ f
+        let b0b19 = (b0a19 >> 11 | b0a19 << 21) ^ f
+        e = z19 + (f & g | j & (f | g)) + (b0b19 >> 2 | b0b19 << 30)
+        let b1a20 = (a >> 14 | a << 18) ^ a
+        let b1b20 = (b1a20 >> 5 | b1a20 << 27) ^ a
+        let z20 = d + w[20] + 0x2de92c6f + (c ^ a & (b ^ c)) + (b1b20 >> 6 | b1b20 << 26)
+        j += z20
+        let b0a20 = (e >> 9 | e << 23) ^ e
+        let b0b20 = (b0a20 >> 11 | b0a20 << 21) ^ e
+        d = z20 + (e & f | g & (e | f)) + (b0b20 >> 2 | b0b20 << 30)
+        let b1a21 = (j >> 14 | j << 18) ^ j
+        let b1b21 = (b1a21 >> 5 | b1a21 << 27) ^ j
+        let z21 = c + w[21] + 0x4a7484aa + (b ^ j & (a ^ b)) + (b1b21 >> 6 | b1b21 << 26)
+        g += z21
+        let b0a21 = (d >> 9 | d << 23) ^ d
+        let b0b21 = (b0a21 >> 11 | b0a21 << 21) ^ d
+        c = z21 + (d & e | f & (d | e)) + (b0b21 >> 2 | b0b21 << 30)
+        let b1a22 = (g >> 14 | g << 18) ^ g
+        let b1b22 = (b1a22 >> 5 | b1a22 << 27) ^ g
+        let z22 = b + w[22] + 0x5cb0a9dc + (a ^ g & (j ^ a)) + (b1b22 >> 6 | b1b22 << 26)
+        f += z22
+        let b0a22 = (c >> 9 | c << 23) ^ c
+        let b0b22 = (b0a22 >> 11 | b0a22 << 21) ^ c
+        b = z22 + (c & d | e & (c | d)) + (b0b22 >> 2 | b0b22 << 30)
+        let b1a23 = (f >> 14 | f << 18) ^ f
+        let b1b23 = (b1a23 >> 5 | b1a23 << 27) ^ f
+        let z23 = a + w[23] + 0x76f988da + (j ^ f & (g ^ j)) + (b1b23 >> 6 | b1b23 << 26)
+        e += z23
+        let b0a23 = (b >> 9 | b << 23) ^ b
+        let b0b23 = (b0a23 >> 11 | b0a23 << 21) ^ b
+        a = z23 + (b & c | d & (b | c)) + (b0b23 >> 2 | b0b23 << 30)
+        let b1a24 = (e >> 14 | e << 18) ^ e
+        let b1b24 = (b1a24 >> 5 | b1a24 << 27) ^ e
+        let z24 = j + w[24] + 0x983e5152 + (g ^ e & (f ^ g)) + (b1b24 >> 6 | b1b24 << 26)
+        d += z24
+        let b0a24 = (a >> 9 | a << 23) ^ a
+        let b0b24 = (b0a24 >> 11 | b0a24 << 21) ^ a
+        j = z24 + (a & b | c & (a | b)) + (b0b24 >> 2 | b0b24 << 30)
+        let b1a25 = (d >> 14 | d << 18) ^ d
+        let b1b25 = (b1a25 >> 5 | b1a25 << 27) ^ d
+        let z25 = g + w[25] + 0xa831c66d + (f ^ d & (e ^ f)) + (b1b25 >> 6 | b1b25 << 26)
+        c += z25
+        let b0a25 = (j >> 9 | j << 23) ^ j
+        let b0b25 = (b0a25 >> 11 | b0a25 << 21) ^ j
+        g = z25 + (j & a | b & (j | a)) + (b0b25 >> 2 | b0b25 << 30)
+        let b1a26 = (c >> 14 | c << 18) ^ c
+        let b1b26 = (b1a26 >> 5 | b1a26 << 27) ^ c
+        let z26 = f + w[26] + 0xb00327c8 + (e ^ c & (d ^ e)) + (b1b26 >> 6 | b1b26 << 26)
+        b += z26
+        let b0a26 = (g >> 9 | g << 23) ^ g
+        let b0b26 = (b0a26 >> 11 | b0a26 << 21) ^ g
+        f = z26 + (g & j | a & (g | j)) + (b0b26 >> 2 | b0b26 << 30)
+        let b1a27 = (b >> 14 | b << 18) ^ b
+        let b1b27 = (b1a27 >> 5 | b1a27 << 27) ^ b
+        let z27 = e + w[27] + 0xbf597fc7 + (d ^ b & (c ^ d)) + (b1b27 >> 6 | b1b27 << 26)
+        a += z27
+        let b0a27 = (f >> 9 | f << 23) ^ f
+        let b0b27 = (b0a27 >> 11 | b0a27 << 21) ^ f
+        e = z27 + (f & g | j & (f | g)) + (b0b27 >> 2 | b0b27 << 30)
+        let b1a28 = (a >> 14 | a << 18) ^ a
+        let b1b28 = (b1a28 >> 5 | b1a28 << 27) ^ a
+        let z28 = d + w[28] + 0xc6e00bf3 + (c ^ a & (b ^ c)) + (b1b28 >> 6 | b1b28 << 26)
+        j += z28
+        let b0a28 = (e >> 9 | e << 23) ^ e
+        let b0b28 = (b0a28 >> 11 | b0a28 << 21) ^ e
+        d = z28 + (e & f | g & (e | f)) + (b0b28 >> 2 | b0b28 << 30)
+        let b1a29 = (j >> 14 | j << 18) ^ j
+        let b1b29 = (b1a29 >> 5 | b1a29 << 27) ^ j
+        let z29 = c + w[29] + 0xd5a79147 + (b ^ j & (a ^ b)) + (b1b29 >> 6 | b1b29 << 26)
+        g += z29
+        let b0a29 = (d >> 9 | d << 23) ^ d
+        let b0b29 = (b0a29 >> 11 | b0a29 << 21) ^ d
+        c = z29 + (d & e | f & (d | e)) + (b0b29 >> 2 | b0b29 << 30)
+        let b1a30 = (g >> 14 | g << 18) ^ g
+        let b1b30 = (b1a30 >> 5 | b1a30 << 27) ^ g
+        let z30 = b + w[30] + 0x06ca6351 + (a ^ g & (j ^ a)) + (b1b30 >> 6 | b1b30 << 26)
+        f += z30
+        let b0a30 = (c >> 9 | c << 23) ^ c
+        let b0b30 = (b0a30 >> 11 | b0a30 << 21) ^ c
+        b = z30 + (c & d | e & (c | d)) + (b0b30 >> 2 | b0b30 << 30)
+        let b1a31 = (f >> 14 | f << 18) ^ f
+        let b1b31 = (b1a31 >> 5 | b1a31 << 27) ^ f
+        let z31 = a + w[31] + 0x14292967 + (j ^ f & (g ^ j)) + (b1b31 >> 6 | b1b31 << 26)
+        e += z31
+        let b0a31 = (b >> 9 | b << 23) ^ b
+        let b0b31 = (b0a31 >> 11 | b0a31 << 21) ^ b
+        a = z31 + (b & c | d & (b | c)) + (b0b31 >> 2 | b0b31 << 30)
+        let b1a32 = (e >> 14 | e << 18) ^ e
+        let b1b32 = (b1a32 >> 5 | b1a32 << 27) ^ e
+        let z32 = j + w[32] + 0x27b70a85 + (g ^ e & (f ^ g)) + (b1b32 >> 6 | b1b32 << 26)
+        d += z32
+        let b0a32 = (a >> 9 | a << 23) ^ a
+        let b0b32 = (b0a32 >> 11 | b0a32 << 21) ^ a
+        j = z32 + (a & b | c & (a | b)) + (b0b32 >> 2 | b0b32 << 30)
+        let b1a33 = (d >> 14 | d << 18) ^ d
+        let b1b33 = (b1a33 >> 5 | b1a33 << 27) ^ d
+        let z33 = g + w[33] + 0x2e1b2138 + (f ^ d & (e ^ f)) + (b1b33 >> 6 | b1b33 << 26)
+        c += z33
+        let b0a33 = (j >> 9 | j << 23) ^ j
+        let b0b33 = (b0a33 >> 11 | b0a33 << 21) ^ j
+        g = z33 + (j & a | b & (j | a)) + (b0b33 >> 2 | b0b33 << 30)
+        let b1a34 = (c >> 14 | c << 18) ^ c
+        let b1b34 = (b1a34 >> 5 | b1a34 << 27) ^ c
+        let z34 = f + w[34] + 0x4d2c6dfc + (e ^ c & (d ^ e)) + (b1b34 >> 6 | b1b34 << 26)
+        b += z34
+        let b0a34 = (g >> 9 | g << 23) ^ g
+        let b0b34 = (b0a34 >> 11 | b0a34 << 21) ^ g
+        f = z34 + (g & j | a & (g | j)) + (b0b34 >> 2 | b0b34 << 30)
+        let b1a35 = (b >> 14 | b << 18) ^ b
+        let b1b35 = (b1a35 >> 5 | b1a35 << 27) ^ b
+        let z35 = e + w[35] + 0x53380d13 + (d ^ b & (c ^ d)) + (b1b35 >> 6 | b1b35 << 26)
+        a += z35
+        let b0a35 = (f >> 9 | f << 23) ^ f
+        let b0b35 = (b0a35 >> 11 | b0a35 << 21) ^ f
+        e = z35 + (f & g | j & (f | g)) + (b0b35 >> 2 | b0b35 << 30)
+        let b1a36 = (a >> 14 | a << 18) ^ a
+        let b1b36 = (b1a36 >> 5 | b1a36 << 27) ^ a
+        let z36 = d + w[36] + 0x650a7354 + (c ^ a & (b ^ c)) + (b1b36 >> 6 | b1b36 << 26)
+        j += z36
+        let b0a36 = (e >> 9 | e << 23) ^ e
+        let b0b36 = (b0a36 >> 11 | b0a36 << 21) ^ e
+        d = z36 + (e & f | g & (e | f)) + (b0b36 >> 2 | b0b36 << 30)
+        let b1a37 = (j >> 14 | j << 18) ^ j
+        let b1b37 = (b1a37 >> 5 | b1a37 << 27) ^ j
+        let z37 = c + w[37] + 0x766a0abb + (b ^ j & (a ^ b)) + (b1b37 >> 6 | b1b37 << 26)
+        g += z37
+        let b0a37 = (d >> 9 | d << 23) ^ d
+        let b0b37 = (b0a37 >> 11 | b0a37 << 21) ^ d
+        c = z37 + (d & e | f & (d | e)) + (b0b37 >> 2 | b0b37 << 30)
+        let b1a38 = (g >> 14 | g << 18) ^ g
+        let b1b38 = (b1a38 >> 5 | b1a38 << 27) ^ g
+        let z38 = b + w[38] + 0x81c2c92e + (a ^ g & (j ^ a)) + (b1b38 >> 6 | b1b38 << 26)
+        f += z38
+        let b0a38 = (c >> 9 | c << 23) ^ c
+        let b0b38 = (b0a38 >> 11 | b0a38 << 21) ^ c
+        b = z38 + (c & d | e & (c | d)) + (b0b38 >> 2 | b0b38 << 30)
+        let b1a39 = (f >> 14 | f << 18) ^ f
+        let b1b39 = (b1a39 >> 5 | b1a39 << 27) ^ f
+        let z39 = a + w[39] + 0x92722c85 + (j ^ f & (g ^ j)) + (b1b39 >> 6 | b1b39 << 26)
+        e += z39
+        let b0a39 = (b >> 9 | b << 23) ^ b
+        let b0b39 = (b0a39 >> 11 | b0a39 << 21) ^ b
+        a = z39 + (b & c | d & (b | c)) + (b0b39 >> 2 | b0b39 << 30)
+        let b1a40 = (e >> 14 | e << 18) ^ e
+        let b1b40 = (b1a40 >> 5 | b1a40 << 27) ^ e
+        let z40 = j + w[40] + 0xa2bfe8a1 + (g ^ e & (f ^ g)) + (b1b40 >> 6 | b1b40 << 26)
+        d += z40
+        let b0a40 = (a >> 9 | a << 23) ^ a
+        let b0b40 = (b0a40 >> 11 | b0a40 << 21) ^ a
+        j = z40 + (a & b | c & (a | b)) + (b0b40 >> 2 | b0b40 << 30)
+        let b1a41 = (d >> 14 | d << 18) ^ d
+        let b1b41 = (b1a41 >> 5 | b1a41 << 27) ^ d
+        let z41 = g + w[41] + 0xa81a664b + (f ^ d & (e ^ f)) + (b1b41 >> 6 | b1b41 << 26)
+        c += z41
+        let b0a41 = (j >> 9 | j << 23) ^ j
+        let b0b41 = (b0a41 >> 11 | b0a41 << 21) ^ j
+        g = z41 + (j & a | b & (j | a)) + (b0b41 >> 2 | b0b41 << 30)
+        let b1a42 = (c >> 14 | c << 18) ^ c
+        let b1b42 = (b1a42 >> 5 | b1a42 << 27) ^ c
+        let z42 = f + w[42] + 0xc24b8b70 + (e ^ c & (d ^ e)) + (b1b42 >> 6 | b1b42 << 26)
+        b += z42
+        let b0a42 = (g >> 9 | g << 23) ^ g
+        let b0b42 = (b0a42 >> 11 | b0a42 << 21) ^ g
+        f = z42 + (g & j | a & (g | j)) + (b0b42 >> 2 | b0b42 << 30)
+        let b1a43 = (b >> 14 | b << 18) ^ b
+        let b1b43 = (b1a43 >> 5 | b1a43 << 27) ^ b
+        let z43 = e + w[43] + 0xc76c51a3 + (d ^ b & (c ^ d)) + (b1b43 >> 6 | b1b43 << 26)
+        a += z43
+        let b0a43 = (f >> 9 | f << 23) ^ f
+        let b0b43 = (b0a43 >> 11 | b0a43 << 21) ^ f
+        e = z43 + (f & g | j & (f | g)) + (b0b43 >> 2 | b0b43 << 30)
+        let b1a44 = (a >> 14 | a << 18) ^ a
+        let b1b44 = (b1a44 >> 5 | b1a44 << 27) ^ a
+        let z44 = d + w[44] + 0xd192e819 + (c ^ a & (b ^ c)) + (b1b44 >> 6 | b1b44 << 26)
+        j += z44
+        let b0a44 = (e >> 9 | e << 23) ^ e
+        let b0b44 = (b0a44 >> 11 | b0a44 << 21) ^ e
+        d = z44 + (e & f | g & (e | f)) + (b0b44 >> 2 | b0b44 << 30)
+        let b1a45 = (j >> 14 | j << 18) ^ j
+        let b1b45 = (b1a45 >> 5 | b1a45 << 27) ^ j
+        let z45 = c + w[45] + 0xd6990624 + (b ^ j & (a ^ b)) + (b1b45 >> 6 | b1b45 << 26)
+        g += z45
+        let b0a45 = (d >> 9 | d << 23) ^ d
+        let b0b45 = (b0a45 >> 11 | b0a45 << 21) ^ d
+        c = z45 + (d & e | f & (d | e)) + (b0b45 >> 2 | b0b45 << 30)
+        let b1a46 = (g >> 14 | g << 18) ^ g
+        let b1b46 = (b1a46 >> 5 | b1a46 << 27) ^ g
+        let z46 = b + w[46] + 0xf40e3585 + (a ^ g & (j ^ a)) + (b1b46 >> 6 | b1b46 << 26)
+        f += z46
+        let b0a46 = (c >> 9 | c << 23) ^ c
+        let b0b46 = (b0a46 >> 11 | b0a46 << 21) ^ c
+        b = z46 + (c & d | e & (c | d)) + (b0b46 >> 2 | b0b46 << 30)
+        let b1a47 = (f >> 14 | f << 18) ^ f
+        let b1b47 = (b1a47 >> 5 | b1a47 << 27) ^ f
+        let z47 = a + w[47] + 0x106aa070 + (j ^ f & (g ^ j)) + (b1b47 >> 6 | b1b47 << 26)
+        e += z47
+        let b0a47 = (b >> 9 | b << 23) ^ b
+        let b0b47 = (b0a47 >> 11 | b0a47 << 21) ^ b
+        a = z47 + (b & c | d & (b | c)) + (b0b47 >> 2 | b0b47 << 30)
+        let b1a48 = (e >> 14 | e << 18) ^ e
+        let b1b48 = (b1a48 >> 5 | b1a48 << 27) ^ e
+        let z48 = j + w[48] + 0x19a4c116 + (g ^ e & (f ^ g)) + (b1b48 >> 6 | b1b48 << 26)
+        d += z48
+        let b0a48 = (a >> 9 | a << 23) ^ a
+        let b0b48 = (b0a48 >> 11 | b0a48 << 21) ^ a
+        j = z48 + (a & b | c & (a | b)) + (b0b48 >> 2 | b0b48 << 30)
+        let b1a49 = (d >> 14 | d << 18) ^ d
+        let b1b49 = (b1a49 >> 5 | b1a49 << 27) ^ d
+        let z49 = g + w[49] + 0x1e376c08 + (f ^ d & (e ^ f)) + (b1b49 >> 6 | b1b49 << 26)
+        c += z49
+        let b0a49 = (j >> 9 | j << 23) ^ j
+        let b0b49 = (b0a49 >> 11 | b0a49 << 21) ^ j
+        g = z49 + (j & a | b & (j | a)) + (b0b49 >> 2 | b0b49 << 30)
+        let b1a50 = (c >> 14 | c << 18) ^ c
+        let b1b50 = (b1a50 >> 5 | b1a50 << 27) ^ c
+        let z50 = f + w[50] + 0x2748774c + (e ^ c & (d ^ e)) + (b1b50 >> 6 | b1b50 << 26)
+        b += z50
+        let b0a50 = (g >> 9 | g << 23) ^ g
+        let b0b50 = (b0a50 >> 11 | b0a50 << 21) ^ g
+        f = z50 + (g & j | a & (g | j)) + (b0b50 >> 2 | b0b50 << 30)
+        let b1a51 = (b >> 14 | b << 18) ^ b
+        let b1b51 = (b1a51 >> 5 | b1a51 << 27) ^ b
+        let z51 = e + w[51] + 0x34b0bcb5 + (d ^ b & (c ^ d)) + (b1b51 >> 6 | b1b51 << 26)
+        a += z51
+        let b0a51 = (f >> 9 | f << 23) ^ f
+        let b0b51 = (b0a51 >> 11 | b0a51 << 21) ^ f
+        e = z51 + (f & g | j & (f | g)) + (b0b51 >> 2 | b0b51 << 30)
+        let b1a52 = (a >> 14 | a << 18) ^ a
+        let b1b52 = (b1a52 >> 5 | b1a52 << 27) ^ a
+        let z52 = d + w[52] + 0x391c0cb3 + (c ^ a & (b ^ c)) + (b1b52 >> 6 | b1b52 << 26)
+        j += z52
+        let b0a52 = (e >> 9 | e << 23) ^ e
+        let b0b52 = (b0a52 >> 11 | b0a52 << 21) ^ e
+        d = z52 + (e & f | g & (e | f)) + (b0b52 >> 2 | b0b52 << 30)
+        let b1a53 = (j >> 14 | j << 18) ^ j
+        let b1b53 = (b1a53 >> 5 | b1a53 << 27) ^ j
+        let z53 = c + w[53] + 0x4ed8aa4a + (b ^ j & (a ^ b)) + (b1b53 >> 6 | b1b53 << 26)
+        g += z53
+        let b0a53 = (d >> 9 | d << 23) ^ d
+        let b0b53 = (b0a53 >> 11 | b0a53 << 21) ^ d
+        c = z53 + (d & e | f & (d | e)) + (b0b53 >> 2 | b0b53 << 30)
+        let b1a54 = (g >> 14 | g << 18) ^ g
+        let b1b54 = (b1a54 >> 5 | b1a54 << 27) ^ g
+        let z54 = b + w[54] + 0x5b9cca4f + (a ^ g & (j ^ a)) + (b1b54 >> 6 | b1b54 << 26)
+        f += z54
+        let b0a54 = (c >> 9 | c << 23) ^ c
+        let b0b54 = (b0a54 >> 11 | b0a54 << 21) ^ c
+        b = z54 + (c & d | e & (c | d)) + (b0b54 >> 2 | b0b54 << 30)
+        let b1a55 = (f >> 14 | f << 18) ^ f
+        let b1b55 = (b1a55 >> 5 | b1a55 << 27) ^ f
+        let z55 = a + w[55] + 0x682e6ff3 + (j ^ f & (g ^ j)) + (b1b55 >> 6 | b1b55 << 26)
+        e += z55
+        let b0a55 = (b >> 9 | b << 23) ^ b
+        let b0b55 = (b0a55 >> 11 | b0a55 << 21) ^ b
+        a = z55 + (b & c | d & (b | c)) + (b0b55 >> 2 | b0b55 << 30)
+        let b1a56 = (e >> 14 | e << 18) ^ e
+        let b1b56 = (b1a56 >> 5 | b1a56 << 27) ^ e
+        let z56 = j + w[56] + 0x748f82ee + (g ^ e & (f ^ g)) + (b1b56 >> 6 | b1b56 << 26)
+        d += z56
+        let b0a56 = (a >> 9 | a << 23) ^ a
+        let b0b56 = (b0a56 >> 11 | b0a56 << 21) ^ a
+        j = z56 + (a & b | c & (a | b)) + (b0b56 >> 2 | b0b56 << 30)
+        let b1a57 = (d >> 14 | d << 18) ^ d
+        let b1b57 = (b1a57 >> 5 | b1a57 << 27) ^ d
+        let z57 = g + w[57] + 0x78a5636f + (f ^ d & (e ^ f)) + (b1b57 >> 6 | b1b57 << 26)
+        c += z57
+        let b0a57 = (j >> 9 | j << 23) ^ j
+        let b0b57 = (b0a57 >> 11 | b0a57 << 21) ^ j
+        g = z57 + (j & a | b & (j | a)) + (b0b57 >> 2 | b0b57 << 30)
+        let b1a58 = (c >> 14 | c << 18) ^ c
+        let b1b58 = (b1a58 >> 5 | b1a58 << 27) ^ c
+        let z58 = f + w[58] + 0x84c87814 + (e ^ c & (d ^ e)) + (b1b58 >> 6 | b1b58 << 26)
+        b += z58
+        let b0a58 = (g >> 9 | g << 23) ^ g
+        let b0b58 = (b0a58 >> 11 | b0a58 << 21) ^ g
+        f = z58 + (g & j | a & (g | j)) + (b0b58 >> 2 | b0b58 << 30)
+        let b1a59 = (b >> 14 | b << 18) ^ b
+        let b1b59 = (b1a59 >> 5 | b1a59 << 27) ^ b
+        let z59 = e + w[59] + 0x8cc70208 + (d ^ b & (c ^ d)) + (b1b59 >> 6 | b1b59 << 26)
+        a += z59
+        let b0a59 = (f >> 9 | f << 23) ^ f
+        let b0b59 = (b0a59 >> 11 | b0a59 << 21) ^ f
+        e = z59 + (f & g | j & (f | g)) + (b0b59 >> 2 | b0b59 << 30)
+        let b1a60 = (a >> 14 | a << 18) ^ a
+        let b1b60 = (b1a60 >> 5 | b1a60 << 27) ^ a
+        let z60 = d + w[60] + 0x90befffa + (c ^ a & (b ^ c)) + (b1b60 >> 6 | b1b60 << 26)
+        j += z60
+        let b0a60 = (e >> 9 | e << 23) ^ e
+        let b0b60 = (b0a60 >> 11 | b0a60 << 21) ^ e
+        d = z60 + (e & f | g & (e | f)) + (b0b60 >> 2 | b0b60 << 30)
+        let b1a61 = (j >> 14 | j << 18) ^ j
+        let b1b61 = (b1a61 >> 5 | b1a61 << 27) ^ j
+        let z61 = c + w[61] + 0xa4506ceb + (b ^ j & (a ^ b)) + (b1b61 >> 6 | b1b61 << 26)
+        g += z61
+        let b0a61 = (d >> 9 | d << 23) ^ d
+        let b0b61 = (b0a61 >> 11 | b0a61 << 21) ^ d
+        c = z61 + (d & e | f & (d | e)) + (b0b61 >> 2 | b0b61 << 30)
+        let b1a62 = (g >> 14 | g << 18) ^ g
+        let b1b62 = (b1a62 >> 5 | b1a62 << 27) ^ g
+        let z62 = b + w[62] + 0xbef9a3f7 + (a ^ g & (j ^ a)) + (b1b62 >> 6 | b1b62 << 26)
+        f += z62
+        let b0a62 = (c >> 9 | c << 23) ^ c
+        let b0b62 = (b0a62 >> 11 | b0a62 << 21) ^ c
+        b = z62 + (c & d | e & (c | d)) + (b0b62 >> 2 | b0b62 << 30)
+        let b1a63 = (f >> 14 | f << 18) ^ f
+        let b1b63 = (b1a63 >> 5 | b1a63 << 27) ^ f
+        let z63 = a + w[63] + 0xc67178f2 + (j ^ f & (g ^ j)) + (b1b63 >> 6 | b1b63 << 26)
+        e += z63
+        let b0a63 = (b >> 9 | b << 23) ^ b
+        let b0b63 = (b0a63 >> 11 | b0a63 << 21) ^ b
+        a = z63 + (b & c | d & (b | c)) + (b0b63 >> 2 | b0b63 << 30)
+        h0 += a
+        h1 += b
+        h2 += c
+        h3 += d
+        h4 += e
+        h5 += f
+        h6 += g
+        h7 += j
+        at += 64
     }
-    state.h[0] = (state.h[0] as wrapping[u32] + a) as wrapping[u64]
-    state.h[1] = (state.h[1] as wrapping[u32] + b) as wrapping[u64]
-    state.h[2] = (state.h[2] as wrapping[u32] + c) as wrapping[u64]
-    state.h[3] = (state.h[3] as wrapping[u32] + d) as wrapping[u64]
-    state.h[4] = (state.h[4] as wrapping[u32] + e) as wrapping[u64]
-    state.h[5] = (state.h[5] as wrapping[u32] + f) as wrapping[u64]
-    state.h[6] = (state.h[6] as wrapping[u32] + g) as wrapping[u64]
-    state.h[7] = (state.h[7] as wrapping[u32] + h) as wrapping[u64]
+    h[0] = h0 as wrapping[u64]
+    h[1] = h1 as wrapping[u64]
+    h[2] = h2 as wrapping[u64]
+    h[3] = h3 as wrapping[u64]
+    h[4] = h4 as wrapping[u64]
+    h[5] = h5 as wrapping[u64]
+    h[6] = h6 as wrapping[u64]
+    h[7] = h7 as wrapping[u64]
+    at
 }
 
 fn sha512_blocks(
@@ -1237,155 +2294,87 @@ fn sha_initial(kind: int) -> List[wrapping[u64]] {
     ]
 }
 
-fn sha_constants(wide: bool) -> List[wrapping[u64]] {
-    if wide {
-        return [
-            0x428a2f98d728ae22,
-            0x7137449123ef65cd,
-            0xb5c0fbcfec4d3b2f,
-            0xe9b5dba58189dbbc,
-            0x3956c25bf348b538,
-            0x59f111f1b605d019,
-            0x923f82a4af194f9b,
-            0xab1c5ed5da6d8118,
-            0xd807aa98a3030242,
-            0x12835b0145706fbe,
-            0x243185be4ee4b28c,
-            0x550c7dc3d5ffb4e2,
-            0x72be5d74f27b896f,
-            0x80deb1fe3b1696b1,
-            0x9bdc06a725c71235,
-            0xc19bf174cf692694,
-            0xe49b69c19ef14ad2,
-            0xefbe4786384f25e3,
-            0x0fc19dc68b8cd5b5,
-            0x240ca1cc77ac9c65,
-            0x2de92c6f592b0275,
-            0x4a7484aa6ea6e483,
-            0x5cb0a9dcbd41fbd4,
-            0x76f988da831153b5,
-            0x983e5152ee66dfab,
-            0xa831c66d2db43210,
-            0xb00327c898fb213f,
-            0xbf597fc7beef0ee4,
-            0xc6e00bf33da88fc2,
-            0xd5a79147930aa725,
-            0x06ca6351e003826f,
-            0x142929670a0e6e70,
-            0x27b70a8546d22ffc,
-            0x2e1b21385c26c926,
-            0x4d2c6dfc5ac42aed,
-            0x53380d139d95b3df,
-            0x650a73548baf63de,
-            0x766a0abb3c77b2a8,
-            0x81c2c92e47edaee6,
-            0x92722c851482353b,
-            0xa2bfe8a14cf10364,
-            0xa81a664bbc423001,
-            0xc24b8b70d0f89791,
-            0xc76c51a30654be30,
-            0xd192e819d6ef5218,
-            0xd69906245565a910,
-            0xf40e35855771202a,
-            0x106aa07032bbd1b8,
-            0x19a4c116b8d2d0c8,
-            0x1e376c085141ab53,
-            0x2748774cdf8eeb99,
-            0x34b0bcb5e19b48a8,
-            0x391c0cb3c5c95a63,
-            0x4ed8aa4ae3418acb,
-            0x5b9cca4f7763e373,
-            0x682e6ff3d6b2b8a3,
-            0x748f82ee5defb2fc,
-            0x78a5636f43172f60,
-            0x84c87814a1f0ab72,
-            0x8cc702081a6439ec,
-            0x90befffa23631e28,
-            0xa4506cebde82bde9,
-            0xbef9a3f7b2c67915,
-            0xc67178f2e372532b,
-            0xca273eceea26619c,
-            0xd186b8c721c0c207,
-            0xeada7dd6cde0eb1e,
-            0xf57d4f7fee6ed178,
-            0x06f067aa72176fba,
-            0x0a637dc5a2c898a6,
-            0x113f9804bef90dae,
-            0x1b710b35131c471b,
-            0x28db77f523047d84,
-            0x32caab7b40c72493,
-            0x3c9ebe0a15c9bebc,
-            0x431d67c49c100d4c,
-            0x4cc5d4becb3e42b6,
-            0x597f299cfc657e2a,
-            0x5fcb6fab3ad6faec,
-            0x6c44198c4a475817,
-        ]
-    }
+fn sha512_constants() -> List[wrapping[u64]] {
     [
-        0x428a2f98,
-        0x71374491,
-        0xb5c0fbcf,
-        0xe9b5dba5,
-        0x3956c25b,
-        0x59f111f1,
-        0x923f82a4,
-        0xab1c5ed5,
-        0xd807aa98,
-        0x12835b01,
-        0x243185be,
-        0x550c7dc3,
-        0x72be5d74,
-        0x80deb1fe,
-        0x9bdc06a7,
-        0xc19bf174,
-        0xe49b69c1,
-        0xefbe4786,
-        0x0fc19dc6,
-        0x240ca1cc,
-        0x2de92c6f,
-        0x4a7484aa,
-        0x5cb0a9dc,
-        0x76f988da,
-        0x983e5152,
-        0xa831c66d,
-        0xb00327c8,
-        0xbf597fc7,
-        0xc6e00bf3,
-        0xd5a79147,
-        0x06ca6351,
-        0x14292967,
-        0x27b70a85,
-        0x2e1b2138,
-        0x4d2c6dfc,
-        0x53380d13,
-        0x650a7354,
-        0x766a0abb,
-        0x81c2c92e,
-        0x92722c85,
-        0xa2bfe8a1,
-        0xa81a664b,
-        0xc24b8b70,
-        0xc76c51a3,
-        0xd192e819,
-        0xd6990624,
-        0xf40e3585,
-        0x106aa070,
-        0x19a4c116,
-        0x1e376c08,
-        0x2748774c,
-        0x34b0bcb5,
-        0x391c0cb3,
-        0x4ed8aa4a,
-        0x5b9cca4f,
-        0x682e6ff3,
-        0x748f82ee,
-        0x78a5636f,
-        0x84c87814,
-        0x8cc70208,
-        0x90befffa,
-        0xa4506ceb,
-        0xbef9a3f7,
-        0xc67178f2,
+        0x428a2f98d728ae22,
+        0x7137449123ef65cd,
+        0xb5c0fbcfec4d3b2f,
+        0xe9b5dba58189dbbc,
+        0x3956c25bf348b538,
+        0x59f111f1b605d019,
+        0x923f82a4af194f9b,
+        0xab1c5ed5da6d8118,
+        0xd807aa98a3030242,
+        0x12835b0145706fbe,
+        0x243185be4ee4b28c,
+        0x550c7dc3d5ffb4e2,
+        0x72be5d74f27b896f,
+        0x80deb1fe3b1696b1,
+        0x9bdc06a725c71235,
+        0xc19bf174cf692694,
+        0xe49b69c19ef14ad2,
+        0xefbe4786384f25e3,
+        0x0fc19dc68b8cd5b5,
+        0x240ca1cc77ac9c65,
+        0x2de92c6f592b0275,
+        0x4a7484aa6ea6e483,
+        0x5cb0a9dcbd41fbd4,
+        0x76f988da831153b5,
+        0x983e5152ee66dfab,
+        0xa831c66d2db43210,
+        0xb00327c898fb213f,
+        0xbf597fc7beef0ee4,
+        0xc6e00bf33da88fc2,
+        0xd5a79147930aa725,
+        0x06ca6351e003826f,
+        0x142929670a0e6e70,
+        0x27b70a8546d22ffc,
+        0x2e1b21385c26c926,
+        0x4d2c6dfc5ac42aed,
+        0x53380d139d95b3df,
+        0x650a73548baf63de,
+        0x766a0abb3c77b2a8,
+        0x81c2c92e47edaee6,
+        0x92722c851482353b,
+        0xa2bfe8a14cf10364,
+        0xa81a664bbc423001,
+        0xc24b8b70d0f89791,
+        0xc76c51a30654be30,
+        0xd192e819d6ef5218,
+        0xd69906245565a910,
+        0xf40e35855771202a,
+        0x106aa07032bbd1b8,
+        0x19a4c116b8d2d0c8,
+        0x1e376c085141ab53,
+        0x2748774cdf8eeb99,
+        0x34b0bcb5e19b48a8,
+        0x391c0cb3c5c95a63,
+        0x4ed8aa4ae3418acb,
+        0x5b9cca4f7763e373,
+        0x682e6ff3d6b2b8a3,
+        0x748f82ee5defb2fc,
+        0x78a5636f43172f60,
+        0x84c87814a1f0ab72,
+        0x8cc702081a6439ec,
+        0x90befffa23631e28,
+        0xa4506cebde82bde9,
+        0xbef9a3f7b2c67915,
+        0xc67178f2e372532b,
+        0xca273eceea26619c,
+        0xd186b8c721c0c207,
+        0xeada7dd6cde0eb1e,
+        0xf57d4f7fee6ed178,
+        0x06f067aa72176fba,
+        0x0a637dc5a2c898a6,
+        0x113f9804bef90dae,
+        0x1b710b35131c471b,
+        0x28db77f523047d84,
+        0x32caab7b40c72493,
+        0x3c9ebe0a15c9bebc,
+        0x431d67c49c100d4c,
+        0x4cc5d4becb3e42b6,
+        0x597f299cfc657e2a,
+        0x5fcb6fab3ad6faec,
+        0x6c44198c4a475817,
     ]
 }

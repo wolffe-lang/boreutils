@@ -75,9 +75,11 @@ pub fn digest_new(kind: int, bits: int) -> Digest {
         d.h = md5_initial()
     } else if kind == 5 {
         d.h = [0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476, 0xc3d2e1f0]
+    } else if kind < 8 {
+        d.h = sha_initial(kind)
     } else if kind < 10 {
         d.h = sha_initial(kind)
-        d.k = sha_constants(kind >= 8)
+        d.k = sha512_constants()
     } else {
         d.h = sha_initial(9)
         d.h[0] = d.h[0] ^ (0x01010000 + bits / 8) as wrapping[u64]
@@ -95,8 +97,7 @@ fn digest_block(mut d: Digest, last: bool) {
     } else if d.kind == 5 {
         let _ = sha1_blocks(mut d.h, d.buf)
     } else if d.kind < 8 {
-        sha256_load(mut d.w32, d.buf, 0)
-        sha256_compress(mut d)
+        let _ = sha256_blocks(mut d.h, mut d.w32, d.buf)
     } else if d.kind < 10 {
         let _ = sha512_blocks(mut d.h, mut d.w, d.k, d.buf)
     } else {
@@ -340,14 +341,17 @@ fn sha256_feed(mut d: Digest, data: List[byte]) {
             at += 1
         }
         if d.used < 64 { return }
-        sha256_load(mut d.w32, d.buf, 0)
-        sha256_compress(mut d)
+        let _ = sha256_blocks(mut d.h, mut d.w32, d.buf)
         d.used = 0
     }
-    while at <= total - 64 {
-        sha256_load(mut d.w32, data, at)
-        sha256_compress(mut d)
-        at += 64
+    if at == 0 {
+        at = sha256_blocks(mut d.h, mut d.w32, data)
+    } else {
+        while at <= total - 64 {
+            sha256_load(mut d.w32, data, at)
+            sha256_compress_w(mut d.h, mut d.w32)
+            at += 64
+        }
     }
     while at < total {
         d.buf[d.used] = data[at]
