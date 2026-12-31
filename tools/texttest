@@ -545,6 +545,75 @@ class StreamAndRefusals(unittest.TestCase):
         else:
             self.skipTest('callgrind instruction count requires Linux valgrind')
 
+    def test_cat_n_work_and_edges(self):
+        import re
+        import shutil
+        tier = os.environ.get('BORE_TEXT_TIER', 'release')
+        exe = str(ROOT / 'target' / tier / 'cat')
+        with tempfile.TemporaryDirectory(prefix='bore-cat-n.') as td:
+            pdir = Path(td)
+            # Multi-operand boundary: unterminated line continued across files,
+            # blank-line squeeze across files, NUL bytes, and long line > 64 KiB.
+            (pdir / 'a').write_bytes(b'first\n\n\npart')
+            (pdir / 'b').write_bytes(b'2\n\n\n\x00nul\n')
+            p = subprocess.run([exe, '-n', str(pdir / 'a'), str(pdir / 'b')],
+                               capture_output=True, timeout=15)
+            want_n = (b'     1\tfirst\n     2\t\n     3\t\n     4\tpart2\n'
+                      b'     5\t\n     6\t\n     7\t\x00nul\n')
+            self.assertEqual((p.returncode, p.stdout, p.stderr), (0, want_n, b''))
+            p = subprocess.run([exe, '-b', str(pdir / 'a'), str(pdir / 'b')],
+                               capture_output=True, timeout=15)
+            want_b = b'     1\tfirst\n\n\n     2\tpart2\n\n\n     3\t\x00nul\n'
+            self.assertEqual((p.returncode, p.stdout, p.stderr), (0, want_b, b''))
+            (pdir / 's1').write_bytes(b'x\n\n')
+            (pdir / 's2').write_bytes(b'\n\ny\n')
+            p = subprocess.run([exe, '-ns', str(pdir / 's1'), str(pdir / 's2')],
+                               capture_output=True, timeout=15)
+            self.assertEqual((p.returncode, p.stdout, p.stderr),
+                             (0, b'     1\tx\n     2\t\n     3\ty\n', b''))
+            # Long line > 64 KiB without and with trailing newline.
+            long_line = b'L' * 70000 + b'\n' + b'M' * 70000
+            (pdir / 'long').write_bytes(long_line)
+            p = subprocess.run([exe, '-n', str(pdir / 'long')], capture_output=True, timeout=15)
+            self.assertEqual((p.returncode, p.stderr), (0, b''))
+            self.assertEqual(p.stdout, b'     1\t' + b'L' * 70000 + b'\n     2\t' + b'M' * 70000)
+            # Counter widening past 6 columns (999999 -> 1000000).
+            million = pdir / 'million'
+            million.write_bytes(b'\n' * 1000002)
+            p = subprocess.run([exe, '-n', str(million)], capture_output=True, timeout=30)
+            self.assertEqual((p.returncode, p.stderr), (0, b''))
+            tail = p.stdout[-45:]
+            self.assertIn(b'999999\t\n1000000\t\n1000001\t\n1000002\t\n', tail)
+            # 1-byte-at-a-time pipe and /dev/full.
+            r_fd, w_fd = os.pipe()
+            p = subprocess.Popen([exe, '-n'], stdin=r_fd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            os.close(r_fd)
+            for b in b'ab\n\ncd':
+                os.write(w_fd, bytes([b]))
+            os.close(w_fd)
+            out, err = p.communicate(timeout=15)
+            self.assertEqual((p.returncode, out, err), (0, b'     1\tab\n     2\t\n     3\tcd', b''))
+            if Path('/dev/full').exists():
+                with open('/dev/full', 'wb') as full:
+                    p = subprocess.run([exe, '-n', str(pdir / 'a')], stdout=full, stderr=subprocess.PIPE, timeout=15)
+                    self.assertEqual(p.returncode, 1)
+                    self.assertIn(b'write error', p.stderr)
+            if os.uname().sysname == 'Linux' and shutil.which('valgrind'):
+                short = pdir / 'short1m'
+                short.write_bytes(b'line\n' * 209715)
+                cg = pdir / 'cg.out'
+                p = subprocess.run(
+                    ['valgrind', '--tool=callgrind', f'--callgrind-out-file={cg}', exe, '-n', str(short)],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=60,
+                )
+                self.assertEqual(p.returncode, 0, p.stderr)
+                m = re.search(rb'I\s+refs:\s+([0-9,]+)', p.stderr)
+                self.assertIsNotNone(m, p.stderr)
+                ir = int(m.group(1).replace(b',', b''))
+                self.assertLessEqual(ir, 35000000, f'cat -n 1 MiB short lines: Ir={ir} > 35000000')
+            else:
+                self.skipTest('callgrind instruction count requires Linux valgrind')
+
 
 class CpDestinationValidationTests(unittest.TestCase):
     """cp -r must run per-entry pre-action destination checks even in fresh directories."""
@@ -846,6 +915,26 @@ class LiveOutputReadiness(unittest.TestCase):
             'tr',
             ['-d', 'a'],
             [(b'abaca\n', b'bc\n', True)],
+        )
+
+    def test_cat_live_output(self):
+        # Live controls.
+        self._run_live_steps('cat', [], [(b'abc\nX\ndef\n', b'abc\nX\ndef\n', False)])
+        self._run_live_steps('cat', ['-A'], [(b'abc\nX\ndef\n', b'abc$\nX$\ndef$\n', False)])
+        # Numbered / squeezed paths must also flush completed output before blocking on next read.
+        self._run_live_steps(
+            'cat',
+            ['-n'],
+            [(b'abc\nX\ndef\n', b'     1\tabc\n     2\tX\n     3\tdef\n', False)],
+        )
+        # Split record + blank-squeeze state across writes.
+        self._run_live_steps(
+            'cat',
+            ['-ns'],
+            [
+                (b'\n\nab', b'     1\t\n     2\tab', True),
+                (b'c\n\n\n', b'c\n     3\t\n', True),
+            ],
         )
 
 
