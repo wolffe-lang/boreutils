@@ -599,19 +599,33 @@ fn any(
 }
 
 /// Copy the bytes of the file `src` (record `rec`) to `dst`.
+///
+/// Inspects `dst` freshly with `fs_lstat` right before action, following
+/// with `fs_stat` only when `dst` is a symbolic link so missing paths
+/// pay one check rather than two while every pre-action check runs.
 fn file(mut out: bore.Out, c: Cfg, src: str, dst: str, rec: List[int]) -> int {
-    var there = true
-    let to = fs_stat(dst) else |_| {
-        there = false
-        List[int]()
-    }
+    var there = false
     var stale = false
-    if !there && dangling(dst) {
+    var to = List[int]()
+    let dst_lstat = fs_lstat(dst) else |_| { List[int]() }
+    if dst_lstat.len > 0 {
+        if bore.rec_kind(dst_lstat) == bore.kind_link() {
+            there = true
+            to = fs_stat(dst) else |_| {
+                there = false
+                stale = true
+                List[int]()
+            }
+        } else {
+            there = true
+            to = copy dst_lstat
+        }
+    }
+    if stale {
         if !c.remove_first {
             bore.warn("cp", "not writing through dangling symlink {bore.quote_always(dst)}")
             return failed()
         }
-        stale = true
     }
     if there {
         if bore.same_file(rec, to) {
@@ -852,14 +866,6 @@ fn link(mut out: bore.Out, c: Cfg, src: str, dst: str, rec: List[int]) -> int {
     keep(c, dst, rec, false)
 }
 
-/// Whether `path` is a symbolic link whose target is not there.
-fn dangling(path: str) -> bool {
-    let r = fs_lstat(path) else |_| {
-        return false
-    }
-    bore.rec_kind(r) == bore.kind_link()
-}
-
 /// Whether `rec`'s device and inode are one of the pairs in `pairs`.
 fn pair_in(pairs: List[int], rec: List[int]) -> bool {
     var k = 0
@@ -931,6 +937,7 @@ fn directory(
     (mut above).push(bore.rec_ino(rec))
     let from = bore.without_slashes(src)
     let onto = bore.without_slashes(dst)
+    let full_records = c.keep_times || c.keep_owner || c.update > 0
     var names = List[str]()
     var records = List[int]()
     var inodes = List[int]()
@@ -940,7 +947,7 @@ fn directory(
         // find the new directory in the listing. Only the compact tables
         // survive this scan; the raw directory listing does not.
         region scan {
-            status = collect(src, from, mut names, mut records, mut inodes)
+            status = collect(src, from, full_records, mut names, mut records, mut inodes)
         }
     }
     for k in bore.order_by(inodes) {
@@ -949,8 +956,21 @@ fn directory(
         var end = copied()
         region visit {
             var known = List[int]()
-            if records[k * 20] >= 0 {
-                known = records[k * 20..k * 20 + 20]
+            if full_records {
+                if records[k * 20] >= 0 {
+                    known = records[k * 20..k * 20 + 20]
+                }
+            } else if records[k * 3] >= 0 {
+                (mut known).reserve(20)
+                var w = 0
+                while w < 20 {
+                    (mut known).push(0)
+                    w += 1
+                }
+                known[0] = records[k * 3]
+                known[4] = records[k * 3 + 1]
+                known[9] = records[k * 3 + 2]
+                known[10] = inodes[k]
             }
             end = any(
                 mut out,
@@ -1000,11 +1020,14 @@ fn directory(
 }
 
 /// Snapshot each entry before visiting any child. The walk uses the
-/// records for inode order and as the non-followed source metadata. A
-/// failed lstat retains the old order key and lets `any` retry by name.
+/// records for inode order and as the non-followed source metadata. When
+/// timestamps, ownership, and `--update` are off, only 3 words (`kind`,
+/// `mode`, `dev`) are stored beside `inodes` instead of all 20 stat words.
+/// A failed lstat retains the old order key and lets `any` retry by name.
 fn collect(
     src: str,
     from: str,
+    full_records: bool,
     mut names: List[str],
     mut records: List[int],
     mut inodes: List[int],
@@ -1014,19 +1037,14 @@ fn collect(
         // The caller still applies final directory mode and times.
         return failed()
     }
+    let stride = if full_records then 20 else 3
     (mut names).reserve(entries.len)
-    (mut records).reserve(entries.len * 20)
+    (mut records).reserve(entries.len * stride)
     (mut inodes).reserve(entries.len)
     var status = copied()
     for e in entries {
         region entry {
-            var raw = List[byte]()
-            var i = 1
-            while i < e.len {
-                (mut raw).push(e[i])
-                i += 1
-            }
-            let base = str_from_utf8(raw) else |_| {
+            let base = str_from_utf8(e[1..]) else |_| {
                 bore.warn(
                     "cp",
                     "cannot copy an entry of {bore.quote_always(src)}: its name is not UTF-8, and wolf cannot name it (wolf-lang#687)",
@@ -1037,10 +1055,20 @@ fn collect(
             let r = fs_lstat(bore.join_name(from, base)) else |_| { List[int]() }
             (mut names).push(copy base)
             (mut inodes).push(if r.len > 0 then bore.rec_ino(r) else 0)
-            var w = 0
-            while w < 20 {
-                (mut records).push(if r.len > 0 then r[w] else -1)
-                w += 1
+            if full_records {
+                var w = 0
+                while w < 20 {
+                    (mut records).push(if r.len > 0 then r[w] else -1)
+                    w += 1
+                }
+            } else if r.len > 0 {
+                (mut records).push(bore.rec_kind(r))
+                (mut records).push(bore.rec_mode(r))
+                (mut records).push(bore.rec_dev(r))
+            } else {
+                (mut records).push(-1)
+                (mut records).push(0)
+                (mut records).push(0)
             }
         }
     }
