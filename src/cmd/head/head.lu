@@ -616,7 +616,39 @@ fn drop_last_bytes(out: bore.Out, src: bore.In, n: int) -> int {
 /// outright, for `drop_last_bytes`'s reason and with the same effect:
 /// everything before the last `n` lines of the chunk is written from
 /// the chunk, and only the tail of it is pushed.
+fn copy_all_direct(out: bore.Out, src: bore.In) -> int {
+    var why = 0
+    var stop = false
+    while !stop {
+        region pass {
+            let chunk = bore.read_chunk(src, read_size()) else |e| match e {
+                eof => {
+                    stop = true
+                    List[byte]()
+                },
+                io => {
+                    stop = true
+                    why = 1
+                    List[byte]()
+                },
+            }
+            if chunk.len == 0 {
+                stop = true
+            } else {
+                bore.write_direct(out, chunk) else |_| {
+                    why = 2
+                    stop = true
+                }
+            }
+        }
+    }
+    why
+}
+
 fn drop_last_lines(out: bore.Out, src: bore.In, n: int, delim: byte) -> int {
+    if n <= 0 {
+        return copy_all_direct(out, src)
+    }
     let keeper = region()
     var r = bore.ring()
     var delims = 0
