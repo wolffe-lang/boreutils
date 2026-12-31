@@ -299,6 +299,16 @@ def read(text, prog, require_sent=False):
     return got
 
 
+def plain(text):
+    """A failure's own words on one line, with no quoting and no escapes."""
+    return " ".join(text.split())
+
+
+def runner_failed(code, stderr):
+    """What to say of a side whose runner did not end well."""
+    return f"runner exited {code}: {plain(stderr[-300:].decode(errors='replace'))}"
+
+
 def build(out, static):
     wolf = os.path.join(ROOT, ".wolf-bin", "wolf")
     if not os.access(wolf, os.X_OK):
@@ -504,7 +514,7 @@ def main(argv):
                     subprocess.run([engine, "rm", "-f", name], capture_output=True)
                 return None, "timed out"
             if done.returncode != 0:
-                return None, f"runner exited {done.returncode}: {done.stderr[-300:]!r}"
+                return None, runner_failed(done.returncode, done.stderr)
             out = done.stdout.decode(errors="replace")
             require_sent = bool((case.get("send") or {}).get("ready"))
             return read(out, where[who], require_sent), out + done.stderr.decode(errors="replace")
@@ -547,7 +557,7 @@ def main(argv):
             if c.get("gnu") is not False:
                 if g is None:
                     ok = False
-                    why.append(f"gnu did not finish: {logs['gnu'][-300:]!r}")
+                    why.append(f"gnu did not finish: {plain(logs['gnu'][-300:])}")
                 elif "expect" in c:
                     for f, v in c["expect"].items():
                         if g[f] != v:
@@ -558,7 +568,7 @@ def main(argv):
                 o = results.get(tier)
                 if o is None:
                     ok = False
-                    why.append(f"{tier} did not finish: {logs[tier][-300:]!r}")
+                    why.append(f"{tier} did not finish: {plain(logs[tier][-300:])}")
                     continue
                 if "ours" in c:
                     for f, v in c["ours"].items():
