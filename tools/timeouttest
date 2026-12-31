@@ -58,7 +58,9 @@ Case file (tests/timeout/cases.toml), any number of [[case]] tables:
                                 # send SIGNAL to timeout itself AFTER
                                 #   seconds (its parent, the runner, does)
   send = { signal = "HUP", ready = true }
-                                # wait until the command creates `ready`
+                                # wait until the command creates `ready`;
+                                #   the runner then sends, and creates
+                                #   `sent` for a command that waits on it
   disposition = "ignore"       # start with the sent signal ignored
   disposition = "default"      # or explicitly set its default action
   stdin = "text"                # standard input (default: /dev/null)
@@ -167,14 +169,22 @@ run() {
             }
             exec @ARGV; POSIX::_exit(127);
         }
+        # What the command said, for a helper that never got ready.
+        my $said = sub {
+            open my $h, "<", "err" or return "";
+            read $h, my $text, 160;
+            return $text;
+        };
         if ($ready) {
             # Do not send if timeout died before its command was ready.
             for (my $left = 100 * $guard; !-e "ready"; --$left) {
-                if (waitpid($p, WNOHANG) == $p) { die "timeout ended before readiness: $?"; }
+                if (waitpid($p, WNOHANG) == $p) {
+                    die "the command ended before it was ready (wait status $?). It said: ", $said->(), "\n";
+                }
                 if ($left == 0) {
                     kill "KILL", $p;
                     waitpid($p, 0);
-                    die "command did not become ready";
+                    die "the command did not become ready. It said: ", $said->(), "\n";
                 }
                 select(undef, undef, undef, 0.01);
             }
@@ -185,6 +195,8 @@ run() {
             if ($ready) {
                 die "could not signal the ready timeout: $!" if $sent != 1;
                 print "\@sent\n";
+                # The command may wait for this before it goes on.
+                open my $mark, ">", "sent" or die "sent: $!";
             }
         }
         $SIG{ALRM} = sub { kill "KILL", $p; print "\@guard\n"; };
