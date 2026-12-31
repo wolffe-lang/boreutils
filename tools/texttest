@@ -1496,6 +1496,30 @@ class LiveOutputReadiness(unittest.TestCase):
                     self._run_paste_policy(args, payload, want_live, want_final)
 
 
+class PasteUnreadableInputTests(unittest.TestCase):
+    """A standard input that cannot be read ends paste as it did before the block reads."""
+
+    def test_paste_unreadable_stdin_keeps_status(self):
+        override = os.environ.get('BORE_BIN_DIR')
+        tier = os.environ.get('BORE_TEXT_TIER', 'release')
+        exe = str(Path(override) / 'paste') if override else str(ROOT / 'target' / tier / 'paste')
+        env_c = dict(os.environ, LC_ALL='C')
+        # GNU reports both cases and fails; boreutils answers 0 and says
+        # nothing, and changing that answer is a change of its own.
+        for args in ([], ['-']):
+            with self.subTest(args=args, stdin='a directory'):
+                fd = os.open('/', os.O_RDONLY)
+                try:
+                    p = subprocess.run([exe, *args], stdin=fd, capture_output=True, env=env_c, timeout=15)
+                finally:
+                    os.close(fd)
+                self.assertEqual((p.returncode, p.stdout, p.stderr), (0, b'', b''))
+            with self.subTest(args=args, stdin='closed'):
+                p = subprocess.run([exe, *args], preexec_fn=lambda: os.close(0),
+                                   capture_output=True, env=env_c, timeout=15)
+                self.assertEqual((p.returncode, p.stdout, p.stderr), (0, b'', b''))
+
+
 # The existing CI entrypoint discovers the new utility witnesses as tests;
 # neither CI configuration nor differential-harness semantics change.
 _splitters = runpy.run_path(str(ROOT / 'tools/splittertest'))
