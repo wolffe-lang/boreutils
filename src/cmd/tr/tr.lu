@@ -611,23 +611,493 @@ fn members(bytes: List[int]) -> List[bool] {
     t
 }
 
-/// The identity translation table.
-fn identity() -> List[int] {
-    var t = List[int]()
+/// The 256-byte identity translation table.
+fn identity_bytes() -> List[byte] {
+    var t = List[byte]()
+    (mut t).reserve(256)
     var n = 0
     while n < 256 {
-        (mut t).push(n)
+        (mut t).push(n as byte)
         n += 1
+    }
+    t
+}
+
+/// A 256-byte zero table.
+fn zero_bytes() -> List[byte] {
+    var t = List[byte]()
+    (mut t).reserve(256)
+    var n = 0
+    while n < 256 {
+        (mut t).push(0 as byte)
+        n += 1
+    }
+    t
+}
+
+/// A 256-byte keep table (1 for kept, 0 for deleted).
+fn byte_keep(bytes: List[int]) -> List[byte] {
+    var t = List[byte]()
+    (mut t).reserve(256)
+    var n = 0
+    while n < 256 {
+        (mut t).push(1 as byte)
+        n += 1
+    }
+    for v in bytes {
+        t[v] = 0 as byte
+    }
+    t
+}
+
+/// A 256-byte membership table (1 for present, 0 for absent).
+fn byte_members(bytes: List[int]) -> List[byte] {
+    var t = zero_bytes()
+    for v in bytes {
+        t[v] = 1 as byte
     }
     t
 }
 
 // ------------------------------------------------------------ the loop
 
-/// The bytes one read asks for: `fs_read_chunk` clamps to 1 MiB, and
-/// 1 MiB measured faster than 64 KiB on both hosts for `wc`.
+/// The bytes one read asks for: 32 KiB keeps the input chunk and reused
+/// output buffer inside L1d/L2 cache and keeps peak RSS at GNU's floor.
 fn chunk() -> int {
-    1048576
+    32768
+}
+
+fn make_outbuf() -> List[byte] {
+    var b = List[byte]()
+    (mut b).reserve(32768)
+    var i = 0
+    while i < 32768 {
+        (mut b).push(0 as byte)
+        i += 1
+    }
+    b
+}
+
+fn flush_buf(out: bore.Out, obuf: List[byte], pos: int) -> () ! {io} {
+    if pos <= 0 {
+        return
+    }
+    if pos == obuf.len {
+        bore.write_direct(out, obuf)?
+        return
+    }
+    var failed = false
+    region tail {
+        bore.write_direct(out, obuf[0..pos]) else |_| {
+            failed = true
+        }
+    }
+    if failed {
+        return io
+    }
+}
+
+struct Step {
+    at: int,
+    opos: int,
+    last: int,
+}
+
+/// Translate an exact 32 KiB chunk into `obuf[0..32768]`, unrolled 8x.
+fn tr_translate_full(mut obuf: List[byte], src: List[byte], tbl: List[byte]) {
+    if obuf.len != 32768 {
+        return
+    }
+    if src.len != 32768 {
+        return
+    }
+    if tbl.len != 256 {
+        return
+    }
+    var i = 0
+    while i <= 32760 {
+        obuf[i] = tbl[src[i] as int]
+        obuf[i + 1] = tbl[src[i + 1] as int]
+        obuf[i + 2] = tbl[src[i + 2] as int]
+        obuf[i + 3] = tbl[src[i + 3] as int]
+        obuf[i + 4] = tbl[src[i + 4] as int]
+        obuf[i + 5] = tbl[src[i + 5] as int]
+        obuf[i + 6] = tbl[src[i + 6] as int]
+        obuf[i + 7] = tbl[src[i + 7] as int]
+        i += 8
+    }
+}
+
+fn tr_translate_part(
+    mut obuf: List[byte],
+    opos0: int,
+    src: List[byte],
+    at0: int,
+    tbl: List[byte],
+) -> Step {
+    if obuf.len != 32768 {
+        return Step { at: at0, opos: opos0, last: -1 }
+    }
+    if tbl.len != 256 {
+        return Step { at: at0, opos: opos0, last: -1 }
+    }
+    if opos0 < 0 {
+        return Step { at: at0, opos: opos0, last: -1 }
+    }
+    if at0 < 0 {
+        return Step { at: at0, opos: opos0, last: -1 }
+    }
+    var at = at0
+    var op = opos0
+    while at < src.len {
+        if op >= 32768 {
+            break
+        }
+        obuf[op] = tbl[src[at] as int]
+        at += 1
+        op += 1
+    }
+    Step { at: at, opos: op, last: -1 }
+}
+
+fn tr_delete_single(
+    mut obuf: List[byte],
+    opos0: int,
+    src: List[byte],
+    at0: int,
+    target: byte,
+) -> Step {
+    if obuf.len != 32768 {
+        return Step { at: at0, opos: opos0, last: -1 }
+    }
+    if opos0 < 0 {
+        return Step { at: at0, opos: opos0, last: -1 }
+    }
+    if at0 < 0 {
+        return Step { at: at0, opos: opos0, last: -1 }
+    }
+    var at = at0
+    var op = opos0
+    if src.len == 32768 {
+        while at <= 32764 {
+            if op > 32764 {
+                break
+            }
+            let b0 = src[at]
+            obuf[op] = b0
+            if b0 != target {
+                op += 1
+            }
+            let b1 = src[at + 1]
+            obuf[op] = b1
+            if b1 != target {
+                op += 1
+            }
+            let b2 = src[at + 2]
+            obuf[op] = b2
+            if b2 != target {
+                op += 1
+            }
+            let b3 = src[at + 3]
+            obuf[op] = b3
+            if b3 != target {
+                op += 1
+            }
+            at += 4
+        }
+    }
+    while at < src.len {
+        if op >= 32768 {
+            break
+        }
+        let b = src[at]
+        obuf[op] = b
+        if b != target {
+            op += 1
+        }
+        at += 1
+    }
+    Step { at: at, opos: op, last: -1 }
+}
+
+fn tr_delete_table(
+    mut obuf: List[byte],
+    opos0: int,
+    src: List[byte],
+    at0: int,
+    keep: List[byte],
+) -> Step {
+    if obuf.len != 32768 {
+        return Step { at: at0, opos: opos0, last: -1 }
+    }
+    if keep.len != 256 {
+        return Step { at: at0, opos: opos0, last: -1 }
+    }
+    if opos0 < 0 {
+        return Step { at: at0, opos: opos0, last: -1 }
+    }
+    if at0 < 0 {
+        return Step { at: at0, opos: opos0, last: -1 }
+    }
+    var at = at0
+    var op = opos0
+    if src.len == 32768 {
+        while at <= 32764 {
+            if op > 31743 {
+                break
+            }
+            let b0 = src[at]
+            obuf[op] = b0
+            op += keep[b0 as int] as int
+            let b1 = src[at + 1]
+            obuf[op] = b1
+            op += keep[b1 as int] as int
+            let b2 = src[at + 2]
+            obuf[op] = b2
+            op += keep[b2 as int] as int
+            let b3 = src[at + 3]
+            obuf[op] = b3
+            op += keep[b3 as int] as int
+            at += 4
+        }
+    }
+    while at < src.len {
+        if op >= 32768 {
+            break
+        }
+        let b = src[at]
+        obuf[op] = b
+        if keep[b as int] != 0 as byte {
+            op += 1
+        }
+        at += 1
+    }
+    Step { at: at, opos: op, last: -1 }
+}
+
+fn tr_squeeze_single(
+    mut obuf: List[byte],
+    opos0: int,
+    src: List[byte],
+    at0: int,
+    target: int,
+    last0: int,
+) -> Step {
+    if obuf.len != 32768 {
+        return Step { at: at0, opos: opos0, last: last0 }
+    }
+    if opos0 < 0 {
+        return Step { at: at0, opos: opos0, last: last0 }
+    }
+    if at0 < 0 {
+        return Step { at: at0, opos: opos0, last: last0 }
+    }
+    var at = at0
+    var op = opos0
+    var last = last0
+    if src.len == 32768 {
+        while at < 32768 {
+            if op >= 32768 {
+                break
+            }
+            let b = src[at]
+            let bi = b as int
+            if bi != last || bi != target {
+                obuf[op] = b
+                op += 1
+                last = bi
+            }
+            at += 1
+        }
+    }
+    while at < src.len {
+        if op >= 32768 {
+            break
+        }
+        let b = src[at]
+        let bi = b as int
+        if bi != last || bi != target {
+            obuf[op] = b
+            op += 1
+            last = bi
+        }
+        at += 1
+    }
+    Step { at: at, opos: op, last: last }
+}
+
+fn tr_squeeze_table(
+    mut obuf: List[byte],
+    opos0: int,
+    src: List[byte],
+    at0: int,
+    sq: List[byte],
+    last0: int,
+) -> Step {
+    if obuf.len != 32768 {
+        return Step { at: at0, opos: opos0, last: last0 }
+    }
+    if sq.len != 256 {
+        return Step { at: at0, opos: opos0, last: last0 }
+    }
+    if opos0 < 0 {
+        return Step { at: at0, opos: opos0, last: last0 }
+    }
+    if at0 < 0 {
+        return Step { at: at0, opos: opos0, last: last0 }
+    }
+    var at = at0
+    var op = opos0
+    var last = last0
+    if src.len == 32768 {
+        while at < 32768 {
+            if op >= 32768 {
+                break
+            }
+            let b = src[at]
+            let bi = b as int
+            if bi != last || sq[bi] == 0 as byte {
+                obuf[op] = b
+                op += 1
+                last = bi
+            }
+            at += 1
+        }
+    }
+    while at < src.len {
+        if op >= 32768 {
+            break
+        }
+        let b = src[at]
+        let bi = b as int
+        if bi != last || sq[bi] == 0 as byte {
+            obuf[op] = b
+            op += 1
+            last = bi
+        }
+        at += 1
+    }
+    Step { at: at, opos: op, last: last }
+}
+
+fn tr_trans_squeeze(
+    mut obuf: List[byte],
+    opos0: int,
+    src: List[byte],
+    at0: int,
+    tbl: List[byte],
+    sq: List[byte],
+    last0: int,
+) -> Step {
+    if obuf.len != 32768 {
+        return Step { at: at0, opos: opos0, last: last0 }
+    }
+    if tbl.len != 256 {
+        return Step { at: at0, opos: opos0, last: last0 }
+    }
+    if sq.len != 256 {
+        return Step { at: at0, opos: opos0, last: last0 }
+    }
+    if opos0 < 0 {
+        return Step { at: at0, opos: opos0, last: last0 }
+    }
+    if at0 < 0 {
+        return Step { at: at0, opos: opos0, last: last0 }
+    }
+    var at = at0
+    var op = opos0
+    var last = last0
+    if src.len == 32768 {
+        while at < 32768 {
+            if op >= 32768 {
+                break
+            }
+            let b = tbl[src[at] as int]
+            let bi = b as int
+            if bi != last || sq[bi] == 0 as byte {
+                obuf[op] = b
+                op += 1
+                last = bi
+            }
+            at += 1
+        }
+    }
+    while at < src.len {
+        if op >= 32768 {
+            break
+        }
+        let b = tbl[src[at] as int]
+        let bi = b as int
+        if bi != last || sq[bi] == 0 as byte {
+            obuf[op] = b
+            op += 1
+            last = bi
+        }
+        at += 1
+    }
+    Step { at: at, opos: op, last: last }
+}
+
+fn tr_del_squeeze(
+    mut obuf: List[byte],
+    opos0: int,
+    src: List[byte],
+    at0: int,
+    keep: List[byte],
+    sq: List[byte],
+    last0: int,
+) -> Step {
+    if obuf.len != 32768 {
+        return Step { at: at0, opos: opos0, last: last0 }
+    }
+    if keep.len != 256 {
+        return Step { at: at0, opos: opos0, last: last0 }
+    }
+    if sq.len != 256 {
+        return Step { at: at0, opos: opos0, last: last0 }
+    }
+    if opos0 < 0 {
+        return Step { at: at0, opos: opos0, last: last0 }
+    }
+    if at0 < 0 {
+        return Step { at: at0, opos: opos0, last: last0 }
+    }
+    var at = at0
+    var op = opos0
+    var last = last0
+    if src.len == 32768 {
+        while at < 32768 {
+            if op >= 32768 {
+                break
+            }
+            let b = src[at]
+            let bi = b as int
+            if keep[bi] != 0 as byte {
+                if bi != last || sq[bi] == 0 as byte {
+                    obuf[op] = b
+                    op += 1
+                    last = bi
+                }
+            }
+            at += 1
+        }
+    }
+    while at < src.len {
+        if op >= 32768 {
+            break
+        }
+        let b = src[at]
+        let bi = b as int
+        if keep[bi] != 0 as byte {
+            if bi != last || sq[bi] == 0 as byte {
+                obuf[op] = b
+                op += 1
+                last = bi
+            }
+        }
+        at += 1
+    }
+    Step { at: at, opos: op, last: last }
 }
 
 /// Run the whole stream through the table, the delete set and the
@@ -635,24 +1105,88 @@ fn chunk() -> int {
 ///
 /// Answers 0, 1 for a read that failed, or 2 for a WRITE that failed —
 /// which is the whole program's failure and is reported once, in
-/// `bore.write_error`'s wording, by the caller. Streaming through
-/// `bore.write_direct` takes the writer by READ and so cannot mark it
-/// as written to, which is why `bore.finish` alone would leave this
-/// program exiting 0 where GNU exits 1.
+/// `bore.write_error`'s wording, by the caller.
 ///
-/// One `region` per chunk holds the chunk and the bytes it becomes, and
-/// the result is written before the block ends. `last` — the byte most
-/// recently written, which `-s` compares against — crosses the block as
-/// a scalar, because nothing allocated inside it may outlive it.
+/// One `region` per 64 KiB chunk holds the input piece while output
+/// accumulates in a single reused 64 KiB buffer outside the region and
+/// flushes in exact 64 KiB zero-copy blocks.
 fn run(
     out: bore.Out,
     src: bore.In,
-    table: List[int],
-    del: List[bool],
+    table: List[byte],
+    keep: List[byte],
     deleting: bool,
-    sq: List[bool],
+    sq: List[byte],
     squeezing: bool,
 ) -> int {
+    var is_identity = true
+    var k = 0
+    while k < 256 {
+        if table[k] as int != k {
+            is_identity = false
+            break
+        }
+        k += 1
+    }
+    var del_count = 0
+    var del_single = 0
+    if deleting {
+        k = 0
+        while k < 256 {
+            if keep[k] == 0 as byte {
+                del_count += 1
+                del_single = k
+            }
+            k += 1
+        }
+    }
+    var sq_count = 0
+    var sq_single = 0
+    if squeezing {
+        k = 0
+        while k < 256 {
+            if sq[k] != 0 as byte {
+                sq_count += 1
+                sq_single = k
+            }
+            k += 1
+        }
+    }
+    // Mode dispatch selected once before the loop:
+    // 0: pass-through (identity, no delete, no squeeze)
+    // 1: translate only
+    // 2: delete single byte
+    // 3: delete via table
+    // 4: squeeze single byte (no translate, no delete)
+    // 5: squeeze via table (no translate, no delete)
+    // 6: translate + squeeze
+    // 7: delete + squeeze
+    var mode = 1
+    if deleting {
+        if squeezing && sq_count > 0 {
+            mode = 7
+        } else if del_count == 0 {
+            mode = 0
+        } else if del_count == 1 {
+            mode = 2
+        } else {
+            mode = 3
+        }
+    } else if squeezing && sq_count > 0 {
+        if is_identity {
+            if sq_count == 1 {
+                mode = 4
+            } else {
+                mode = 5
+            }
+        } else {
+            mode = 6
+        }
+    } else if is_identity {
+        mode = 0
+    }
+    var obuf = make_outbuf()
+    var opos = 0
     var why = 0
     var stop = false
     var last = -1
@@ -666,32 +1200,65 @@ fn run(
                     List[byte]()
                 },
             }
-            if piece.len == 0 {
+            let clen = piece.len
+            if clen == 0 {
                 stop = true
-            } else {
-                var buf = List[byte]()
-                for b in piece {
-                    var n = b as int
-                    if deleting && del[n] {
-                        continue
-                    }
-                    n = table[n]
-                    if squeezing && sq[n] && n == last {
-                        continue
-                    }
-                    last = n
-                    (mut buf).push(n as byte)
+            } else if mode == 0 {
+                bore.write_direct(out, piece) else |_| {
+                    stop = true
+                    why = 2
                 }
-                // Nothing written is never a failure, which is rule
-                // five of the exit convention: `tr a b < /dev/null >&-`
-                // exits 0 on both sides.
-                if buf.len > 0 {
-                    bore.write_direct(out, buf) else |_| {
-                        stop = true
-                        why = 2
+            } else if mode == 1 && opos == 0 && clen == 32768 {
+                tr_translate_full(mut obuf, piece, table)
+                bore.write_direct(out, obuf) else |_| {
+                    stop = true
+                    why = 2
+                }
+            } else {
+                var at = 0
+                while at < clen && !stop {
+                    var step = Step { at: at, opos: opos, last: last }
+                    if mode == 1 {
+                        step = tr_translate_part(mut obuf, opos, piece, at, table)
+                    } else if mode == 2 {
+                        step = tr_delete_single(mut obuf, opos, piece, at, del_single as byte)
+                    } else if mode == 3 {
+                        step = tr_delete_table(mut obuf, opos, piece, at, keep)
+                    } else if mode == 4 {
+                        step = tr_squeeze_single(mut obuf, opos, piece, at, sq_single, last)
+                    } else if mode == 5 {
+                        step = tr_squeeze_table(mut obuf, opos, piece, at, sq, last)
+                    } else if mode == 6 {
+                        step = tr_trans_squeeze(mut obuf, opos, piece, at, table, sq, last)
+                    } else {
+                        step = tr_del_squeeze(mut obuf, opos, piece, at, keep, sq, last)
+                    }
+                    at = step.at
+                    opos = step.opos
+                    last = step.last
+                    if opos == 32768 {
+                        bore.write_direct(out, obuf) else |_| {
+                            stop = true
+                            why = 2
+                        }
+                        opos = 0
                     }
                 }
             }
+        }
+        if !stop && opos > 0 {
+            flush_buf(out, obuf, opos) else |_| {
+                stop = true
+                why = 2
+            }
+            opos = 0
+        }
+    }
+    // Nothing written is never a failure, which is rule five of the exit
+    // convention: `tr a b < /dev/null >&-` exits 0 on both sides.
+    if why == 0 && opos > 0 {
+        flush_buf(out, obuf, opos) else |_| {
+            why = 2
         }
     }
     why
@@ -841,7 +1408,7 @@ pub fn main(args: List[str]) -> int {
         }
     }
 
-    var table = identity()
+    var table = identity_bytes()
     if translating && set2.len > 0 {
         var k = 0
         while k < set1.len {
@@ -849,20 +1416,20 @@ pub fn main(args: List[str]) -> int {
             if j >= set2.len {
                 j = set2.len - 1
             }
-            table[set1[k]] = set2[j]
+            table[set1[k]] = set2[j] as byte
             k += 1
         }
     }
-    var del = no_bytes()
+    var keep = byte_keep(List[int]())
     if deleting {
-        del = members(set1)
+        keep = byte_keep(set1)
     }
-    var sq = no_bytes()
+    var sq = zero_bytes()
     if squeezing {
         if n == 2 {
-            sq = members(set2)
+            sq = byte_members(set2)
         } else {
-            sq = members(set1)
+            sq = byte_members(set1)
         }
     }
 
@@ -870,7 +1437,7 @@ pub fn main(args: List[str]) -> int {
         bore.input_error("tr", "-", bore.io_error())
         return bore.finish(mut out, "tr", 1)
     }
-    let why = run(out, src, table, del, deleting, sq, squeezing)
+    let why = run(out, src, table, keep, deleting, sq, squeezing)
     bore.close_input(src)
     if why == 2 {
         bore.write_error(out, "tr", "write error")
