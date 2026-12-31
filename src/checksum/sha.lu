@@ -6,48 +6,338 @@
 //! uutils/coreutils (MIT), toybox (0BSD): design references only;
 //! no implementation source read or translated.
 
-fn sha1_block(mut d: Digest) {
-    load_words(mut d, 4, false)
-    var i = 16
-    while i < 80 {
-        d.w[i] = rotr32(d.w[i - 3] ^ d.w[i - 8] ^ d.w[i - 14] ^ d.w[i - 16], 31)
-        i += 1
-    }
-    var a = d.h[0]
-    var b = d.h[1]
-    var c = d.h[2]
-    var e = d.h[3]
-    var f = d.h[4]
-    i = 0
-    while i < 80 {
-        var choose: wrapping[u64] = b ^ c ^ e
-        var k: wrapping[u64] = 0xca62c1d6
-        if i < 20 {
-            choose = b & c ^ (b ^ 0xffffffff) & e
-            k = 0x5a827999
-        } else if i < 40 {
-            k = 0x6ed9eba1
-        } else if i < 60 {
-            choose = b & c ^ b & e ^ c & e
-            k = 0x8f1bbcdc
-        }
-        let next = rotr32(a, 27) + choose + f + k + d.w[i] & 0xffffffff
-        f = e
-        e = c
-        c = rotr32(b, 2)
-        b = a
-        a = next
-        i += 1
-    }
-    d.h[0] = d.h[0] + a & 0xffffffff
-    d.h[1] = d.h[1] + b & 0xffffffff
-    d.h[2] = d.h[2] + c & 0xffffffff
-    d.h[3] = d.h[3] + e & 0xffffffff
-    d.h[4] = d.h[4] + f & 0xffffffff
+fn sha1_rol(x: wrapping[u32], n: wrapping[u32]) -> wrapping[u32] {
+    x << n | x >> 32 - n
 }
 
-// The source list is borrowed, not sliced; the same loader handles
-// input chunks, reassembled blocks and final padding.
+fn sha1_blocks(mut h: List[wrapping[u64]], src: List[byte]) -> int {
+    let total = src.len
+    if total < 64 || h.len < 5 {
+        return 0
+    }
+    var h0 = h[0] as wrapping[u32]
+    var h1 = h[1] as wrapping[u32]
+    var h2 = h[2] as wrapping[u32]
+    var h3 = h[3] as wrapping[u32]
+    var h4 = h[4] as wrapping[u32]
+    var at = 0
+    let stop = total - 64
+    while at <= stop {
+        var a = h0
+        var b = h1
+        var c = h2
+        var e = h3
+        var f = h4
+        // Rounds 0..15: lazy big-endian loads into 16-word circular schedule + Ch(b,c,e)
+        var w0 = src[at] as int as wrapping[u32] << 24 |
+            src[at + 1] as int as wrapping[u32] << 16 |
+            src[at + 2] as int as wrapping[u32] << 8 |
+            src[at + 3] as int as wrapping[u32]
+        f = f + w0 + 0x5a827999 + (e ^ b & (c ^ e)) + sha1_rol(a, 5)
+        b = sha1_rol(b, 30)
+        var w1 = src[at + 4] as int as wrapping[u32] << 24 |
+            src[at + 5] as int as wrapping[u32] << 16 |
+            src[at + 6] as int as wrapping[u32] << 8 |
+            src[at + 7] as int as wrapping[u32]
+        e = e + w1 + 0x5a827999 + (c ^ a & (b ^ c)) + sha1_rol(f, 5)
+        a = sha1_rol(a, 30)
+        var w2 = src[at + 8] as int as wrapping[u32] << 24 |
+            src[at + 9] as int as wrapping[u32] << 16 |
+            src[at + 10] as int as wrapping[u32] << 8 |
+            src[at + 11] as int as wrapping[u32]
+        c = c + w2 + 0x5a827999 + (b ^ f & (a ^ b)) + sha1_rol(e, 5)
+        f = sha1_rol(f, 30)
+        var w3 = src[at + 12] as int as wrapping[u32] << 24 |
+            src[at + 13] as int as wrapping[u32] << 16 |
+            src[at + 14] as int as wrapping[u32] << 8 |
+            src[at + 15] as int as wrapping[u32]
+        b = b + w3 + 0x5a827999 + (a ^ e & (f ^ a)) + sha1_rol(c, 5)
+        e = sha1_rol(e, 30)
+        var w4 = src[at + 16] as int as wrapping[u32] << 24 |
+            src[at + 17] as int as wrapping[u32] << 16 |
+            src[at + 18] as int as wrapping[u32] << 8 |
+            src[at + 19] as int as wrapping[u32]
+        a = a + w4 + 0x5a827999 + (f ^ c & (e ^ f)) + sha1_rol(b, 5)
+        c = sha1_rol(c, 30)
+        var w5 = src[at + 20] as int as wrapping[u32] << 24 |
+            src[at + 21] as int as wrapping[u32] << 16 |
+            src[at + 22] as int as wrapping[u32] << 8 |
+            src[at + 23] as int as wrapping[u32]
+        f = f + w5 + 0x5a827999 + (e ^ b & (c ^ e)) + sha1_rol(a, 5)
+        b = sha1_rol(b, 30)
+        var w6 = src[at + 24] as int as wrapping[u32] << 24 |
+            src[at + 25] as int as wrapping[u32] << 16 |
+            src[at + 26] as int as wrapping[u32] << 8 |
+            src[at + 27] as int as wrapping[u32]
+        e = e + w6 + 0x5a827999 + (c ^ a & (b ^ c)) + sha1_rol(f, 5)
+        a = sha1_rol(a, 30)
+        var w7 = src[at + 28] as int as wrapping[u32] << 24 |
+            src[at + 29] as int as wrapping[u32] << 16 |
+            src[at + 30] as int as wrapping[u32] << 8 |
+            src[at + 31] as int as wrapping[u32]
+        c = c + w7 + 0x5a827999 + (b ^ f & (a ^ b)) + sha1_rol(e, 5)
+        f = sha1_rol(f, 30)
+        var w8 = src[at + 32] as int as wrapping[u32] << 24 |
+            src[at + 33] as int as wrapping[u32] << 16 |
+            src[at + 34] as int as wrapping[u32] << 8 |
+            src[at + 35] as int as wrapping[u32]
+        b = b + w8 + 0x5a827999 + (a ^ e & (f ^ a)) + sha1_rol(c, 5)
+        e = sha1_rol(e, 30)
+        var w9 = src[at + 36] as int as wrapping[u32] << 24 |
+            src[at + 37] as int as wrapping[u32] << 16 |
+            src[at + 38] as int as wrapping[u32] << 8 |
+            src[at + 39] as int as wrapping[u32]
+        a = a + w9 + 0x5a827999 + (f ^ c & (e ^ f)) + sha1_rol(b, 5)
+        c = sha1_rol(c, 30)
+        var w10 = src[at + 40] as int as wrapping[u32] << 24 |
+            src[at + 41] as int as wrapping[u32] << 16 |
+            src[at + 42] as int as wrapping[u32] << 8 |
+            src[at + 43] as int as wrapping[u32]
+        f = f + w10 + 0x5a827999 + (e ^ b & (c ^ e)) + sha1_rol(a, 5)
+        b = sha1_rol(b, 30)
+        var w11 = src[at + 44] as int as wrapping[u32] << 24 |
+            src[at + 45] as int as wrapping[u32] << 16 |
+            src[at + 46] as int as wrapping[u32] << 8 |
+            src[at + 47] as int as wrapping[u32]
+        e = e + w11 + 0x5a827999 + (c ^ a & (b ^ c)) + sha1_rol(f, 5)
+        a = sha1_rol(a, 30)
+        var w12 = src[at + 48] as int as wrapping[u32] << 24 |
+            src[at + 49] as int as wrapping[u32] << 16 |
+            src[at + 50] as int as wrapping[u32] << 8 |
+            src[at + 51] as int as wrapping[u32]
+        c = c + w12 + 0x5a827999 + (b ^ f & (a ^ b)) + sha1_rol(e, 5)
+        f = sha1_rol(f, 30)
+        var w13 = src[at + 52] as int as wrapping[u32] << 24 |
+            src[at + 53] as int as wrapping[u32] << 16 |
+            src[at + 54] as int as wrapping[u32] << 8 |
+            src[at + 55] as int as wrapping[u32]
+        b = b + w13 + 0x5a827999 + (a ^ e & (f ^ a)) + sha1_rol(c, 5)
+        e = sha1_rol(e, 30)
+        var w14 = src[at + 56] as int as wrapping[u32] << 24 |
+            src[at + 57] as int as wrapping[u32] << 16 |
+            src[at + 58] as int as wrapping[u32] << 8 |
+            src[at + 59] as int as wrapping[u32]
+        a = a + w14 + 0x5a827999 + (f ^ c & (e ^ f)) + sha1_rol(b, 5)
+        c = sha1_rol(c, 30)
+        var w15 = src[at + 60] as int as wrapping[u32] << 24 |
+            src[at + 61] as int as wrapping[u32] << 16 |
+            src[at + 62] as int as wrapping[u32] << 8 |
+            src[at + 63] as int as wrapping[u32]
+        f = f + w15 + 0x5a827999 + (e ^ b & (c ^ e)) + sha1_rol(a, 5)
+        b = sha1_rol(b, 30)
+        // Rounds 16..19
+        w0 = sha1_rol(w13 ^ w8 ^ w2 ^ w0, 1)
+        e = e + w0 + 0x5a827999 + (c ^ a & (b ^ c)) + sha1_rol(f, 5)
+        a = sha1_rol(a, 30)
+        w1 = sha1_rol(w14 ^ w9 ^ w3 ^ w1, 1)
+        c = c + w1 + 0x5a827999 + (b ^ f & (a ^ b)) + sha1_rol(e, 5)
+        f = sha1_rol(f, 30)
+        w2 = sha1_rol(w15 ^ w10 ^ w4 ^ w2, 1)
+        b = b + w2 + 0x5a827999 + (a ^ e & (f ^ a)) + sha1_rol(c, 5)
+        e = sha1_rol(e, 30)
+        w3 = sha1_rol(w0 ^ w11 ^ w5 ^ w3, 1)
+        a = a + w3 + 0x5a827999 + (f ^ c & (e ^ f)) + sha1_rol(b, 5)
+        c = sha1_rol(c, 30)
+        // Rounds 20..39: Parity(b, c, e) = b ^ c ^ e, K = 0x6ed9eba1
+        w4 = sha1_rol(w1 ^ w12 ^ w6 ^ w4, 1)
+        f = f + w4 + 0x6ed9eba1 + (b ^ c ^ e) + sha1_rol(a, 5)
+        b = sha1_rol(b, 30)
+        w5 = sha1_rol(w2 ^ w13 ^ w7 ^ w5, 1)
+        e = e + w5 + 0x6ed9eba1 + (a ^ b ^ c) + sha1_rol(f, 5)
+        a = sha1_rol(a, 30)
+        w6 = sha1_rol(w3 ^ w14 ^ w8 ^ w6, 1)
+        c = c + w6 + 0x6ed9eba1 + (f ^ a ^ b) + sha1_rol(e, 5)
+        f = sha1_rol(f, 30)
+        w7 = sha1_rol(w4 ^ w15 ^ w9 ^ w7, 1)
+        b = b + w7 + 0x6ed9eba1 + (e ^ f ^ a) + sha1_rol(c, 5)
+        e = sha1_rol(e, 30)
+        w8 = sha1_rol(w5 ^ w0 ^ w10 ^ w8, 1)
+        a = a + w8 + 0x6ed9eba1 + (c ^ e ^ f) + sha1_rol(b, 5)
+        c = sha1_rol(c, 30)
+        w9 = sha1_rol(w6 ^ w1 ^ w11 ^ w9, 1)
+        f = f + w9 + 0x6ed9eba1 + (b ^ c ^ e) + sha1_rol(a, 5)
+        b = sha1_rol(b, 30)
+        w10 = sha1_rol(w7 ^ w2 ^ w12 ^ w10, 1)
+        e = e + w10 + 0x6ed9eba1 + (a ^ b ^ c) + sha1_rol(f, 5)
+        a = sha1_rol(a, 30)
+        w11 = sha1_rol(w8 ^ w3 ^ w13 ^ w11, 1)
+        c = c + w11 + 0x6ed9eba1 + (f ^ a ^ b) + sha1_rol(e, 5)
+        f = sha1_rol(f, 30)
+        w12 = sha1_rol(w9 ^ w4 ^ w14 ^ w12, 1)
+        b = b + w12 + 0x6ed9eba1 + (e ^ f ^ a) + sha1_rol(c, 5)
+        e = sha1_rol(e, 30)
+        w13 = sha1_rol(w10 ^ w5 ^ w15 ^ w13, 1)
+        a = a + w13 + 0x6ed9eba1 + (c ^ e ^ f) + sha1_rol(b, 5)
+        c = sha1_rol(c, 30)
+        w14 = sha1_rol(w11 ^ w6 ^ w0 ^ w14, 1)
+        f = f + w14 + 0x6ed9eba1 + (b ^ c ^ e) + sha1_rol(a, 5)
+        b = sha1_rol(b, 30)
+        w15 = sha1_rol(w12 ^ w7 ^ w1 ^ w15, 1)
+        e = e + w15 + 0x6ed9eba1 + (a ^ b ^ c) + sha1_rol(f, 5)
+        a = sha1_rol(a, 30)
+        w0 = sha1_rol(w13 ^ w8 ^ w2 ^ w0, 1)
+        c = c + w0 + 0x6ed9eba1 + (f ^ a ^ b) + sha1_rol(e, 5)
+        f = sha1_rol(f, 30)
+        w1 = sha1_rol(w14 ^ w9 ^ w3 ^ w1, 1)
+        b = b + w1 + 0x6ed9eba1 + (e ^ f ^ a) + sha1_rol(c, 5)
+        e = sha1_rol(e, 30)
+        w2 = sha1_rol(w15 ^ w10 ^ w4 ^ w2, 1)
+        a = a + w2 + 0x6ed9eba1 + (c ^ e ^ f) + sha1_rol(b, 5)
+        c = sha1_rol(c, 30)
+        w3 = sha1_rol(w0 ^ w11 ^ w5 ^ w3, 1)
+        f = f + w3 + 0x6ed9eba1 + (b ^ c ^ e) + sha1_rol(a, 5)
+        b = sha1_rol(b, 30)
+        w4 = sha1_rol(w1 ^ w12 ^ w6 ^ w4, 1)
+        e = e + w4 + 0x6ed9eba1 + (a ^ b ^ c) + sha1_rol(f, 5)
+        a = sha1_rol(a, 30)
+        w5 = sha1_rol(w2 ^ w13 ^ w7 ^ w5, 1)
+        c = c + w5 + 0x6ed9eba1 + (f ^ a ^ b) + sha1_rol(e, 5)
+        f = sha1_rol(f, 30)
+        w6 = sha1_rol(w3 ^ w14 ^ w8 ^ w6, 1)
+        b = b + w6 + 0x6ed9eba1 + (e ^ f ^ a) + sha1_rol(c, 5)
+        e = sha1_rol(e, 30)
+        w7 = sha1_rol(w4 ^ w15 ^ w9 ^ w7, 1)
+        a = a + w7 + 0x6ed9eba1 + (c ^ e ^ f) + sha1_rol(b, 5)
+        c = sha1_rol(c, 30)
+        // Rounds 40..59: Maj(b, c, e) = (b & c) | (e & (b | c)), K = 0x8f1bbcdc
+        w8 = sha1_rol(w5 ^ w0 ^ w10 ^ w8, 1)
+        f = f + w8 + 0x8f1bbcdc + (b & c | e & (b | c)) + sha1_rol(a, 5)
+        b = sha1_rol(b, 30)
+        w9 = sha1_rol(w6 ^ w1 ^ w11 ^ w9, 1)
+        e = e + w9 + 0x8f1bbcdc + (a & b | c & (a | b)) + sha1_rol(f, 5)
+        a = sha1_rol(a, 30)
+        w10 = sha1_rol(w7 ^ w2 ^ w12 ^ w10, 1)
+        c = c + w10 + 0x8f1bbcdc + (f & a | b & (f | a)) + sha1_rol(e, 5)
+        f = sha1_rol(f, 30)
+        w11 = sha1_rol(w8 ^ w3 ^ w13 ^ w11, 1)
+        b = b + w11 + 0x8f1bbcdc + (e & f | a & (e | f)) + sha1_rol(c, 5)
+        e = sha1_rol(e, 30)
+        w12 = sha1_rol(w9 ^ w4 ^ w14 ^ w12, 1)
+        a = a + w12 + 0x8f1bbcdc + (c & e | f & (c | e)) + sha1_rol(b, 5)
+        c = sha1_rol(c, 30)
+        w13 = sha1_rol(w10 ^ w5 ^ w15 ^ w13, 1)
+        f = f + w13 + 0x8f1bbcdc + (b & c | e & (b | c)) + sha1_rol(a, 5)
+        b = sha1_rol(b, 30)
+        w14 = sha1_rol(w11 ^ w6 ^ w0 ^ w14, 1)
+        e = e + w14 + 0x8f1bbcdc + (a & b | c & (a | b)) + sha1_rol(f, 5)
+        a = sha1_rol(a, 30)
+        w15 = sha1_rol(w12 ^ w7 ^ w1 ^ w15, 1)
+        c = c + w15 + 0x8f1bbcdc + (f & a | b & (f | a)) + sha1_rol(e, 5)
+        f = sha1_rol(f, 30)
+        w0 = sha1_rol(w13 ^ w8 ^ w2 ^ w0, 1)
+        b = b + w0 + 0x8f1bbcdc + (e & f | a & (e | f)) + sha1_rol(c, 5)
+        e = sha1_rol(e, 30)
+        w1 = sha1_rol(w14 ^ w9 ^ w3 ^ w1, 1)
+        a = a + w1 + 0x8f1bbcdc + (c & e | f & (c | e)) + sha1_rol(b, 5)
+        c = sha1_rol(c, 30)
+        w2 = sha1_rol(w15 ^ w10 ^ w4 ^ w2, 1)
+        f = f + w2 + 0x8f1bbcdc + (b & c | e & (b | c)) + sha1_rol(a, 5)
+        b = sha1_rol(b, 30)
+        w3 = sha1_rol(w0 ^ w11 ^ w5 ^ w3, 1)
+        e = e + w3 + 0x8f1bbcdc + (a & b | c & (a | b)) + sha1_rol(f, 5)
+        a = sha1_rol(a, 30)
+        w4 = sha1_rol(w1 ^ w12 ^ w6 ^ w4, 1)
+        c = c + w4 + 0x8f1bbcdc + (f & a | b & (f | a)) + sha1_rol(e, 5)
+        f = sha1_rol(f, 30)
+        w5 = sha1_rol(w2 ^ w13 ^ w7 ^ w5, 1)
+        b = b + w5 + 0x8f1bbcdc + (e & f | a & (e | f)) + sha1_rol(c, 5)
+        e = sha1_rol(e, 30)
+        w6 = sha1_rol(w3 ^ w14 ^ w8 ^ w6, 1)
+        a = a + w6 + 0x8f1bbcdc + (c & e | f & (c | e)) + sha1_rol(b, 5)
+        c = sha1_rol(c, 30)
+        w7 = sha1_rol(w4 ^ w15 ^ w9 ^ w7, 1)
+        f = f + w7 + 0x8f1bbcdc + (b & c | e & (b | c)) + sha1_rol(a, 5)
+        b = sha1_rol(b, 30)
+        w8 = sha1_rol(w5 ^ w0 ^ w10 ^ w8, 1)
+        e = e + w8 + 0x8f1bbcdc + (a & b | c & (a | b)) + sha1_rol(f, 5)
+        a = sha1_rol(a, 30)
+        w9 = sha1_rol(w6 ^ w1 ^ w11 ^ w9, 1)
+        c = c + w9 + 0x8f1bbcdc + (f & a | b & (f | a)) + sha1_rol(e, 5)
+        f = sha1_rol(f, 30)
+        w10 = sha1_rol(w7 ^ w2 ^ w12 ^ w10, 1)
+        b = b + w10 + 0x8f1bbcdc + (e & f | a & (e | f)) + sha1_rol(c, 5)
+        e = sha1_rol(e, 30)
+        w11 = sha1_rol(w8 ^ w3 ^ w13 ^ w11, 1)
+        a = a + w11 + 0x8f1bbcdc + (c & e | f & (c | e)) + sha1_rol(b, 5)
+        c = sha1_rol(c, 30)
+        // Rounds 60..79: Parity(b, c, e) = b ^ c ^ e, K = 0xca62c1d6
+        w12 = sha1_rol(w9 ^ w4 ^ w14 ^ w12, 1)
+        f = f + w12 + 0xca62c1d6 + (b ^ c ^ e) + sha1_rol(a, 5)
+        b = sha1_rol(b, 30)
+        w13 = sha1_rol(w10 ^ w5 ^ w15 ^ w13, 1)
+        e = e + w13 + 0xca62c1d6 + (a ^ b ^ c) + sha1_rol(f, 5)
+        a = sha1_rol(a, 30)
+        w14 = sha1_rol(w11 ^ w6 ^ w0 ^ w14, 1)
+        c = c + w14 + 0xca62c1d6 + (f ^ a ^ b) + sha1_rol(e, 5)
+        f = sha1_rol(f, 30)
+        w15 = sha1_rol(w12 ^ w7 ^ w1 ^ w15, 1)
+        b = b + w15 + 0xca62c1d6 + (e ^ f ^ a) + sha1_rol(c, 5)
+        e = sha1_rol(e, 30)
+        w0 = sha1_rol(w13 ^ w8 ^ w2 ^ w0, 1)
+        a = a + w0 + 0xca62c1d6 + (c ^ e ^ f) + sha1_rol(b, 5)
+        c = sha1_rol(c, 30)
+        w1 = sha1_rol(w14 ^ w9 ^ w3 ^ w1, 1)
+        f = f + w1 + 0xca62c1d6 + (b ^ c ^ e) + sha1_rol(a, 5)
+        b = sha1_rol(b, 30)
+        w2 = sha1_rol(w15 ^ w10 ^ w4 ^ w2, 1)
+        e = e + w2 + 0xca62c1d6 + (a ^ b ^ c) + sha1_rol(f, 5)
+        a = sha1_rol(a, 30)
+        w3 = sha1_rol(w0 ^ w11 ^ w5 ^ w3, 1)
+        c = c + w3 + 0xca62c1d6 + (f ^ a ^ b) + sha1_rol(e, 5)
+        f = sha1_rol(f, 30)
+        w4 = sha1_rol(w1 ^ w12 ^ w6 ^ w4, 1)
+        b = b + w4 + 0xca62c1d6 + (e ^ f ^ a) + sha1_rol(c, 5)
+        e = sha1_rol(e, 30)
+        w5 = sha1_rol(w2 ^ w13 ^ w7 ^ w5, 1)
+        a = a + w5 + 0xca62c1d6 + (c ^ e ^ f) + sha1_rol(b, 5)
+        c = sha1_rol(c, 30)
+        w6 = sha1_rol(w3 ^ w14 ^ w8 ^ w6, 1)
+        f = f + w6 + 0xca62c1d6 + (b ^ c ^ e) + sha1_rol(a, 5)
+        b = sha1_rol(b, 30)
+        w7 = sha1_rol(w4 ^ w15 ^ w9 ^ w7, 1)
+        e = e + w7 + 0xca62c1d6 + (a ^ b ^ c) + sha1_rol(f, 5)
+        a = sha1_rol(a, 30)
+        w8 = sha1_rol(w5 ^ w0 ^ w10 ^ w8, 1)
+        c = c + w8 + 0xca62c1d6 + (f ^ a ^ b) + sha1_rol(e, 5)
+        f = sha1_rol(f, 30)
+        w9 = sha1_rol(w6 ^ w1 ^ w11 ^ w9, 1)
+        b = b + w9 + 0xca62c1d6 + (e ^ f ^ a) + sha1_rol(c, 5)
+        e = sha1_rol(e, 30)
+        w10 = sha1_rol(w7 ^ w2 ^ w12 ^ w10, 1)
+        a = a + w10 + 0xca62c1d6 + (c ^ e ^ f) + sha1_rol(b, 5)
+        c = sha1_rol(c, 30)
+        w11 = sha1_rol(w8 ^ w3 ^ w13 ^ w11, 1)
+        f = f + w11 + 0xca62c1d6 + (b ^ c ^ e) + sha1_rol(a, 5)
+        b = sha1_rol(b, 30)
+        w12 = sha1_rol(w9 ^ w4 ^ w14 ^ w12, 1)
+        e = e + w12 + 0xca62c1d6 + (a ^ b ^ c) + sha1_rol(f, 5)
+        a = sha1_rol(a, 30)
+        w13 = sha1_rol(w10 ^ w5 ^ w15 ^ w13, 1)
+        c = c + w13 + 0xca62c1d6 + (f ^ a ^ b) + sha1_rol(e, 5)
+        f = sha1_rol(f, 30)
+        w14 = sha1_rol(w11 ^ w6 ^ w0 ^ w14, 1)
+        b = b + w14 + 0xca62c1d6 + (e ^ f ^ a) + sha1_rol(c, 5)
+        e = sha1_rol(e, 30)
+        w15 = sha1_rol(w12 ^ w7 ^ w1 ^ w15, 1)
+        a = a + w15 + 0xca62c1d6 + (c ^ e ^ f) + sha1_rol(b, 5)
+        c = sha1_rol(c, 30)
+        h0 += a
+        h1 += b
+        h2 += c
+        h3 += e
+        h4 += f
+        at += 64
+    }
+    h[0] = h0 as wrapping[u64]
+    h[1] = h1 as wrapping[u64]
+    h[2] = h2 as wrapping[u64]
+    h[3] = h3 as wrapping[u64]
+    h[4] = h4 as wrapping[u64]
+    at
+}
+
+// The source list is borrowed, not sliced; handles unaligned split chunks
+// without copying into d.buf.
 fn sha256_load(mut w: List[wrapping[u32]], data: List[byte], at: int) {
     var i = 0
     while i < 16 {

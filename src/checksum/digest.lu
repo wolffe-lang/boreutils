@@ -96,7 +96,7 @@ fn digest_block(mut d: Digest, last: bool) {
     if d.kind == 4 {
         let _ = md5_blocks(mut d.h, d.buf)
     } else if d.kind == 5 {
-        sha1_block(mut d)
+        let _ = sha1_blocks(mut d.h, d.buf)
     } else if d.kind < 8 {
         sha256_load(mut d.w32, d.buf, 0)
         sha256_compress(mut d)
@@ -128,6 +128,10 @@ pub fn digest_feed(mut d: Digest, data: List[byte]) {
     }
     if d.kind == 4 {
         md5_feed(mut d, data)
+        return
+    }
+    if d.kind == 5 {
+        sha1_feed(mut d, data)
         return
     }
     if d.kind == 6 || d.kind == 7 {
@@ -176,6 +180,43 @@ fn md5_feed(mut d: Digest, data: List[byte]) {
                 j += 1
             }
             let _ = md5_blocks(mut d.h, d.buf)
+            at += 64
+        }
+    }
+    while at < total {
+        d.buf[d.used] = data[at]
+        d.used += 1
+        at += 1
+    }
+}
+
+fn sha1_feed(mut d: Digest, data: List[byte]) {
+    let total = data.len
+    if total == 0 { return }
+    let before = d.lo
+    d.lo += total as wrapping[u64]
+    if d.lo < before { d.hi += 1 }
+    var at = 0
+    if d.used > 0 {
+        while d.used < 64 && at < total {
+            d.buf[d.used] = data[at]
+            d.used += 1
+            at += 1
+        }
+        if d.used < 64 { return }
+        let _ = sha1_blocks(mut d.h, d.buf)
+        d.used = 0
+    }
+    if at == 0 {
+        at = sha1_blocks(mut d.h, data)
+    } else {
+        while at <= total - 64 {
+            var j = 0
+            while j < 64 {
+                d.buf[j] = data[at + j]
+                j += 1
+            }
+            let _ = sha1_blocks(mut d.h, d.buf)
             at += 64
         }
     }
@@ -279,10 +320,6 @@ fn load_words(mut d: Digest, width: int, little: bool) {
 
 fn rotr64(x: wrapping[u64], n: int) -> wrapping[u64] {
     x >> n as wrapping[u64] | x << (64 - n) as wrapping[u64]
-}
-
-fn rotr32(x: wrapping[u64], n: int) -> wrapping[u64] {
-    (x >> n as wrapping[u64] | x << (32 - n) as wrapping[u64]) & 0xffffffff
 }
 
 /// Encode bytes as lowercase hexadecimal.
