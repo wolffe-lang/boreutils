@@ -28,6 +28,42 @@ fn crc_table(reflected: bool) -> List[int] {
     xs
 }
 
+fn sysv_feed(mut d: Digest, data: List[byte]) {
+    let total = data.len
+    var s = d.crc as wrapping[u32]
+    var at = 0
+    if total >= 256 {
+        let limit = total - 256
+        while at <= limit {
+            var sub: wrapping[u16] = 0
+            var j = at
+            let stop = at + 256
+            while j < stop {
+                sub += data[j] as int as wrapping[u16]
+                j += 1
+            }
+            s += sub as wrapping[u32]
+            at = stop
+        }
+    }
+    while at < total {
+        s += data[at] as int as wrapping[u32]
+        at += 1
+    }
+    d.crc = s as int
+}
+
+fn bsd_feed(mut d: Digest, data: List[byte]) {
+    let total = data.len
+    var crc = d.crc as wrapping[u16]
+    var i = 0
+    while i < total {
+        crc = (crc >> 1 | crc << 15) + data[i] as int as wrapping[u16]
+        i += 1
+    }
+    d.crc = crc as int
+}
+
 fn checksum_byte(mut d: Digest, b: int) {
     if d.kind == 0 {
         d.crc = (d.crc << 8 ^ d.table[(d.crc >> 24 ^ b) & 255]) & 0xffffffff

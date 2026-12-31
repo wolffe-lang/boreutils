@@ -61,8 +61,10 @@ pub fn digest_new(kind: int, bits: int) -> Digest {
             i += 1
         }
     }
-    if kind < 4 {
+    if kind < 2 {
         d.table = crc_table(kind == 1)
+    } else if kind < 4 {
+        // SysV and BSD sums use no CRC table.
     } else if kind == 4 {
         d.h = md5_initial()
         d.k = md5_constants()
@@ -102,8 +104,18 @@ fn digest_block(mut d: Digest, last: bool) {
 
 /// Consume bytes without retaining them; state and pending data stay bounded.
 pub fn digest_feed(mut d: Digest, data: List[byte]) {
-    if d.kind < 4 {
+    if d.kind < 2 {
         for b in data { checksum_byte(mut d, b as int) }
+        d.lo += data.len as wrapping[u64]
+        return
+    }
+    if d.kind == 2 {
+        sysv_feed(mut d, data)
+        d.lo += data.len as wrapping[u64]
+        return
+    }
+    if d.kind == 3 {
+        bsd_feed(mut d, data)
         d.lo += data.len as wrapping[u64]
         return
     }
