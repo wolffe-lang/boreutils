@@ -131,11 +131,10 @@ fn columns(sel: Sel) -> int {
     n
 }
 
-/// The bytes one read asks for. `fs_read_chunk` clamps to 1 MiB, and
-/// 1 MiB measured faster than 64 KiB on both hosts: 256 MiB reads in
-/// 0.06 s against 0.09 s (nomad-1, release tier).
+/// The bytes one read asks for: 64 KiB stays resident in L2 cache and
+/// keeps peak RSS near GNU's ~2 MiB baseline.
 fn chunk() -> int {
-    1048576
+    65536
 }
 
 // ------------------------------------------------------------ the locale
@@ -194,20 +193,92 @@ pub fn wide_space(n: int) -> bool {
 
 // ---------------------------------------------------------- the counting
 
+/// Build a 256-byte C-locale non-whitespace table (`0` for 9..13, 32,
+/// 160; `1` otherwise) for branchless word-boundary counting.
+fn make_c_word_tbl() -> List[byte] {
+    var t = List[byte]()
+    (mut t).reserve(256)
+    var i = 0
+    while i < 256 {
+        let sp = i == 32 || i >= 9 && i <= 13 || i == 160
+        (mut t).push((if sp then 0 else 1) as byte)
+        i += 1
+    }
+    t
+}
+
+/// Build a 256-byte ASCII non-whitespace table for UTF-8 fast blocks
+/// (`0` for 9..13, 32; `1` for other bytes).
+fn make_u_word_tbl() -> List[byte] {
+    var t = List[byte]()
+    (mut t).reserve(256)
+    var i = 0
+    while i < 256 {
+        let sp = i == 32 || i >= 9 && i <= 13
+        (mut t).push((if sp then 0 else 1) as byte)
+        i += 1
+    }
+    t
+}
+
+/// Build a 256-byte C-locale `-L` width/action table:
+/// 0 = non-printing width 0, 1 = printable width 1 (32..126),
+/// 2 = tab (9), 3 = newline (10), 4 = CR/FF reset (12, 13).
+fn make_c_width_tbl() -> List[byte] {
+    var t = List[byte]()
+    (mut t).reserve(256)
+    var i = 0
+    while i < 256 {
+        var v = 0
+        if i >= 32 && i < 127 {
+            v = 1
+        } else if i == 9 {
+            v = 2
+        } else if i == 10 {
+            v = 3
+        } else if i == 12 || i == 13 {
+            v = 4
+        }
+        (mut t).push(v as byte)
+        i += 1
+    }
+    t
+}
+
+/// Build a 256-byte UTF-8 `-L` width/action table: same as C for ASCII,
+/// and `5` for any byte >= 128 so `(w0 | w1 | w2 | w3) <= 1` certifies
+/// all four bytes are plain ASCII with no line-control characters.
+fn make_u_width_tbl() -> List[byte] {
+    var t = List[byte]()
+    (mut t).reserve(256)
+    var i = 0
+    while i < 256 {
+        var v = 0
+        if i >= 128 {
+            v = 5
+        } else if i >= 32 && i < 127 {
+            v = 1
+        } else if i == 9 {
+            v = 2
+        } else if i == 10 {
+            v = 3
+        } else if i == 12 || i == 13 {
+            v = 4
+        }
+        (mut t).push(v as byte)
+        i += 1
+    }
+    t
+}
+
 /// Count `src` to end of input.
 ///
-/// Four loops, because the hot ones must stay tight: bytes only, lines
-/// only, the C-locale default, and the general one. Measured on 256 MiB
-/// (nomad-1, release): reading alone is 0.06 s, lines 0.14 s, lines and
-/// words 0.42 s.
+/// Dedicated tight scanners cover every common flag/locale combination:
+/// bytes-only, lines-only, C words, C `-L`, UTF-8 `-m`, UTF-8 words,
+/// UTF-8 `-L`, and the general combined fallback.
 ///
-/// Every one of them reads inside one `region` per chunk.
-/// `fs_read_chunk` allocates the list it answers and the ambient region
-/// frees nothing until the frame ends, so without the block a count of
-/// 256 MiB peaked at 271 MB of RSS against GNU's 1.8 MB; with it, at
-/// 1.9 MB, with identical counts (wolf-lang#416, found by bu01's `cat`).
-/// Nothing may outlive the block, which is why only the scalar counters
-/// cross it.
+/// Every scanner reads inside one `region` per 64 KiB chunk so peak RSS
+/// stays bounded near GNU's ~2 MiB baseline.
 fn scan(src: bore.In, sel: Sel, utf8: bool) -> Counts ! {io} {
     let want_chars = sel.chars && utf8
     if !sel.lines && !sel.words && !sel.maxline && !want_chars {
@@ -216,10 +287,25 @@ fn scan(src: bore.In, sel: Sel, utf8: bool) -> Counts ! {io} {
     if sel.lines && !sel.words && !sel.maxline && !want_chars {
         return scan_lines(src)?
     }
-    if !utf8 && !sel.maxline {
-        return scan_c(src)?
+    if !utf8 {
+        if !sel.maxline {
+            return scan_c(src, sel.lines)?
+        }
+        if !sel.words {
+            return scan_maxline_c(src)?
+        }
+        return scan_general(src, false)?
     }
-    scan_general(src, utf8)?
+    if !sel.words && !sel.maxline {
+        return scan_utf8_chars(src, sel.lines)?
+    }
+    if sel.words && !sel.maxline {
+        return scan_utf8_words(src, sel.lines)?
+    }
+    if sel.maxline && !sel.words {
+        return scan_utf8_maxline(src)?
+    }
+    scan_general(src, true)?
 }
 
 /// Bytes only: no byte is looked at.
@@ -288,15 +374,47 @@ fn scan_lines(src: bore.In) -> Counts ! {io} {
     c
 }
 
-/// Lines, words and bytes in the C locale: the default invocation, and
-/// the one loop worth keeping tight. A comparison chain beat a
-/// 256-entry class table by 0.07 s per 256 MiB on nomad-1, so the
-/// chain stays.
-fn scan_c(src: bore.In) -> Counts ! {io} {
+/// Branchless 4x-unrolled C-locale word counter over one chunk.
+fn chunk_c_words(piece: List[byte], tbl: List[byte], mut words_out: int, mut inw_out: int) {
+    if tbl.len != 256 {
+        return
+    }
+    var words = words_out
+    var inw = inw_out
+    var i = 0
+    if piece.len == 65536 {
+        while i < 65536 {
+            let n0 = tbl[piece[i] as int] as int
+            let n1 = tbl[piece[i + 1] as int] as int
+            let n2 = tbl[piece[i + 2] as int] as int
+            let n3 = tbl[piece[i + 3] as int] as int
+            words += (n0 & (inw ^ 1)) + (n1 & (n0 ^ 1)) + (n2 & (n1 ^ 1)) + (n3 & (n2 ^ 1))
+            inw = n3
+            i += 4
+        }
+        words_out = words
+        inw_out = inw
+        return
+    }
+    let plen = piece.len
+    while i < plen {
+        let nw = tbl[piece[i] as int] as int
+        words += nw & (inw ^ 1)
+        inw = nw
+        i += 1
+    }
+    words_out = words
+    inw_out = inw
+}
+
+/// Lines, words and bytes in the C locale: branchless 4x word transitions
+/// paired with `bytes_count` when lines are requested.
+fn scan_c(src: bore.In, want_lines: bool) -> Counts ! {io} {
+    let tbl = make_c_word_tbl()
     var lines: int = 0
     var words: int = 0
     var bytes: int = 0
-    var inword = false
+    var inw = 0
     var stop = false
     var failed = false
     while !stop {
@@ -311,19 +429,12 @@ fn scan_c(src: bore.In) -> Counts ! {io} {
             }
             if piece.len == 0 {
                 stop = true
-            }
-            bytes += piece.len
-            for b in piece {
-                let n = b as int
-                if n == 10 {
-                    lines += 1
+            } else {
+                bytes += piece.len
+                if want_lines {
+                    lines += bytes_count(piece, 10 as byte)
                 }
-                if n == 32 || n >= 9 && n <= 13 || n == 160 {
-                    inword = false
-                } else if !inword {
-                    inword = true
-                    words += 1
-                }
+                chunk_c_words(piece, tbl, mut words, mut inw)
             }
         }
     }
@@ -335,6 +446,866 @@ fn scan_c(src: bore.In) -> Counts ! {io} {
     c.words = words
     c.bytes = bytes
     c.chars = bytes
+    c
+}
+
+/// 4x-unrolled C-locale `-L` (and optional `-l`) scanner over one chunk.
+fn chunk_maxline_c(
+    piece: List[byte],
+    wtbl: List[byte],
+    mut lines_out: int,
+    mut maxline_out: int,
+    mut pos_out: int,
+) {
+    if wtbl.len != 256 {
+        return
+    }
+    var lines = lines_out
+    var maxline = maxline_out
+    var pos = pos_out
+    var i = 0
+    if piece.len == 65536 {
+        while i < 65532 {
+            let w0 = wtbl[piece[i] as int] as int
+            let w1 = wtbl[piece[i + 1] as int] as int
+            let w2 = wtbl[piece[i + 2] as int] as int
+            let w3 = wtbl[piece[i + 3] as int] as int
+            if w0 | w1 | w2 | w3 <= 1 {
+                pos += w0 + w1 + w2 + w3
+                i += 4
+                continue
+            }
+            let w = w0
+            if w <= 1 {
+                pos += w
+            } else if w == 3 {
+                if pos > maxline {
+                    maxline = pos
+                }
+                lines += 1
+                pos = 0
+            } else if w == 4 {
+                if pos > maxline {
+                    maxline = pos
+                }
+                pos = 0
+            } else {
+                pos = (pos >> 3) + 1 << 3
+            }
+            i += 1
+        }
+        while i < 65536 {
+            let w = wtbl[piece[i] as int] as int
+            if w <= 1 {
+                pos += w
+            } else if w == 3 {
+                if pos > maxline {
+                    maxline = pos
+                }
+                lines += 1
+                pos = 0
+            } else if w == 4 {
+                if pos > maxline {
+                    maxline = pos
+                }
+                pos = 0
+            } else {
+                pos = (pos >> 3) + 1 << 3
+            }
+            i += 1
+        }
+        lines_out = lines
+        maxline_out = maxline
+        pos_out = pos
+        return
+    }
+    let plen = piece.len
+    while i < plen {
+        let w = wtbl[piece[i] as int] as int
+        if w <= 1 {
+            pos += w
+        } else if w == 3 {
+            if pos > maxline {
+                maxline = pos
+            }
+            lines += 1
+            pos = 0
+        } else if w == 4 {
+            if pos > maxline {
+                maxline = pos
+            }
+            pos = 0
+        } else {
+            pos = (pos >> 3) + 1 << 3
+        }
+        i += 1
+    }
+    lines_out = lines
+    maxline_out = maxline
+    pos_out = pos
+}
+
+/// C-locale `-L` (without `-w`).
+fn scan_maxline_c(src: bore.In) -> Counts ! {io} {
+    let wtbl = make_c_width_tbl()
+    var lines: int = 0
+    var bytes: int = 0
+    var maxline: int = 0
+    var pos: int = 0
+    var stop = false
+    var failed = false
+    while !stop {
+        region pass {
+            let piece = bore.read_chunk(src, chunk()) else |e| match e {
+                eof => { stop = true; List[byte]() },
+                io => {
+                    stop = true
+                    failed = true
+                    List[byte]()
+                },
+            }
+            if piece.len == 0 {
+                stop = true
+            } else {
+                bytes += piece.len
+                chunk_maxline_c(piece, wtbl, mut lines, mut maxline, mut pos)
+            }
+        }
+    }
+    if failed {
+        return io
+    }
+    if pos > maxline {
+        maxline = pos
+    }
+    var c = zero()
+    c.lines = lines
+    c.bytes = bytes
+    c.chars = bytes
+    c.maxline = maxline
+    c
+}
+
+/// 8x-unrolled UTF-8 character counter over one chunk (matches
+/// `scan_general`'s exact decoder on valid, truncated, and invalid bytes).
+fn chunk_utf8_chars(piece: List[byte], mut chars_out: int, mut pending_out: int) {
+    var chars = chars_out
+    var pending = pending_out
+    var i = 0
+    if piece.len == 65536 {
+        while i < 65528 {
+            if pending == 0 {
+                let hi = piece[i] as int |
+                    piece[i + 1] as int |
+                    piece[i + 2] as int |
+                    piece[i + 3] as int |
+                    piece[i + 4] as int |
+                    piece[i + 5] as int |
+                    piece[i + 6] as int |
+                    piece[i + 7] as int
+                if hi < 128 {
+                    chars += 8
+                    i += 8
+                    continue
+                }
+            }
+            let n = piece[i] as int
+            if pending > 0 {
+                if n >= 128 && n < 192 {
+                    pending -= 1
+                    if pending == 0 {
+                        chars += 1
+                    }
+                } else {
+                    pending = 0
+                    if n < 128 {
+                        chars += 1
+                    } else if n >= 194 && n < 224 {
+                        pending = 1
+                    } else if n >= 224 && n < 240 {
+                        pending = 2
+                    } else if n >= 240 && n < 245 {
+                        pending = 3
+                    }
+                }
+            } else if n < 128 {
+                chars += 1
+            } else if n >= 194 && n < 224 {
+                pending = 1
+            } else if n >= 224 && n < 240 {
+                pending = 2
+            } else if n >= 240 && n < 245 {
+                pending = 3
+            }
+            i += 1
+        }
+        while i < 65536 {
+            let n = piece[i] as int
+            if pending > 0 {
+                if n >= 128 && n < 192 {
+                    pending -= 1
+                    if pending == 0 {
+                        chars += 1
+                    }
+                } else {
+                    pending = 0
+                    if n < 128 {
+                        chars += 1
+                    } else if n >= 194 && n < 224 {
+                        pending = 1
+                    } else if n >= 224 && n < 240 {
+                        pending = 2
+                    } else if n >= 240 && n < 245 {
+                        pending = 3
+                    }
+                }
+            } else if n < 128 {
+                chars += 1
+            } else if n >= 194 && n < 224 {
+                pending = 1
+            } else if n >= 224 && n < 240 {
+                pending = 2
+            } else if n >= 240 && n < 245 {
+                pending = 3
+            }
+            i += 1
+        }
+        chars_out = chars
+        pending_out = pending
+        return
+    }
+    let plen = piece.len
+    while i < plen {
+        let n = piece[i] as int
+        if pending > 0 {
+            if n >= 128 && n < 192 {
+                pending -= 1
+                if pending == 0 {
+                    chars += 1
+                }
+            } else {
+                pending = 0
+                if n < 128 {
+                    chars += 1
+                } else if n >= 194 && n < 224 {
+                    pending = 1
+                } else if n >= 224 && n < 240 {
+                    pending = 2
+                } else if n >= 240 && n < 245 {
+                    pending = 3
+                }
+            }
+        } else if n < 128 {
+            chars += 1
+        } else if n >= 194 && n < 224 {
+            pending = 1
+        } else if n >= 224 && n < 240 {
+            pending = 2
+        } else if n >= 240 && n < 245 {
+            pending = 3
+        }
+        i += 1
+    }
+    chars_out = chars
+    pending_out = pending
+}
+
+/// UTF-8 `-m` (with optional `-l`/`-c`, without `-w`/`-L`).
+fn scan_utf8_chars(src: bore.In, want_lines: bool) -> Counts ! {io} {
+    var lines: int = 0
+    var chars: int = 0
+    var bytes: int = 0
+    var pending = 0
+    var stop = false
+    var failed = false
+    while !stop {
+        region pass {
+            let piece = bore.read_chunk(src, chunk()) else |e| match e {
+                eof => { stop = true; List[byte]() },
+                io => {
+                    stop = true
+                    failed = true
+                    List[byte]()
+                },
+            }
+            if piece.len == 0 {
+                stop = true
+            } else {
+                bytes += piece.len
+                if want_lines {
+                    lines += bytes_count(piece, 10 as byte)
+                }
+                chunk_utf8_chars(piece, mut chars, mut pending)
+            }
+        }
+    }
+    if failed {
+        return io
+    }
+    var c = zero()
+    c.lines = lines
+    c.chars = chars
+    c.bytes = bytes
+    c
+}
+
+/// 4x-unrolled ASCII-accelerated UTF-8 word + char counter over one chunk.
+fn chunk_utf8_words(
+    piece: List[byte],
+    utbl: List[byte],
+    mut words_out: int,
+    mut chars_out: int,
+    mut inw_out: int,
+    mut pending_out: int,
+    mut cp_out: int,
+) {
+    if utbl.len != 256 {
+        return
+    }
+    var words = words_out
+    var chars = chars_out
+    var inw = inw_out
+    var pending = pending_out
+    var cp = cp_out
+    var i = 0
+    if piece.len == 65536 {
+        while i < 65532 {
+            if pending == 0 {
+                let b0 = piece[i] as int
+                let b1 = piece[i + 1] as int
+                let b2 = piece[i + 2] as int
+                let b3 = piece[i + 3] as int
+                if b0 | b1 | b2 | b3 < 128 {
+                    let n0 = utbl[b0] as int
+                    let n1 = utbl[b1] as int
+                    let n2 = utbl[b2] as int
+                    let n3 = utbl[b3] as int
+                    words += (n0 & (inw ^ 1)) + (n1 & (n0 ^ 1)) + (n2 & (n1 ^ 1)) + (n3 & (n2 ^ 1))
+                    inw = n3
+                    chars += 4
+                    i += 4
+                    continue
+                }
+            }
+            let n = piece[i] as int
+            var point = -1
+            var invalid = false
+            if pending > 0 {
+                if n >= 128 && n < 192 {
+                    cp = cp * 64 + (n - 128)
+                    pending -= 1
+                    if pending == 0 {
+                        point = cp
+                    }
+                } else {
+                    pending = 0
+                    if n < 128 {
+                        point = n
+                    } else if n >= 194 && n < 224 {
+                        pending = 1
+                        cp = n - 192
+                    } else if n >= 224 && n < 240 {
+                        pending = 2
+                        cp = n - 224
+                    } else if n >= 240 && n < 245 {
+                        pending = 3
+                        cp = n - 240
+                    } else {
+                        invalid = true
+                    }
+                }
+            } else if n < 128 {
+                point = n
+            } else if n >= 194 && n < 224 {
+                pending = 1
+                cp = n - 192
+            } else if n >= 224 && n < 240 {
+                pending = 2
+                cp = n - 224
+            } else if n >= 240 && n < 245 {
+                pending = 3
+                cp = n - 240
+            } else {
+                invalid = true
+            }
+            if invalid {
+                if inw == 0 {
+                    inw = 1
+                    words += 1
+                }
+            } else if point >= 0 {
+                chars += 1
+                if wide_space(point) {
+                    inw = 0
+                } else if inw == 0 {
+                    inw = 1
+                    words += 1
+                }
+            }
+            i += 1
+        }
+        while i < 65536 {
+            let n = piece[i] as int
+            var point = -1
+            var invalid = false
+            if pending > 0 {
+                if n >= 128 && n < 192 {
+                    cp = cp * 64 + (n - 128)
+                    pending -= 1
+                    if pending == 0 {
+                        point = cp
+                    }
+                } else {
+                    pending = 0
+                    if n < 128 {
+                        point = n
+                    } else if n >= 194 && n < 224 {
+                        pending = 1
+                        cp = n - 192
+                    } else if n >= 224 && n < 240 {
+                        pending = 2
+                        cp = n - 224
+                    } else if n >= 240 && n < 245 {
+                        pending = 3
+                        cp = n - 240
+                    } else {
+                        invalid = true
+                    }
+                }
+            } else if n < 128 {
+                point = n
+            } else if n >= 194 && n < 224 {
+                pending = 1
+                cp = n - 192
+            } else if n >= 224 && n < 240 {
+                pending = 2
+                cp = n - 224
+            } else if n >= 240 && n < 245 {
+                pending = 3
+                cp = n - 240
+            } else {
+                invalid = true
+            }
+            if invalid {
+                if inw == 0 {
+                    inw = 1
+                    words += 1
+                }
+            } else if point >= 0 {
+                chars += 1
+                if wide_space(point) {
+                    inw = 0
+                } else if inw == 0 {
+                    inw = 1
+                    words += 1
+                }
+            }
+            i += 1
+        }
+        words_out = words
+        chars_out = chars
+        inw_out = inw
+        pending_out = pending
+        cp_out = cp
+        return
+    }
+    let plen = piece.len
+    while i < plen {
+        let n = piece[i] as int
+        var point = -1
+        var invalid = false
+        if pending > 0 {
+            if n >= 128 && n < 192 {
+                cp = cp * 64 + (n - 128)
+                pending -= 1
+                if pending == 0 {
+                    point = cp
+                }
+            } else {
+                pending = 0
+                if n < 128 {
+                    point = n
+                } else if n >= 194 && n < 224 {
+                    pending = 1
+                    cp = n - 192
+                } else if n >= 224 && n < 240 {
+                    pending = 2
+                    cp = n - 224
+                } else if n >= 240 && n < 245 {
+                    pending = 3
+                    cp = n - 240
+                } else {
+                    invalid = true
+                }
+            }
+        } else if n < 128 {
+            point = n
+        } else if n >= 194 && n < 224 {
+            pending = 1
+            cp = n - 192
+        } else if n >= 224 && n < 240 {
+            pending = 2
+            cp = n - 224
+        } else if n >= 240 && n < 245 {
+            pending = 3
+            cp = n - 240
+        } else {
+            invalid = true
+        }
+        if invalid {
+            if inw == 0 {
+                inw = 1
+                words += 1
+            }
+        } else if point >= 0 {
+            chars += 1
+            if wide_space(point) {
+                inw = 0
+            } else if inw == 0 {
+                inw = 1
+                words += 1
+            }
+        }
+        i += 1
+    }
+    words_out = words
+    chars_out = chars
+    inw_out = inw
+    pending_out = pending
+    cp_out = cp
+}
+
+/// UTF-8 default / `-w` (with optional `-l`/`-m`/`-c`, without `-L`).
+fn scan_utf8_words(src: bore.In, want_lines: bool) -> Counts ! {io} {
+    let utbl = make_u_word_tbl()
+    var lines: int = 0
+    var words: int = 0
+    var chars: int = 0
+    var bytes: int = 0
+    var inw = 0
+    var pending = 0
+    var cp: int = 0
+    var stop = false
+    var failed = false
+    while !stop {
+        region pass {
+            let piece = bore.read_chunk(src, chunk()) else |e| match e {
+                eof => { stop = true; List[byte]() },
+                io => {
+                    stop = true
+                    failed = true
+                    List[byte]()
+                },
+            }
+            if piece.len == 0 {
+                stop = true
+            } else {
+                bytes += piece.len
+                if want_lines {
+                    lines += bytes_count(piece, 10 as byte)
+                }
+                chunk_utf8_words(piece, utbl, mut words, mut chars, mut inw, mut pending, mut cp)
+            }
+        }
+    }
+    if failed {
+        return io
+    }
+    var c = zero()
+    c.lines = lines
+    c.words = words
+    c.chars = chars
+    c.bytes = bytes
+    c
+}
+
+/// 4x-unrolled ASCII-accelerated UTF-8 `-L` scanner over one chunk.
+fn chunk_utf8_maxline(
+    piece: List[byte],
+    wtbl: List[byte],
+    mut lines_out: int,
+    mut chars_out: int,
+    mut maxline_out: int,
+    mut pos_out: int,
+    mut pending_out: int,
+    mut cp_out: int,
+) {
+    if wtbl.len != 256 {
+        return
+    }
+    var lines = lines_out
+    var chars = chars_out
+    var maxline = maxline_out
+    var pos = pos_out
+    var pending = pending_out
+    var cp = cp_out
+    var i = 0
+    if piece.len == 65536 {
+        while i < 65532 {
+            if pending == 0 {
+                let w0 = wtbl[piece[i] as int] as int
+                let w1 = wtbl[piece[i + 1] as int] as int
+                let w2 = wtbl[piece[i + 2] as int] as int
+                let w3 = wtbl[piece[i + 3] as int] as int
+                if w0 | w1 | w2 | w3 <= 1 {
+                    pos += w0 + w1 + w2 + w3
+                    chars += 4
+                    i += 4
+                    continue
+                }
+            }
+            let n = piece[i] as int
+            var point = -1
+            if pending > 0 {
+                if n >= 128 && n < 192 {
+                    cp = cp * 64 + (n - 128)
+                    pending -= 1
+                    if pending == 0 {
+                        point = cp
+                    }
+                } else {
+                    pending = 0
+                    if n < 128 {
+                        point = n
+                    } else if n >= 194 && n < 224 {
+                        pending = 1
+                        cp = n - 192
+                    } else if n >= 224 && n < 240 {
+                        pending = 2
+                        cp = n - 224
+                    } else if n >= 240 && n < 245 {
+                        pending = 3
+                        cp = n - 240
+                    }
+                }
+            } else if n < 128 {
+                point = n
+            } else if n >= 194 && n < 224 {
+                pending = 1
+                cp = n - 192
+            } else if n >= 224 && n < 240 {
+                pending = 2
+                cp = n - 224
+            } else if n >= 240 && n < 245 {
+                pending = 3
+                cp = n - 240
+            }
+            if point >= 0 {
+                chars += 1
+                if point == 10 {
+                    if pos > maxline {
+                        maxline = pos
+                    }
+                    lines += 1
+                    pos = 0
+                } else if point == 13 || point == 12 {
+                    if pos > maxline {
+                        maxline = pos
+                    }
+                    pos = 0
+                } else if point == 9 {
+                    pos = (pos >> 3) + 1 << 3
+                } else if point < 128 {
+                    if point >= 32 && point < 127 {
+                        pos += 1
+                    }
+                } else {
+                    pos += bore.width_of(point)
+                }
+            }
+            i += 1
+        }
+        while i < 65536 {
+            let n = piece[i] as int
+            var point = -1
+            if pending > 0 {
+                if n >= 128 && n < 192 {
+                    cp = cp * 64 + (n - 128)
+                    pending -= 1
+                    if pending == 0 {
+                        point = cp
+                    }
+                } else {
+                    pending = 0
+                    if n < 128 {
+                        point = n
+                    } else if n >= 194 && n < 224 {
+                        pending = 1
+                        cp = n - 192
+                    } else if n >= 224 && n < 240 {
+                        pending = 2
+                        cp = n - 224
+                    } else if n >= 240 && n < 245 {
+                        pending = 3
+                        cp = n - 240
+                    }
+                }
+            } else if n < 128 {
+                point = n
+            } else if n >= 194 && n < 224 {
+                pending = 1
+                cp = n - 192
+            } else if n >= 224 && n < 240 {
+                pending = 2
+                cp = n - 224
+            } else if n >= 240 && n < 245 {
+                pending = 3
+                cp = n - 240
+            }
+            if point >= 0 {
+                chars += 1
+                if point == 10 {
+                    if pos > maxline {
+                        maxline = pos
+                    }
+                    lines += 1
+                    pos = 0
+                } else if point == 13 || point == 12 {
+                    if pos > maxline {
+                        maxline = pos
+                    }
+                    pos = 0
+                } else if point == 9 {
+                    pos = (pos >> 3) + 1 << 3
+                } else if point < 128 {
+                    if point >= 32 && point < 127 {
+                        pos += 1
+                    }
+                } else {
+                    pos += bore.width_of(point)
+                }
+            }
+            i += 1
+        }
+        lines_out = lines
+        chars_out = chars
+        maxline_out = maxline
+        pos_out = pos
+        pending_out = pending
+        cp_out = cp
+        return
+    }
+    let plen = piece.len
+    while i < plen {
+        let n = piece[i] as int
+        var point = -1
+        if pending > 0 {
+            if n >= 128 && n < 192 {
+                cp = cp * 64 + (n - 128)
+                pending -= 1
+                if pending == 0 {
+                    point = cp
+                }
+            } else {
+                pending = 0
+                if n < 128 {
+                    point = n
+                } else if n >= 194 && n < 224 {
+                    pending = 1
+                    cp = n - 192
+                } else if n >= 224 && n < 240 {
+                    pending = 2
+                    cp = n - 224
+                } else if n >= 240 && n < 245 {
+                    pending = 3
+                    cp = n - 240
+                }
+            }
+        } else if n < 128 {
+            point = n
+        } else if n >= 194 && n < 224 {
+            pending = 1
+            cp = n - 192
+        } else if n >= 224 && n < 240 {
+            pending = 2
+            cp = n - 224
+        } else if n >= 240 && n < 245 {
+            pending = 3
+            cp = n - 240
+        }
+        if point >= 0 {
+            chars += 1
+            if point == 10 {
+                if pos > maxline {
+                    maxline = pos
+                }
+                lines += 1
+                pos = 0
+            } else if point == 13 || point == 12 {
+                if pos > maxline {
+                    maxline = pos
+                }
+                pos = 0
+            } else if point == 9 {
+                pos = (pos >> 3) + 1 << 3
+            } else if point < 128 {
+                if point >= 32 && point < 127 {
+                    pos += 1
+                }
+            } else {
+                pos += bore.width_of(point)
+            }
+        }
+        i += 1
+    }
+    lines_out = lines
+    chars_out = chars
+    maxline_out = maxline
+    pos_out = pos
+    pending_out = pending
+    cp_out = cp
+}
+
+/// UTF-8 `-L` (without `-w`).
+fn scan_utf8_maxline(src: bore.In) -> Counts ! {io} {
+    let wtbl = make_u_width_tbl()
+    var lines: int = 0
+    var chars: int = 0
+    var bytes: int = 0
+    var maxline: int = 0
+    var pos: int = 0
+    var pending = 0
+    var cp: int = 0
+    var stop = false
+    var failed = false
+    while !stop {
+        region pass {
+            let piece = bore.read_chunk(src, chunk()) else |e| match e {
+                eof => { stop = true; List[byte]() },
+                io => {
+                    stop = true
+                    failed = true
+                    List[byte]()
+                },
+            }
+            if piece.len == 0 {
+                stop = true
+            } else {
+                bytes += piece.len
+                chunk_utf8_maxline(
+                    piece,
+                    wtbl,
+                    mut lines,
+                    mut chars,
+                    mut maxline,
+                    mut pos,
+                    mut pending,
+                    mut cp,
+                )
+            }
+        }
+    }
+    if failed {
+        return io
+    }
+    if pos > maxline {
+        maxline = pos
+    }
+    var c = zero()
+    c.lines = lines
+    c.chars = chars
+    c.bytes = bytes
+    c.maxline = maxline
     c
 }
 
