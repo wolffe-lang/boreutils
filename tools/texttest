@@ -219,6 +219,49 @@ class StreamAndRefusals(unittest.TestCase):
                 self.assertLessEqual(rss, 2400, f'tail -n +1 peak RSS={rss} KiB > 2400 KiB')
 
 
+    def test_stat_memory_and_edges(self):
+        import re
+        tier = os.environ.get('BORE_TEXT_TIER', 'release')
+        exe = str(ROOT / 'target' / tier / 'stat')
+        env_c = dict(os.environ, LC_ALL='C')
+        with tempfile.TemporaryDirectory(prefix='bore-stat-mem.') as td:
+            pdir = Path(td)
+            f = pdir / 'a'
+            f.write_bytes(b'hello')
+            l = pdir / 'sym'
+            l.symlink_to('a')
+            p = subprocess.run([exe, '-c', '%s %F %n', str(f), str(l)],
+                               capture_output=True, env=env_c, timeout=15)
+            self.assertEqual((p.returncode, p.stderr), (0, b''))
+            lines = p.stdout.decode().splitlines()
+            self.assertEqual(lines, [f'5 regular file {f}', f'1 symbolic link {l}'])
+            p = subprocess.run([exe, '-L', '-c', '%s %F', str(l)],
+                               capture_output=True, env=env_c, timeout=15)
+            self.assertEqual((p.returncode, p.stdout, p.stderr), (0, b'5 regular file\n', b''))
+            p = subprocess.run([exe, '--printf', '%s\\t%n\\n', str(f)],
+                               capture_output=True, env=env_c, timeout=15)
+            self.assertEqual((p.returncode, p.stdout, p.stderr), (0, f'5\t{f}\n'.encode(), b''))
+            # Invalid directive must still flush prior output and exit 1.
+            p = subprocess.run([exe, '-c', 'ok%1%', str(f)], capture_output=True, env=env_c, timeout=15)
+            self.assertEqual(p.returncode, 1)
+            self.assertEqual(p.stdout, b'ok')
+            self.assertIn(b'invalid directive', p.stderr)
+            # Bounded RSS across 4,000 operands in terse mode (must reclaim per-operand memory).
+            if os.uname().sysname == 'Linux' and Path('/usr/bin/time').exists():
+                files = []
+                for i in range(4000):
+                    fp = pdir / f'f{i:04d}'
+                    fp.write_bytes(b'')
+                    files.append(str(fp))
+                p = subprocess.run(['/usr/bin/time', '-v', exe, '-t'] + files,
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, env=env_c, timeout=30)
+                self.assertEqual(p.returncode, 0, p.stderr)
+                rm = re.search(rb'Maximum resident set size \(kbytes\):\s+([0-9]+)', p.stderr)
+                self.assertIsNotNone(rm, p.stderr)
+                rss = int(rm.group(1))
+                self.assertLessEqual(rss, 4000, f'stat -t 4000 files peak RSS={rss} KiB > 4000 KiB')
+
+
 # The existing CI entrypoint discovers the new utility witnesses as tests;
 # neither CI configuration nor differential-harness semantics change.
 _splitters = runpy.run_path(str(ROOT / 'tools/splittertest'))
