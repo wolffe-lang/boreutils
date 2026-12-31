@@ -874,9 +874,30 @@ name = "run: a command named -s"
 args = ["1", "-s", "KILL", "true"]
 
 # A marker comes from the command, not a delay guessed from timeout startup.
+# Where the command must finish, it then has timeout pass VTALRM and PROF
+# back, one after the other: once both are back, timeout has been past the
+# signal the runner sent, and a forward of it would have reached the command.
 [[case]]
 name = "startup disposition: ignored HUP lets the command finish"
-args = ["0", "/bin/sh", "-c", ": > ready; sleep 0.5; echo finished"]
+args = ["0", "perl", "-e", '''
+my $wrapper = getppid();
+my %back;
+$SIG{VTALRM} = sub { $back{VTALRM} = 1 };
+$SIG{PROF} = sub { $back{PROF} = 1 };
+sub await {
+    my ($what, $seen) = @_;
+    for (1 .. 500) { return if $seen->(); select undef, undef, undef, 0.01 }
+    die "helper: gave up waiting for $what\n";
+}
+open my $ready, ">", "ready" or die "helper: cannot say ready: $!\n";
+close $ready;
+await("the runner to send", sub { -e "sent" });
+for my $signal ("VTALRM", "PROF") {
+    kill($signal, $wrapper) or die "helper: cannot signal timeout: $!\n";
+    await("$signal passed back", sub { $back{$signal} });
+}
+print "finished\n";
+''']
 send = { signal = "HUP", ready = true }
 disposition = "ignore"
 compare = ["status", "stdout", "stderr"]
@@ -884,7 +905,25 @@ expect = { status = "exit 0", stdout = "finished\n", stderr = "" }
 
 [[case]]
 name = "startup disposition: ignored INT lets the command finish"
-args = ["--foreground", "0", "/bin/sh", "-c", ": > ready; sleep 0.5; echo finished"]
+args = ["--foreground", "0", "perl", "-e", '''
+my $wrapper = getppid();
+my %back;
+$SIG{VTALRM} = sub { $back{VTALRM} = 1 };
+$SIG{PROF} = sub { $back{PROF} = 1 };
+sub await {
+    my ($what, $seen) = @_;
+    for (1 .. 500) { return if $seen->(); select undef, undef, undef, 0.01 }
+    die "helper: gave up waiting for $what\n";
+}
+open my $ready, ">", "ready" or die "helper: cannot say ready: $!\n";
+close $ready;
+await("the runner to send", sub { -e "sent" });
+for my $signal ("VTALRM", "PROF") {
+    kill($signal, $wrapper) or die "helper: cannot signal timeout: $!\n";
+    await("$signal passed back", sub { $back{$signal} });
+}
+print "finished\n";
+''']
 send = { signal = "INT", ready = true }
 disposition = "ignore"
 compare = ["status", "stdout", "stderr"]
@@ -892,7 +931,25 @@ expect = { status = "exit 0", stdout = "finished\n", stderr = "" }
 
 [[case]]
 name = "startup disposition: ignored TERM lets the command finish"
-args = ["--foreground", "0", "/bin/sh", "-c", ": > ready; sleep 0.5; echo finished"]
+args = ["--foreground", "0", "perl", "-e", '''
+my $wrapper = getppid();
+my %back;
+$SIG{VTALRM} = sub { $back{VTALRM} = 1 };
+$SIG{PROF} = sub { $back{PROF} = 1 };
+sub await {
+    my ($what, $seen) = @_;
+    for (1 .. 500) { return if $seen->(); select undef, undef, undef, 0.01 }
+    die "helper: gave up waiting for $what\n";
+}
+open my $ready, ">", "ready" or die "helper: cannot say ready: $!\n";
+close $ready;
+await("the runner to send", sub { -e "sent" });
+for my $signal ("VTALRM", "PROF") {
+    kill($signal, $wrapper) or die "helper: cannot signal timeout: $!\n";
+    await("$signal passed back", sub { $back{$signal} });
+}
+print "finished\n";
+''']
 send = { signal = "TERM", ready = true }
 disposition = "ignore"
 # GNU may catch TERM even when it was ignored at entry.
