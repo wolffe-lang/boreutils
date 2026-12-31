@@ -8,111 +8,223 @@ fn md5_initial() -> List[wrapping[u64]] {
     [0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476]
 }
 
-fn md5_block(mut d: Digest) {
-    load_words(mut d, 4, true)
-    var a = d.h[0]
-    var b = d.h[1]
-    var c = d.h[2]
-    var e = d.h[3]
-    var i = 0
-    while i < 64 {
-        var f: wrapping[u64] = 0
-        var word = i
-        if i < 16 {
-            f = b & c | (b ^ 0xffffffff) & e
-        } else if i < 32 {
-            f = e & b | (e ^ 0xffffffff) & c
-            word = (5 * i + 1) % 16
-        } else if i < 48 {
-            f = b ^ c ^ e
-            word = (3 * i + 5) % 16
-        } else {
-            f = c ^ (b | e ^ 0xffffffff)
-            word = 7 * i % 16
-        }
-        let add = a + f + d.k[i] + d.w[word] & 0xffffffff
-        let next = b + rotr32(add, 32 - d.order[i / 16 * 4 + i % 4]) & 0xffffffff
-        a = e
-        e = c
-        c = b
-        b = next
-        i += 1
+fn md5_blocks(mut h: List[wrapping[u64]], src: List[byte]) -> int {
+    let total = src.len
+    if total < 64 || h.len < 4 {
+        return 0
     }
-    d.h[0] = d.h[0] + a & 0xffffffff
-    d.h[1] = d.h[1] + b & 0xffffffff
-    d.h[2] = d.h[2] + c & 0xffffffff
-    d.h[3] = d.h[3] + e & 0xffffffff
-}
-
-fn md5_rotations() -> List[int] {
-    [7, 12, 17, 22, 5, 9, 14, 20, 4, 11, 16, 23, 6, 10, 15, 21]
-}
-
-fn md5_constants() -> List[wrapping[u64]] {
-    [
-        0xd76aa478,
-        0xe8c7b756,
-        0x242070db,
-        0xc1bdceee,
-        0xf57c0faf,
-        0x4787c62a,
-        0xa8304613,
-        0xfd469501,
-        0x698098d8,
-        0x8b44f7af,
-        0xffff5bb1,
-        0x895cd7be,
-        0x6b901122,
-        0xfd987193,
-        0xa679438e,
-        0x49b40821,
-        0xf61e2562,
-        0xc040b340,
-        0x265e5a51,
-        0xe9b6c7aa,
-        0xd62f105d,
-        0x02441453,
-        0xd8a1e681,
-        0xe7d3fbc8,
-        0x21e1cde6,
-        0xc33707d6,
-        0xf4d50d87,
-        0x455a14ed,
-        0xa9e3e905,
-        0xfcefa3f8,
-        0x676f02d9,
-        0x8d2a4c8a,
-        0xfffa3942,
-        0x8771f681,
-        0x6d9d6122,
-        0xfde5380c,
-        0xa4beea44,
-        0x4bdecfa9,
-        0xf6bb4b60,
-        0xbebfbc70,
-        0x289b7ec6,
-        0xeaa127fa,
-        0xd4ef3085,
-        0x04881d05,
-        0xd9d4d039,
-        0xe6db99e5,
-        0x1fa27cf8,
-        0xc4ac5665,
-        0xf4292244,
-        0x432aff97,
-        0xab9423a7,
-        0xfc93a039,
-        0x655b59c3,
-        0x8f0ccc92,
-        0xffeff47d,
-        0x85845dd1,
-        0x6fa87e4f,
-        0xfe2ce6e0,
-        0xa3014314,
-        0x4e0811a1,
-        0xf7537e82,
-        0xbd3af235,
-        0x2ad7d2bb,
-        0xeb86d391,
-    ]
+    var h0 = h[0] as wrapping[u32]
+    var h1 = h[1] as wrapping[u32]
+    var h2 = h[2] as wrapping[u32]
+    var h3 = h[3] as wrapping[u32]
+    var at = 0
+    let stop = total - 64
+    while at <= stop {
+        let m0 = src[at] as int as wrapping[u32] |
+            src[at + 1] as int as wrapping[u32] << 8 |
+            src[at + 2] as int as wrapping[u32] << 16 |
+            src[at + 3] as int as wrapping[u32] << 24
+        let m1 = src[at + 4] as int as wrapping[u32] |
+            src[at + 5] as int as wrapping[u32] << 8 |
+            src[at + 6] as int as wrapping[u32] << 16 |
+            src[at + 7] as int as wrapping[u32] << 24
+        let m2 = src[at + 8] as int as wrapping[u32] |
+            src[at + 9] as int as wrapping[u32] << 8 |
+            src[at + 10] as int as wrapping[u32] << 16 |
+            src[at + 11] as int as wrapping[u32] << 24
+        let m3 = src[at + 12] as int as wrapping[u32] |
+            src[at + 13] as int as wrapping[u32] << 8 |
+            src[at + 14] as int as wrapping[u32] << 16 |
+            src[at + 15] as int as wrapping[u32] << 24
+        let m4 = src[at + 16] as int as wrapping[u32] |
+            src[at + 17] as int as wrapping[u32] << 8 |
+            src[at + 18] as int as wrapping[u32] << 16 |
+            src[at + 19] as int as wrapping[u32] << 24
+        let m5 = src[at + 20] as int as wrapping[u32] |
+            src[at + 21] as int as wrapping[u32] << 8 |
+            src[at + 22] as int as wrapping[u32] << 16 |
+            src[at + 23] as int as wrapping[u32] << 24
+        let m6 = src[at + 24] as int as wrapping[u32] |
+            src[at + 25] as int as wrapping[u32] << 8 |
+            src[at + 26] as int as wrapping[u32] << 16 |
+            src[at + 27] as int as wrapping[u32] << 24
+        let m7 = src[at + 28] as int as wrapping[u32] |
+            src[at + 29] as int as wrapping[u32] << 8 |
+            src[at + 30] as int as wrapping[u32] << 16 |
+            src[at + 31] as int as wrapping[u32] << 24
+        let m8 = src[at + 32] as int as wrapping[u32] |
+            src[at + 33] as int as wrapping[u32] << 8 |
+            src[at + 34] as int as wrapping[u32] << 16 |
+            src[at + 35] as int as wrapping[u32] << 24
+        let m9 = src[at + 36] as int as wrapping[u32] |
+            src[at + 37] as int as wrapping[u32] << 8 |
+            src[at + 38] as int as wrapping[u32] << 16 |
+            src[at + 39] as int as wrapping[u32] << 24
+        let m10 = src[at + 40] as int as wrapping[u32] |
+            src[at + 41] as int as wrapping[u32] << 8 |
+            src[at + 42] as int as wrapping[u32] << 16 |
+            src[at + 43] as int as wrapping[u32] << 24
+        let m11 = src[at + 44] as int as wrapping[u32] |
+            src[at + 45] as int as wrapping[u32] << 8 |
+            src[at + 46] as int as wrapping[u32] << 16 |
+            src[at + 47] as int as wrapping[u32] << 24
+        let m12 = src[at + 48] as int as wrapping[u32] |
+            src[at + 49] as int as wrapping[u32] << 8 |
+            src[at + 50] as int as wrapping[u32] << 16 |
+            src[at + 51] as int as wrapping[u32] << 24
+        let m13 = src[at + 52] as int as wrapping[u32] |
+            src[at + 53] as int as wrapping[u32] << 8 |
+            src[at + 54] as int as wrapping[u32] << 16 |
+            src[at + 55] as int as wrapping[u32] << 24
+        let m14 = src[at + 56] as int as wrapping[u32] |
+            src[at + 57] as int as wrapping[u32] << 8 |
+            src[at + 58] as int as wrapping[u32] << 16 |
+            src[at + 59] as int as wrapping[u32] << 24
+        let m15 = src[at + 60] as int as wrapping[u32] |
+            src[at + 61] as int as wrapping[u32] << 8 |
+            src[at + 62] as int as wrapping[u32] << 16 |
+            src[at + 63] as int as wrapping[u32] << 24
+        var a = h0
+        var b = h1
+        var c = h2
+        var e = h3
+        let t0 = a + m0 + 0xd76aa478 + (e ^ b & (c ^ e))
+        a = b + (t0 << 7 | t0 >> 25)
+        let t1 = e + m1 + 0xe8c7b756 + (c ^ a & (b ^ c))
+        e = a + (t1 << 12 | t1 >> 20)
+        let t2 = c + m2 + 0x242070db + (b ^ e & (a ^ b))
+        c = e + (t2 << 17 | t2 >> 15)
+        let t3 = b + m3 + 0xc1bdceee + (a ^ c & (e ^ a))
+        b = c + (t3 << 22 | t3 >> 10)
+        let t4 = a + m4 + 0xf57c0faf + (e ^ b & (c ^ e))
+        a = b + (t4 << 7 | t4 >> 25)
+        let t5 = e + m5 + 0x4787c62a + (c ^ a & (b ^ c))
+        e = a + (t5 << 12 | t5 >> 20)
+        let t6 = c + m6 + 0xa8304613 + (b ^ e & (a ^ b))
+        c = e + (t6 << 17 | t6 >> 15)
+        let t7 = b + m7 + 0xfd469501 + (a ^ c & (e ^ a))
+        b = c + (t7 << 22 | t7 >> 10)
+        let t8 = a + m8 + 0x698098d8 + (e ^ b & (c ^ e))
+        a = b + (t8 << 7 | t8 >> 25)
+        let t9 = e + m9 + 0x8b44f7af + (c ^ a & (b ^ c))
+        e = a + (t9 << 12 | t9 >> 20)
+        let t10 = c + m10 + 0xffff5bb1 + (b ^ e & (a ^ b))
+        c = e + (t10 << 17 | t10 >> 15)
+        let t11 = b + m11 + 0x895cd7be + (a ^ c & (e ^ a))
+        b = c + (t11 << 22 | t11 >> 10)
+        let t12 = a + m12 + 0x6b901122 + (e ^ b & (c ^ e))
+        a = b + (t12 << 7 | t12 >> 25)
+        let t13 = e + m13 + 0xfd987193 + (c ^ a & (b ^ c))
+        e = a + (t13 << 12 | t13 >> 20)
+        let t14 = c + m14 + 0xa679438e + (b ^ e & (a ^ b))
+        c = e + (t14 << 17 | t14 >> 15)
+        let t15 = b + m15 + 0x49b40821 + (a ^ c & (e ^ a))
+        b = c + (t15 << 22 | t15 >> 10)
+        let t16 = a + m1 + 0xf61e2562 + (c ^ e & (b ^ c))
+        a = b + (t16 << 5 | t16 >> 27)
+        let t17 = e + m6 + 0xc040b340 + (b ^ c & (a ^ b))
+        e = a + (t17 << 9 | t17 >> 23)
+        let t18 = c + m11 + 0x265e5a51 + (a ^ b & (e ^ a))
+        c = e + (t18 << 14 | t18 >> 18)
+        let t19 = b + m0 + 0xe9b6c7aa + (e ^ a & (c ^ e))
+        b = c + (t19 << 20 | t19 >> 12)
+        let t20 = a + m5 + 0xd62f105d + (c ^ e & (b ^ c))
+        a = b + (t20 << 5 | t20 >> 27)
+        let t21 = e + m10 + 0x02441453 + (b ^ c & (a ^ b))
+        e = a + (t21 << 9 | t21 >> 23)
+        let t22 = c + m15 + 0xd8a1e681 + (a ^ b & (e ^ a))
+        c = e + (t22 << 14 | t22 >> 18)
+        let t23 = b + m4 + 0xe7d3fbc8 + (e ^ a & (c ^ e))
+        b = c + (t23 << 20 | t23 >> 12)
+        let t24 = a + m9 + 0x21e1cde6 + (c ^ e & (b ^ c))
+        a = b + (t24 << 5 | t24 >> 27)
+        let t25 = e + m14 + 0xc33707d6 + (b ^ c & (a ^ b))
+        e = a + (t25 << 9 | t25 >> 23)
+        let t26 = c + m3 + 0xf4d50d87 + (a ^ b & (e ^ a))
+        c = e + (t26 << 14 | t26 >> 18)
+        let t27 = b + m8 + 0x455a14ed + (e ^ a & (c ^ e))
+        b = c + (t27 << 20 | t27 >> 12)
+        let t28 = a + m13 + 0xa9e3e905 + (c ^ e & (b ^ c))
+        a = b + (t28 << 5 | t28 >> 27)
+        let t29 = e + m2 + 0xfcefa3f8 + (b ^ c & (a ^ b))
+        e = a + (t29 << 9 | t29 >> 23)
+        let t30 = c + m7 + 0x676f02d9 + (a ^ b & (e ^ a))
+        c = e + (t30 << 14 | t30 >> 18)
+        let t31 = b + m12 + 0x8d2a4c8a + (e ^ a & (c ^ e))
+        b = c + (t31 << 20 | t31 >> 12)
+        let t32 = a + m5 + 0xfffa3942 + (b ^ c ^ e)
+        a = b + (t32 << 4 | t32 >> 28)
+        let t33 = e + m8 + 0x8771f681 + (a ^ b ^ c)
+        e = a + (t33 << 11 | t33 >> 21)
+        let t34 = c + m11 + 0x6d9d6122 + (e ^ a ^ b)
+        c = e + (t34 << 16 | t34 >> 16)
+        let t35 = b + m14 + 0xfde5380c + (c ^ e ^ a)
+        b = c + (t35 << 23 | t35 >> 9)
+        let t36 = a + m1 + 0xa4beea44 + (b ^ c ^ e)
+        a = b + (t36 << 4 | t36 >> 28)
+        let t37 = e + m4 + 0x4bdecfa9 + (a ^ b ^ c)
+        e = a + (t37 << 11 | t37 >> 21)
+        let t38 = c + m7 + 0xf6bb4b60 + (e ^ a ^ b)
+        c = e + (t38 << 16 | t38 >> 16)
+        let t39 = b + m10 + 0xbebfbc70 + (c ^ e ^ a)
+        b = c + (t39 << 23 | t39 >> 9)
+        let t40 = a + m13 + 0x289b7ec6 + (b ^ c ^ e)
+        a = b + (t40 << 4 | t40 >> 28)
+        let t41 = e + m0 + 0xeaa127fa + (a ^ b ^ c)
+        e = a + (t41 << 11 | t41 >> 21)
+        let t42 = c + m3 + 0xd4ef3085 + (e ^ a ^ b)
+        c = e + (t42 << 16 | t42 >> 16)
+        let t43 = b + m6 + 0x04881d05 + (c ^ e ^ a)
+        b = c + (t43 << 23 | t43 >> 9)
+        let t44 = a + m9 + 0xd9d4d039 + (b ^ c ^ e)
+        a = b + (t44 << 4 | t44 >> 28)
+        let t45 = e + m12 + 0xe6db99e5 + (a ^ b ^ c)
+        e = a + (t45 << 11 | t45 >> 21)
+        let t46 = c + m15 + 0x1fa27cf8 + (e ^ a ^ b)
+        c = e + (t46 << 16 | t46 >> 16)
+        let t47 = b + m2 + 0xc4ac5665 + (c ^ e ^ a)
+        b = c + (t47 << 23 | t47 >> 9)
+        let t48 = a + m0 + 0xf4292244 + (c ^ (b | e ^ 0xffffffff))
+        a = b + (t48 << 6 | t48 >> 26)
+        let t49 = e + m7 + 0x432aff97 + (b ^ (a | c ^ 0xffffffff))
+        e = a + (t49 << 10 | t49 >> 22)
+        let t50 = c + m14 + 0xab9423a7 + (a ^ (e | b ^ 0xffffffff))
+        c = e + (t50 << 15 | t50 >> 17)
+        let t51 = b + m5 + 0xfc93a039 + (e ^ (c | a ^ 0xffffffff))
+        b = c + (t51 << 21 | t51 >> 11)
+        let t52 = a + m12 + 0x655b59c3 + (c ^ (b | e ^ 0xffffffff))
+        a = b + (t52 << 6 | t52 >> 26)
+        let t53 = e + m3 + 0x8f0ccc92 + (b ^ (a | c ^ 0xffffffff))
+        e = a + (t53 << 10 | t53 >> 22)
+        let t54 = c + m10 + 0xffeff47d + (a ^ (e | b ^ 0xffffffff))
+        c = e + (t54 << 15 | t54 >> 17)
+        let t55 = b + m1 + 0x85845dd1 + (e ^ (c | a ^ 0xffffffff))
+        b = c + (t55 << 21 | t55 >> 11)
+        let t56 = a + m8 + 0x6fa87e4f + (c ^ (b | e ^ 0xffffffff))
+        a = b + (t56 << 6 | t56 >> 26)
+        let t57 = e + m15 + 0xfe2ce6e0 + (b ^ (a | c ^ 0xffffffff))
+        e = a + (t57 << 10 | t57 >> 22)
+        let t58 = c + m6 + 0xa3014314 + (a ^ (e | b ^ 0xffffffff))
+        c = e + (t58 << 15 | t58 >> 17)
+        let t59 = b + m13 + 0x4e0811a1 + (e ^ (c | a ^ 0xffffffff))
+        b = c + (t59 << 21 | t59 >> 11)
+        let t60 = a + m4 + 0xf7537e82 + (c ^ (b | e ^ 0xffffffff))
+        a = b + (t60 << 6 | t60 >> 26)
+        let t61 = e + m11 + 0xbd3af235 + (b ^ (a | c ^ 0xffffffff))
+        e = a + (t61 << 10 | t61 >> 22)
+        let t62 = c + m2 + 0x2ad7d2bb + (a ^ (e | b ^ 0xffffffff))
+        c = e + (t62 << 15 | t62 >> 17)
+        let t63 = b + m9 + 0xeb86d391 + (e ^ (c | a ^ 0xffffffff))
+        b = c + (t63 << 21 | t63 >> 11)
+        h0 += a
+        h1 += b
+        h2 += c
+        h3 += e
+        at += 64
+    }
+    h[0] = h0 as wrapping[u64]
+    h[1] = h1 as wrapping[u64]
+    h[2] = h2 as wrapping[u64]
+    h[3] = h3 as wrapping[u64]
+    at
 }

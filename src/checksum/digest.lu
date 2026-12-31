@@ -49,8 +49,9 @@ pub fn digest_new(kind: int, bits: int) -> Digest {
         crc_t2: List[wrapping[u32]](),
         crc_mat: List[wrapping[u32]](),
     }
+    let buf_cap = if kind >= 8 then 128 else 64
     var i = 0
-    while i < 128 {
+    while i < buf_cap {
         (mut d.buf).push(0 as byte)
         i += 1
     }
@@ -73,8 +74,6 @@ pub fn digest_new(kind: int, bits: int) -> Digest {
         // SysV and BSD sums use no CRC table.
     } else if kind == 4 {
         d.h = md5_initial()
-        d.k = md5_constants()
-        d.order = md5_rotations()
     } else if kind == 5 {
         d.h = [0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476, 0xc3d2e1f0]
     } else if kind < 10 {
@@ -95,7 +94,7 @@ fn block_size(d: Digest) -> int {
 
 fn digest_block(mut d: Digest, last: bool) {
     if d.kind == 4 {
-        md5_block(mut d)
+        let _ = md5_blocks(mut d.h, d.buf)
     } else if d.kind == 5 {
         sha1_block(mut d)
     } else if d.kind < 8 {
@@ -127,6 +126,10 @@ pub fn digest_feed(mut d: Digest, data: List[byte]) {
         d.lo += data.len as wrapping[u64]
         return
     }
+    if d.kind == 4 {
+        md5_feed(mut d, data)
+        return
+    }
     if d.kind == 6 || d.kind == 7 {
         sha256_feed(mut d, data)
         return
@@ -143,6 +146,43 @@ pub fn digest_feed(mut d: Digest, data: List[byte]) {
         let before = d.lo
         d.lo += 1
         if d.lo < before { d.hi += 1 }
+    }
+}
+
+fn md5_feed(mut d: Digest, data: List[byte]) {
+    let total = data.len
+    if total == 0 { return }
+    let before = d.lo
+    d.lo += total as wrapping[u64]
+    if d.lo < before { d.hi += 1 }
+    var at = 0
+    if d.used > 0 {
+        while d.used < 64 && at < total {
+            d.buf[d.used] = data[at]
+            d.used += 1
+            at += 1
+        }
+        if d.used < 64 { return }
+        let _ = md5_blocks(mut d.h, d.buf)
+        d.used = 0
+    }
+    if at == 0 {
+        at = md5_blocks(mut d.h, data)
+    } else {
+        while at <= total - 64 {
+            var j = 0
+            while j < 64 {
+                d.buf[j] = data[at + j]
+                j += 1
+            }
+            let _ = md5_blocks(mut d.h, d.buf)
+            at += 64
+        }
+    }
+    while at < total {
+        d.buf[d.used] = data[at]
+        d.used += 1
+        at += 1
     }
 }
 
