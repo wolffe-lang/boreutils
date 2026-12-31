@@ -858,6 +858,110 @@ class StreamAndRefusals(unittest.TestCase):
             else:
                 self.skipTest('callgrind instruction count requires Linux valgrind')
 
+    def test_paste_work_and_edges(self):
+        import re
+        import shutil
+        tier = os.environ.get('BORE_TEXT_TIER', 'release')
+        exe = str(ROOT / 'target' / tier / 'paste')
+        with tempfile.TemporaryDirectory(prefix='bore-paste-work.') as td:
+            pdir = Path(td)
+            # 1-file parallel: empty -> empty; unterminated -> gets trailing newline.
+            empty = pdir / 'empty'
+            empty.write_bytes(b'')
+            p = subprocess.run([exe, str(empty)], capture_output=True, timeout=15)
+            self.assertEqual((p.returncode, p.stdout, p.stderr), (0, b'', b''))
+            unterm = pdir / 'unterm'
+            unterm.write_bytes(b'alpha\nbeta')
+            p = subprocess.run([exe, str(unterm)], capture_output=True, timeout=15)
+            self.assertEqual((p.returncode, p.stdout, p.stderr), (0, b'alpha\nbeta\n', b''))
+            # -s serial edge cases: empty, bare newlines, chunk boundary ending on '\n', cycling -d, -d '\0'.
+            p = subprocess.run([exe, '-s', str(empty)], capture_output=True, timeout=15)
+            self.assertEqual((p.returncode, p.stdout, p.stderr), (0, b'\n', b''))
+            p = subprocess.run([exe, '-s'], input=b'\n', capture_output=True, timeout=15)
+            self.assertEqual((p.returncode, p.stdout, p.stderr), (0, b'\n', b''))
+            p = subprocess.run([exe, '-s'], input=b'\n\n', capture_output=True, timeout=15)
+            self.assertEqual((p.returncode, p.stdout, p.stderr), (0, b'\t\n', b''))
+            # Chunk boundary at 32768 ending on '\n' followed by more data vs EOF.
+            b_exact = b'x' * 32767 + b'\n'
+            f_exact = pdir / 'exact32k'
+            f_exact.write_bytes(b_exact)
+            p = subprocess.run([exe, '-s', str(f_exact)], capture_output=True, timeout=15)
+            self.assertEqual((p.returncode, p.stdout, p.stderr), (0, b'x' * 32767 + b'\n', b''))
+            f_more = pdir / 'more32k'
+            f_more.write_bytes(b_exact + b'tail\n')
+            p = subprocess.run([exe, '-s', str(f_more)], capture_output=True, timeout=15)
+            self.assertEqual((p.returncode, p.stdout, p.stderr), (0, b'x' * 32767 + b'\ttail\n', b''))
+            p = subprocess.run([exe, '-s', '-d', ',:', str(f_more), str(unterm)], capture_output=True, timeout=15)
+            self.assertEqual((p.returncode, p.stdout, p.stderr), (0, b'x' * 32767 + b',tail\nalpha,beta\n', b''))
+            p = subprocess.run([exe, '-s', '-d', '\\0', str(unterm)], capture_output=True, timeout=15)
+            self.assertEqual((p.returncode, p.stdout, p.stderr), (0, b'alphabeta\n', b''))
+            # 2-file and 4-file parallel: uneven lengths, chunk straddling, > 70 KiB long line, -d cycling & '\0', -z.
+            a = pdir / 'a'
+            b = pdir / 'b'
+            c = pdir / 'c'
+            a.write_bytes(b'a1\na2\na3')
+            b.write_bytes(b'b1\nb2\n')
+            c.write_bytes(b'c1\n')
+            p = subprocess.run([exe, str(a), str(b), str(c)], capture_output=True, timeout=15)
+            self.assertEqual((p.returncode, p.stdout, p.stderr), (0, b'a1\tb1\tc1\na2\tb2\t\na3\t\t\n', b''))
+            p = subprocess.run([exe, '-d', ',:', str(a), str(b), str(c), str(a)], capture_output=True, timeout=15)
+            self.assertEqual((p.returncode, p.stdout, p.stderr), (0, b'a1,b1:c1,a1\na2,b2:,a2\na3,:,a3\n', b''))
+            p = subprocess.run([exe, '-d', '\\0', str(a), str(b)], capture_output=True, timeout=15)
+            self.assertEqual((p.returncode, p.stdout, p.stderr), (0, b'a1b1\na2b2\na3\n', b''))
+            p = subprocess.run([exe, '-z', str(a), str(b)], capture_output=True, timeout=15)
+            self.assertEqual((p.returncode, p.stdout, p.stderr), (0, b'a1\na2\na3\tb1\nb2\n\x00', b''))
+            long1 = pdir / 'long1'
+            long2 = pdir / 'long2'
+            long1.write_bytes(b'L' * 70000 + b'\nend1\n')
+            long2.write_bytes(b'R' * 70000 + b'\nend2')
+            p = subprocess.run([exe, str(long1), str(long2)], capture_output=True, timeout=15)
+            self.assertEqual((p.returncode, p.stderr), (0, b''))
+            self.assertEqual(p.stdout, b'L' * 70000 + b'\t' + b'R' * 70000 + b'\nend1\tend2\n')
+            # Shared stdin: `paste - -` and `paste - - -` across 32 KiB boundary.
+            many = b''.join(f'L{i}\n'.encode() for i in range(6000))
+            p = subprocess.run([exe, '-', '-'], input=many, capture_output=True, timeout=15)
+            self.assertEqual((p.returncode, p.stderr), (0, b''))
+            want_pair = b''.join(f'L{i}\tL{i+1}\n'.encode() for i in range(0, 6000, 2))
+            self.assertEqual(p.stdout, want_pair)
+            p = subprocess.run([exe, '-', '-', '-'], input=b'1\n2\n3\n4\n', capture_output=True, timeout=15)
+            self.assertEqual((p.returncode, p.stdout, p.stderr), (0, b'1\t2\t3\n4\t\t\n', b''))
+            # 1-byte pipe and /dev/full.
+            r_fd, w_fd = os.pipe()
+            p = subprocess.Popen([exe, '-', '-'], stdin=r_fd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            os.close(r_fd)
+            for ch in b'p\nq\nr\ns':
+                os.write(w_fd, bytes([ch]))
+            os.close(w_fd)
+            out, err = p.communicate(timeout=15)
+            self.assertEqual((p.returncode, out, err), (0, b'p\tq\nr\ts\n', b''))
+            if Path('/dev/full').exists():
+                with open('/dev/full', 'wb') as full:
+                    p = subprocess.run([exe, str(f_more), str(f_more)], stdout=full, stderr=subprocess.PIPE, timeout=15)
+                    self.assertEqual(p.returncode, 1)
+                    self.assertIn(b'write error', p.stderr)
+            # Callgrind work-count gate on 1 MiB.
+            if os.uname().sysname == 'Linux' and shutil.which('valgrind'):
+                one = pdir / 'one_mib'
+                unit = b'the quick brown fox jumps over the lazy dog 0123456789\n'
+                one.write_bytes((unit * (1048576 // len(unit) + 1))[:1048576])
+                for label, args, limit in [
+                    ('paste 1f', [str(one)], 5000000),
+                    ('paste -s', ['-s', str(one)], 15000000),
+                    ('paste 2f', [str(one), str(one)], 35000000),
+                ]:
+                    cg = pdir / 'cg.out'
+                    p = subprocess.run(
+                        ['valgrind', '--tool=callgrind', f'--callgrind-out-file={cg}', exe] + args,
+                        stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=60,
+                    )
+                    self.assertEqual(p.returncode, 0, p.stderr)
+                    m = re.search(rb'I\s+refs:\s+([0-9,]+)', p.stderr)
+                    self.assertIsNotNone(m, p.stderr)
+                    ir = int(m.group(1).replace(b',', b''))
+                    self.assertLessEqual(ir, limit, f'{label} 1 MiB: Ir={ir} > {limit}')
+            else:
+                self.skipTest('callgrind instruction count requires Linux valgrind')
+
 
 class CpDestinationValidationTests(unittest.TestCase):
     """cp -r must run per-entry pre-action destination checks even in fresh directories."""
@@ -1225,6 +1329,171 @@ class LiveOutputReadiness(unittest.TestCase):
                 (b'a\n\\:\\:\nb\n', b'     1\ta\n\n     1\tb\n', True),
             ],
         )
+
+    def _run_paste_policy(self, args, payload, expect_live_len, expect_final):
+        env_c = dict(os.environ, LC_ALL='C')
+        p = subprocess.Popen(
+            [self._bin('paste')] + args,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=env_c,
+        )
+        write_done = threading.Event()
+        close_now = threading.Event()
+        write_err = []
+
+        def writer():
+            try:
+                view = memoryview(payload)
+                off = 0
+                while off < len(view):
+                    n = os.write(p.stdin.fileno(), view[off:off + 16384])
+                    off += n
+            except OSError as exc:
+                write_err.append(exc)
+            finally:
+                write_done.set()
+                close_now.wait(timeout=10.0)
+                if not p.stdin.closed:
+                    p.stdin.close()
+
+        t = threading.Thread(target=writer, daemon=True)
+        t.start()
+        live = bytearray()
+        try:
+            if expect_live_len > 0:
+                live.extend(self._read_live(p.stdout.fileno(), expect_live_len, timeout=3.0))
+            self.assertTrue(write_done.wait(timeout=3.0), f'paste {args}: writer stalled')
+            self.assertEqual(write_err, [], f'paste {args}: writer error {write_err}')
+            # Drain any unexpected premature bytes while stdin is still held open.
+            extra = self._drain_extra(p.stdout.fileno(), wait=0.18)
+            live.extend(extra)
+            self.assertFalse(p.stdin.closed, f'paste {args}: writer closed before observation')
+            self.assertIsNone(p.poll(), f'paste {args}: child exited before stdin EOF')
+            self.assertEqual(
+                len(live),
+                expect_live_len,
+                f'paste {args} (in={len(payload)}): pre-EOF bytes={len(live)}, want {expect_live_len}',
+            )
+            close_now.set()
+            t.join(timeout=5.0)
+            rem = p.stdout.read()
+            err = p.stderr.read()
+            rc = p.wait(timeout=5)
+        finally:
+            close_now.set()
+            t.join(timeout=2.0)
+            if not p.stdin.closed:
+                p.stdin.close()
+            p.stdout.close()
+            p.stderr.close()
+            if p.poll() is None:
+                p.kill()
+                p.wait(timeout=5)
+        self.assertEqual(rc, 0, f'paste {args}: rc={rc}, stderr={err!r}')
+        self.assertEqual(err, b'', f'paste {args}: stderr={err!r}')
+        full = bytes(live) + rem
+        self.assertEqual(full, expect_final, f'paste {args}: final bytes mismatch (len {len(full)} vs {len(expect_final)})')
+
+    def test_paste_output_policy(self):
+        unit = b'first\nabra\n'
+        def rep(n, u=unit):
+            return (u * (n // len(u) + 1))[:n]
+
+        def py_paste_parallel(streams, delim=b'\t', ld=b'\n'):
+            split = []
+            for s in streams:
+                if not s:
+                    split.append([])
+                elif s.endswith(ld):
+                    split.append(s[:-1].split(ld))
+                else:
+                    split.append(s.split(ld))
+            rows = max((len(x) for x in split), default=0)
+            out = bytearray()
+            for i in range(rows):
+                for j, lines in enumerate(split):
+                    if j > 0:
+                        out.extend(delim)
+                    if i < len(lines):
+                        out.extend(lines[i])
+                out.extend(ld)
+            return bytes(out)
+
+        def py_paste_serial(data, delim=b'\t', ld=b'\n'):
+            if not data:
+                return ld
+            lines = data[:-1].split(ld) if data.endswith(ld) else data.split(ld)
+            return delim.join(lines) + ld
+
+        with tempfile.TemporaryDirectory(prefix='bore-paste-policy.') as td:
+            pdir = Path(td)
+            finite_data = b'right\nlast\n'
+            finite = pdir / 'finite'
+            finite.write_bytes(finite_data)
+            finite_z_data = b'right\x00last\x00'
+            finite_z = pdir / 'finite_z'
+            finite_z.write_bytes(finite_z_data)
+            long_right_data = b'right\n' * 12000
+            long_third_data = b'other\n' * 12000
+            long_right = pdir / 'long-right'
+            long_third = pdir / 'long-third'
+            long_right.write_bytes(long_right_data)
+            long_third.write_bytes(long_third_data)
+
+            in8 = rep(8)
+            in16383 = rep(16383)
+            in32769 = rep(32769)
+            in65537 = rep(65537)
+            in70k = rep(70000)
+            in16383_z = rep(16383, b'first\x00abra\x00')
+            in70k_z = rep(70000, b'first\x00abra\x00')
+
+            def py_pair_same(data):
+                lines = data[:-1].split(b'\n') if data.endswith(b'\n') else data.split(b'\n')
+                out = bytearray()
+                for i in range(0, len(lines), 2):
+                    out.extend(lines[i])
+                    out.extend(b'\t')
+                    if i + 1 < len(lines):
+                        out.extend(lines[i + 1])
+                    out.extend(b'\n')
+                return bytes(out)
+
+            lines16383 = in16383[:-1].split(b'\n') if in16383.endswith(b'\n') else in16383.split(b'\n')
+            lr_lines = long_right_data[:-1].split(b'\n')
+            expect_lrl = bytearray()
+            rows_lrl = max((len(lines16383) + 1) // 2, len(lr_lines))
+            for i in range(rows_lrl):
+                a = lines16383[2 * i] if 2 * i < len(lines16383) else b''
+                b = lr_lines[i] if i < len(lr_lines) else b''
+                c = lines16383[2 * i + 1] if 2 * i + 1 < len(lines16383) else b''
+                expect_lrl.extend(a + b'\t' + b + b'\t' + c + b'\n')
+
+            cases = [
+                ('single-8B', [], in8, 0, py_paste_parallel([in8])),
+                ('single-65537B-incomplete-tail', [], in65537, 0, py_paste_parallel([in65537])),
+                ('minus-finite-16383', ['-', str(finite)], in16383, 0, py_paste_parallel([in16383, finite_data])),
+                ('finite-minus-16383', [str(finite), '-'], in16383, 0, py_paste_parallel([finite_data, in16383])),
+                ('pair-same-32769', ['-', '-'], in32769, 0, py_pair_same(in32769)),
+                ('pair-same-65537', ['-', '-'], in65537, 0, py_pair_same(in65537)),
+                ('three-files-16383', ['-', str(long_right), str(long_third)], in16383, 0,
+                 py_paste_parallel([in16383, long_right_data, long_third_data])),
+                ('three-shared-stdin-16383', ['-', str(long_right), '-'], in16383, 0, bytes(expect_lrl)),
+                ('serial-16383', ['-s'], in16383, 0, py_paste_serial(in16383)),
+                ('zero-single-16383', ['-z'], in16383_z, 0, py_paste_parallel([in16383_z], ld=b'\x00')),
+                ('zero-two-16383', ['-z', '-', str(finite_z)], in16383_z, 0,
+                 py_paste_parallel([in16383_z, finite_z_data], ld=b'\x00')),
+                ('positive-64k-three', ['-', str(long_right), str(long_third)], in32769, 65536,
+                 py_paste_parallel([in32769, long_right_data, long_third_data])),
+                ('positive-64k-single', [], in70k, 65536, py_paste_parallel([in70k])),
+                ('positive-64k-serial', ['-s'], in70k, 65536, py_paste_serial(in70k)),
+                ('positive-64k-zero', ['-z'], in70k_z, 65536, py_paste_parallel([in70k_z], ld=b'\x00')),
+            ]
+            for label, args, payload, want_live, want_final in cases:
+                with self.subTest(case=label):
+                    self._run_paste_policy(args, payload, want_live, want_final)
 
 
 # The existing CI entrypoint discovers the new utility witnesses as tests;
