@@ -1014,8 +1014,9 @@ where that bound is the line and not the chunk, `uniq` peaks at 527 MB
 against GNU's 70 MB and `nl` at 398 MB: the line is materialized six to
 eight times over on the way through, and GNU holds one copy.
 
-The text-tools set — `tac`, `paste`, `fold`, `expand` and `unexpand` —
-finishes B3, and its table is the first in this repository where wolf is
+The historical B3 text-tools table below — `tac`, `paste`, `fold`, `expand` and `unexpand` —
+records the initial measurements from that wave (before later backward-seek and
+buffer rewrites), and was the first table in this repository where wolf was
 AHEAD of GNU on most rows. The Linux bench host (x86-64, 16 cpus) at load 2–5,
 release tier, GNU coreutils 9.11, 5 runs, 256 MiB of generated text and
 16 MiB of very short lines. Wave 45 forbids builds on the macOS development machine, so there
@@ -1082,15 +1083,23 @@ count rather than 0.2.25's 710: the partition no longer puts
 module did (bu18's `ls`). The fragility wolf-lang#624 names stands, and
 the issue carries the measurement.
 
-**`tac` is the one that loses, and the reason was `tail`'s reason.** GNU
-seeks to the end of a regular file and walks backwards through it; until
-wolf 0.2.22 there was no seek, no tell and no positional read
-(wolf-lang#426), so `tac` reads the whole input forward before it can
-answer anything. That is 0.18x, and through a pipe — where GNU cannot
-seek either — it is *still* 0.18x, because GNU buffers a pipe to
-`$TMPDIR` and reads it back with the same seek. 0.2.22 has the calls and
-`tail` and `head` use them (bu15); `tac` has not been rewritten onto them
-yet, and its numbers here are the forward reader's.
+**`tac` was the one that lost in the historical B3 table above, and the
+reason was `tail`'s reason.** GNU seeks to the end of a regular file and
+walks backwards through it; until wolf 0.2.22 there was no seek, no tell
+and no positional read (wolf-lang#426), so the original `tac` read the
+whole input forward before it could answer anything (0.18x on both files
+and pipes). `tac` has since been rewritten onto positional reads for its
+seekable and spooled paths: regular seekable files are walked backwards
+in 64 KiB blocks for literal separators and for non-anchored `-r`
+patterns whose unmatched span stays within a 64 KiB tail window, while
+non-seekable streams larger than 256 KiB are spooled to a single
+unlinked temporary file (in `$TMPDIR` or `/tmp`) and walked backwards
+the same way; if no temporary file can be created at the start, `tac`
+falls back to reversing the stream in memory rather than failing, while
+a write failure mid-spill reports an error and exits 1. Anchored `-r`
+expressions and `-r` inputs with an unmatched span exceeding 64 KiB
+still fall back to reading the input linearly into memory. The B3 table
+above remains historical from the forward reader.
 
 **`tac -r` is the other side of the same coin.** GNU's regular-expression
 path gives up the seek and runs `re_search` backwards over the buffer,
@@ -1126,13 +1135,16 @@ a chunk at a time now build each pass's output inside the per-chunk
 `region` and hand it to `write_direct`; `tac` and `paste` cannot do that
 and use `bore.Sink`, one buffer filled in place and written whole.
 
-**`tac` is the exception and always will be**: it holds the whole input,
-so 256 MiB peaks at **515 MB**, twice the input, against GNU's 1.8 MB.
-The factor of two is not the design, it is `List` having no capacity
-surface at 0.2.22 (wolf-std F-0011): a list built by pushing doubles,
-and each doubling abandons the previous buffer. Sizing it up front from
-`fs_fstat` does not help — filling it is itself a run of pushes — and
-that was measured rather than assumed.
+**Historically at B3, `tac` was the exception**: the original forward
+reader held the whole input, so 256 MiB peaked at **515 MB**, twice the
+input, against GNU's 1.8 MB (the factor of two came from `List` doubling
+before capacity reservation existed). With the backward seekable walk
+and 256 KiB pipe-to-temp-file spool, literal-separator inputs and
+non-anchored `-r` inputs whose unmatched span fits in the 64 KiB tail
+window no longer retain the whole input in memory (though peak RSS still
+includes the wolf runtime floor above GNU's). Anchored `-r` patterns and
+`-r` inputs whose unmatched span exceeds 64 KiB still read the input
+into memory (1×) rather than running in constant memory.
 
 A single line that is the whole input is the other bound: a 64 MiB line
 with no newline in it costs `fold` 322 MB and `paste` 131 MB, against
@@ -1905,7 +1917,7 @@ shipped in 0.2.22 and are used by `tail`, `head` and `wc`.
   when the output was opened for append or stands past the input
   (bu22, boreutils#28).
 - **#426** (wolf 0.2.22): seek, tell and the positional read exist;
-  `tail`, `head` and `wc` use them (bu15). `tac` does not yet; `dd skip=`/`seek=` and `truncate` now use them; `shred` uses
+  `tail`, `head` and `wc` use them (bu15); `tac` now uses them for backward file walks and spooled pipes; `dd skip=`/`seek=` and `truncate` now use them; `shred` uses
   `fs_truncate` when removing a file.
 - **#534** (closed, wolf 0.2.27): `os_exec` and `env_unset`; `env`
   runs its command by them (bu20). `nohup` now preserves ignored SIGHUP across exec. `nice`, `chroot`

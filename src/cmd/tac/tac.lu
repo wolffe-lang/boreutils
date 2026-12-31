@@ -22,18 +22,18 @@
 //! **Each operand is reversed on its own**, not the concatenation:
 //! `tac A A` writes A reversed twice.
 //!
-//! **Memory is the input, and that is the design.** `tac` owes the LAST
-//! record first, so it cannot answer anything until it has read
-//! everything; GNU says as much in its own `--help` ("Non-seekable input
-//! is buffered to $TMPDIR"). GNU seeks backwards through a regular file
-//! and never holds it; wolf 0.2.14 has no seek, no tell and no
-//! positional read (wolf-lang#426, filed by bu03 for `tail`), so this
-//! program holds the whole input in one `List[byte]` whatever the
-//! operand is. That is the one utility in B3 whose memory is NOT flat in
-//! the input, and the README says so beside the number: 256 MiB peaks
-//! at 1.20 GB here against GNU's 2.2 MB, because a list built by
-//! pushing doubles and each doubling abandons its old buffer in an
-//! arena that frees nothing (wolf-std F-0011: no capacity surface).
+//! **Seekable walk, pipe spooling, and `-r` fallback.** Regular seekable
+//! files are walked backwards from `bore.verified_end` in 64 KiB
+//! positional reads (`fs_read_at`), using `bytes_find` for literal
+//! separators and a single reused 64 KiB output buffer. Non-seekable
+//! inputs (pipes, `/proc`) are buffered in memory up to 256 KiB and
+//! spilled to a single unlinked temporary file (in `$TMPDIR` or `/tmp`)
+//! beyond that; if no temporary file can be made at the start, `tac`
+//! falls back to reversing the stream in memory, while a write failure
+//! mid-spill reports an error and exits 1. Under `-r`, non-anchored
+//! patterns walk backwards with a 64 KiB unmatched-tail window; anchored
+//! patterns and unmatched spans larger than 64 KiB fall back to reading
+//! the input linearly into memory (1x).
 //!
 //! **`-r`, and what it is NOT.** With `-r` the separator is a regular
 //! expression, and GNU's `tac` matches it in a way no manual page
@@ -46,8 +46,7 @@
 //! because it is what decides where the records fall.
 //!
 //! The expression grammar here is a SUBSET of GNU's, stated rather than
-//! implied, because wolf 0.2.14 has no regular-expression surface to
-//! borrow and `nl` set the precedent of writing the subset out:
+//! implied:
 //!
 //! - a literal byte, `.`, a bracket expression (`[abc]`, `[^abc]` and
 //!   ranges), and `^` anchoring the match to the start of the input;
@@ -55,18 +54,7 @@
 //! - a backslash makes the next character literal.
 //!
 //! Outside it: `\(…\)` groups, `\|` alternation, `\{n,m\}` intervals and
-//! `$`. GNU takes the first two and refuses the last two as literals
-//! (measured: `tac -r -s 'b\{2\}'` matches nothing and `tac -r -s 'c$'`
-//! matches nothing, both at 9.11), so the two that differ are recorded
-//! as skipped cases in `tests/cases/tac.toml` naming both answers.
-//!
-//! **And `[[:digit:]]` is NOT a character class here, because it is not
-//! one to GNU either.** Measured: `tac -r -s '[[:digit:]]'` over
-//! `a1b2c` answers the input unchanged, which is what a bracket holding
-//! the six characters `[:digit` followed by a literal `]` does — the
-//! syntax `tac` compiles has no class names in it. So this program
-//! reads it the same way, and `tests/cases/tac.toml` has the case that
-//! says so.
+//! `$`. GNU takes the first two and refuses the last two as literals.
 
 use bore
 
@@ -91,6 +79,113 @@ struct Pattern {
     atoms: List[Atom],
     anchored: bool,
     err: str,
+}
+
+/// Reused 64 KiB output buffer for bulk record copies.
+///
+/// `err_code` captures `bore.host_code()` at the first failed write so
+/// subsequent `seek`/`close` cleanup calls cannot clear `os_error()`.
+struct OutBuf {
+    data: List[byte],
+    pos: int,
+    err_code: int,
+}
+
+fn outbuf_new() -> OutBuf {
+    var data = List[byte]()
+    (mut data).reserve(65536)
+    var i = 0
+    while i < 65536 {
+        (mut data).push(0 as byte)
+        i += 1
+    }
+    OutBuf { data: data, pos: 0, err_code: 0 }
+}
+
+fn copy_span(mut dst: List[byte], dp: int, src: List[byte], sp: int, n: int) {
+    if dp < 0 || sp < 0 || n <= 0 || dst.len != 65536 {
+        return
+    }
+    let de = dp + n
+    let se = sp + n
+    if de > 65536 || se > src.len {
+        return
+    }
+    var d = dp
+    var s = sp
+    while s < se {
+        if d >= 65536 {
+            break
+        }
+        dst[d] = src[s]
+        d += 1
+        s += 1
+    }
+}
+
+fn outbuf_write(mut b: OutBuf, src: List[byte], from: int, to: int, out: bore.Out) -> () ! {io} {
+    if to <= from {
+        return
+    }
+    let src_len = src.len
+    if b.pos == 0 && from == 0 && to == src_len && to >= 65536 {
+        bore.write_direct(out, src) else |_| {
+            if b.err_code == 0 {
+                b.err_code = bore.host_code()
+            }
+            return io
+        }
+        return
+    }
+    let dst_len = b.data.len
+    if dst_len != 65536 || from < 0 || to > src_len {
+        return
+    }
+    var at = from
+    while at < to {
+        let p0 = b.pos
+        if p0 < 0 || p0 >= dst_len {
+            return
+        }
+        let avail = dst_len - p0
+        var n = to - at
+        if n > avail {
+            n = avail
+        }
+        copy_span(mut b.data, p0, src, at, n)
+        b.pos = p0 + n
+        at += n
+        if b.pos == dst_len {
+            b.pos = 0
+            bore.write_direct(out, b.data) else |_| {
+                if b.err_code == 0 {
+                    b.err_code = bore.host_code()
+                }
+                return io
+            }
+        }
+    }
+}
+
+fn outbuf_flush(mut b: OutBuf, out: bore.Out) -> () ! {io} {
+    if b.pos == 0 {
+        return
+    }
+    var failed = false
+    var code = 0
+    region tail {
+        bore.write_direct(out, b.data[0..b.pos]) else |_| {
+            failed = true
+            code = bore.host_code()
+        }
+    }
+    b.pos = 0
+    if failed {
+        if b.err_code == 0 {
+            b.err_code = code
+        }
+        return io
+    }
 }
 
 /// Runs `tac` on ARGS, the arguments after its name: argv[1..] as its own
@@ -154,12 +249,11 @@ pub fn main(args: List[str]) -> int {
     if paths.len == 0 {
         (mut paths).push("-")
     }
-    let keeper = region()
-    var sink = bore.sink(keeper)
+    var ob = outbuf_new()
     var status = 0
     var wfail = false
     for path in paths {
-        let code = one(mut sink, out, path, o, pat)
+        let code = one(mut ob, out, path, o, pat)
         if code != 0 {
             status = 1
         }
@@ -167,11 +261,13 @@ pub fn main(args: List[str]) -> int {
             wfail = true
         }
     }
-    bore.sink_done(mut sink, out) else |_| {
-        wfail = true
+    if !wfail {
+        outbuf_flush(mut ob, out) else |_| {
+            wfail = true
+        }
     }
     if wfail {
-        bore.write_error(out, "tac", "write error")
+        bore.write_error_code(out, "tac", "write error", ob.err_code)
         return 1
     }
     bore.finish(mut out, "tac", status)
@@ -189,9 +285,30 @@ fn options() -> List[bore.Opt] {
     s
 }
 
-/// The bytes asked of the host per read (bu01's measured knee).
-fn read_size() -> int {
+fn block_size() -> int {
+    65536
+}
+
+fn mem_limit() -> int {
     262144
+}
+
+/// If a compiled regex is purely a sequence of unanchored literal bytes,
+/// return those bytes so it can use the fast literal backward scanner.
+fn literal_regex(pat: Pattern) -> List[byte] {
+    var out = List[byte]()
+    if pat.anchored || pat.atoms.len == 0 {
+        return out
+    }
+    var i = 0
+    while i < pat.atoms.len {
+        if pat.atoms[i].kind != 0 || pat.atoms[i].quant != 0 {
+            return List[byte]()
+        }
+        (mut out).push(pat.atoms[i].byte)
+        i += 1
+    }
+    out
 }
 
 // ------------------------------------------------------------- the stream
@@ -199,7 +316,7 @@ fn read_size() -> int {
 /// Reverse one operand. Answers 0 for success, 1 for a failure of this
 /// operand, or 2 for a failed write, which is the whole program's
 /// failure and is reported once at the end.
-fn one(mut sink: bore.Sink, out: bore.Out, path: str, o: Opts, pat: Pattern) -> int {
+fn one(mut ob: OutBuf, out: bore.Out, path: str, o: Opts, pat: Pattern) -> int {
     let src = bore.open_input(path) else |e| match e {
         not_found => {
             cannot_open("tac", path, bore.no_such_file())
@@ -212,8 +329,7 @@ fn one(mut sink: bore.Sink, out: bore.Out, path: str, o: Opts, pat: Pattern) -> 
         is_dir => {
             // Measured: GNU OPENS the directory and fails at the read,
             // so it says `tac: NAME: read error: Is a directory` with
-            // the name quoted only when it has to be — a different
-            // shape from the `failed to open 'NAME' for reading` above.
+            // the name quoted only when it has to be.
             cannot_read("tac", path, bore.directory_reason())
             return 1
         },
@@ -222,32 +338,119 @@ fn one(mut sink: bore.Sink, out: bore.Out, path: str, o: Opts, pat: Pattern) -> 
             return 1
         },
     }
-    // The whole input, because the last record is owed first. The
-    // keeper outlives the per-chunk region, which is what stops
-    // `fs_read_chunk`'s per-call allocation from accumulating
-    // (wolf-lang#416).
-    //
-    //
-    // **Memory is about 4.6 times the input, and the reason is the
-    // list.** `List` has no capacity surface at 0.2.14 (wolf-std
-    // F-0011), so a list built by pushing GROWS BY DOUBLING, and every
-    // doubling abandons the previous buffer in an arena that frees
-    // nothing. Measured on kasumi with 256 MiB: 1.20 GB of peak
-    // resident memory against GNU's 2.2 MB, and it is the same figure
-    // for a file operand and for a pipe. Sizing the list up front from
-    // `fs_fstat` does NOT help, and that was measured too: filling it
-    // with zeroes is itself a run of pushes and doubles exactly the
-    // same way. The fix upstream is a capacity or a fill primitive; the
-    // fix here would be a list OF CHUNKS with an index division per
-    // byte, which the `-r` path could not afford.
+    let start = bore.position_of(src)
+    let end = bore.verified_end(src)
+    if start >= 0 && end >= start {
+        let code = reverse_fd(mut ob, out, src.fd, start, end, o, pat)
+        let rcode = if code == 1 then bore.host_code() else 0
+        // Advance descriptor 0 past what was reversed so `tac - -` does not
+        // re-read standard input.
+        bore.seek_to(src, end)
+        bore.close_input(src)
+        if code == 1 {
+            cannot_read("tac", path, bore.reason_of(rcode))
+        }
+        return code
+    }
+    // Non-seekable input (pipe, empty file, /proc): buffer up to 256 KiB in
+    // memory, and spill to an unlinked temporary file in $TMPDIR beyond that.
+    let code = reverse_stream(mut ob, out, src, path, o, pat)
+    bore.close_input(src)
+    code
+}
+
+fn random_temp_name(dir: str) -> str {
+    let alphabet = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+    let base = if dir.ends_with("/") then dir else "{dir}/"
+    var bytes = List[byte]()
+    for b in "{base}tac-".bytes() {
+        (mut bytes).push(b)
+    }
+    var filled = 0
+    while filled < 10 {
+        let rnd = os_random(10 - filled)
+        for n in rnd {
+            if n < 248 {
+                (mut bytes).push(alphabet.bytes()[n % 62])
+                filled += 1
+            }
+        }
+    }
+    str_from_utf8(bytes) else "{base}tac-tmp"
+}
+
+/// Create an exclusive, unlinked, read-write temporary file in `$TMPDIR`
+/// (or `/tmp` when `$TMPDIR` is unset/empty). Returns the single
+/// trustworthy descriptor, or -1 if no temporary file can be created
+/// there so the caller can fall back to reversing in memory.
+fn open_temp() -> int {
+    let t = env_get("TMPDIR") else ""
+    var dir = "/tmp"
+    if t.len > 0 {
+        if !fs_is_dir(t) {
+            return -1
+        }
+        dir = t
+    } else if !fs_is_dir(dir) {
+        return -1
+    }
+    loop {
+        let name = random_temp_name(dir)
+        var collision = false
+        let fd = fs_open_perm(name, 4, 384) else |e| {
+            match e {
+                exists => { collision = true },
+                not_found => {},
+                denied => {},
+                invalid => {},
+                unsupported => {},
+                io => {},
+            }
+            -1
+        }
+        if collision {
+            continue
+        }
+        if fd < 0 {
+            return -1
+        }
+        // Unlink immediately while the single read-write descriptor stays open
+        // so no temporary file survives even on SIGPIPE or SIGKILL.
+        var rm_failed = false
+        fs_remove(name) else |_| {
+            rm_failed = true
+        }
+        if rm_failed {
+            fs_close(fd) else |_| {}
+            return -1
+        }
+        return fd
+    }
+}
+
+fn reverse_stream(
+    mut ob: OutBuf,
+    out: bore.Out,
+    src: bore.In,
+    path: str,
+    o: Opts,
+    pat: Pattern,
+) -> int {
     let hold = region()
-    var buf = List[byte]()
-    var held = 0
+    var mem = List[byte]()
+    in hold {
+        (mut mem).reserve(65536)
+    }
+    var spilling = false
+    var mem_only = false
+    var tfd = -1
+    var total = 0
     var why = 0
+    var err_code = 0
     var stop = false
     while !stop {
         region pass {
-            let chunk = bore.read_chunk(src, read_size()) else |e| match e {
+            let chunk = bore.read_chunk(src, block_size()) else |e| match e {
                 eof => {
                     stop = true
                     List[byte]()
@@ -255,35 +458,103 @@ fn one(mut sink: bore.Sink, out: bore.Out, path: str, o: Opts, pat: Pattern) -> 
                 io => {
                     stop = true
                     why = 1
+                    err_code = bore.host_code()
                     List[byte]()
                 },
             }
             if chunk.len == 0 {
                 stop = true
-            } else {
+            } else if !spilling && (mem_only || mem.len + chunk.len <= mem_limit()) {
                 in hold {
-                    for b in chunk {
-                        (mut buf).push(b)
-                        held += 1
+                    var i = 0
+                    while i < chunk.len {
+                        (mut mem).push(chunk[i])
+                        i += 1
                     }
+                }
+                total += chunk.len
+            } else {
+                if !spilling {
+                    tfd = open_temp()
+                    if tfd < 0 {
+                        mem_only = true
+                    } else {
+                        // Probe whether the temp file can accept its first page
+                        // while `mem` is still intact; if storage is full at the
+                        // start, fall back to memory rather than failing.
+                        let probe_n = if mem.len > 4096 then 4096 else mem.len
+                        var probe_ok = true
+                        if probe_n > 0 {
+                            fs_write_chunk(tfd, mem[0..probe_n]) else |_| {
+                                probe_ok = false
+                            }
+                        }
+                        if !probe_ok {
+                            fs_close(tfd) else |_| {}
+                            tfd = -1
+                            mem_only = true
+                        } else {
+                            spilling = true
+                            if mem.len > probe_n {
+                                fs_write_chunk(tfd, mem[probe_n..mem.len]) else |_| {
+                                    stop = true
+                                    why = 4
+                                    err_code = bore.host_code()
+                                }
+                            }
+                            if !stop {
+                                (mut mem).reset()
+                            }
+                        }
+                    }
+                }
+                if mem_only {
+                    in hold {
+                        var i = 0
+                        while i < chunk.len {
+                            (mut mem).push(chunk[i])
+                            i += 1
+                        }
+                    }
+                    total += chunk.len
+                } else if !stop {
+                    fs_write_chunk(tfd, chunk) else |_| {
+                        stop = true
+                        why = 4
+                        err_code = bore.host_code()
+                    }
+                    total += chunk.len
                 }
             }
         }
     }
-    bore.close_input(src)
-    if why == 1 {
-        cannot_read("tac", path, bore.io_error())
+    if why != 0 {
+        if spilling {
+            fs_close(tfd) else |_| {}
+        }
+        if why == 1 {
+            cannot_read("tac", path, bore.reason_of(err_code))
+        } else if why == 4 {
+            bore.warn("tac", "write error: {bore.reason_of(err_code)}")
+        }
         return 1
     }
-    reverse(mut sink, out, buf, held, o, pat) else |_| {
+    if spilling {
+        let code = reverse_fd(mut ob, out, tfd, 0, total, o, pat)
+        let rcode = if code == 1 then bore.host_code() else 0
+        fs_close(tfd) else |_| {}
+        if code == 1 {
+            cannot_read("tac", path, bore.reason_of(rcode))
+        }
+        return code
+    }
+    reverse_mem(mut ob, out, mem, mem.len, o, pat) else |_| {
         return 2
     }
     0
 }
 
-/// GNU's wording when `tac` cannot open an operand. Measured: it is
-/// `failed to open 'NAME' for reading`, where `head` and `tail` say
-/// `cannot open`, and the name is quoted even when it need not be.
+/// GNU's wording when `tac` cannot open an operand.
 fn cannot_open(prog: str, name: str, why: str) {
     eprint("{prog}: failed to open {bore.quote_always(name)} for reading: {why}")
 }
@@ -293,13 +564,537 @@ fn cannot_read(prog: str, name: str, why: str) {
     eprint("{prog}: {bore.quote_name(name)}: read error: {why}")
 }
 
-/// Write `buf`'s records in reverse.
-///
-/// The separators are found BACKWARDS, and each one is bounded by the
-/// start of the one found before it — see the header, and the
-/// `[0-9][0-9]*` measurement that decides it.
-fn reverse(
-    mut sink: bore.Sink,
+// ------------------------------------------------------ SIMD-assisted scanning
+
+/// Collect all start offsets `s` in `[lo, max_start_excl)` with
+/// `s + sep.len <= bound` where `buf[s..s+sep.len] == sep`, in ascending
+/// order, using native `bytes_find`.
+fn collect_lit_hits_range(
+    mut hits: List[int],
+    buf: List[byte],
+    sep: List[byte],
+    lo: int,
+    bound: int,
+    max_start_excl: int,
+) {
+    (mut hits).reset()
+    let slen = sep.len
+    if slen == 0 || bound < slen || bound > buf.len {
+        return
+    }
+    var lim = bound - slen + 1
+    if max_start_excl < lim {
+        lim = max_start_excl
+    }
+    if lim <= lo {
+        return
+    }
+    let first = sep[0]
+    var pos = lo
+    if slen == 1 {
+        while pos < lim {
+            let found = bytes_find(buf, first, pos) else |_| {
+                break
+            }
+            if found >= lim {
+                break
+            }
+            (mut hits).push(found)
+            pos = found + 1
+        }
+        return
+    }
+    while pos < lim {
+        let found = bytes_find(buf, first, pos) else |_| {
+            break
+        }
+        if found >= lim {
+            break
+        }
+        var j = 1
+        var ok = true
+        while j < slen {
+            if buf[found + j] != sep[j] {
+                ok = false
+                break
+            }
+            j += 1
+        }
+        if ok {
+            (mut hits).push(found)
+        }
+        pos = found + 1
+    }
+}
+
+/// Collect all start offsets `s` in `[0, max_start_excl)` with `s + sep.len <= bound`
+/// where `buf[s..s+sep.len] == sep`, in ascending order, using native `bytes_find`.
+fn collect_lit_hits(
+    mut hits: List[int],
+    buf: List[byte],
+    sep: List[byte],
+    bound: int,
+    max_start_excl: int,
+) {
+    collect_lit_hits_range(mut hits, buf, sep, 0, bound, max_start_excl)
+}
+
+/// Stream file range `[from, to)` from `fd` through `ob` in 64 KiB positional reads.
+/// Returns 0 on success, 1 on read error, 2 on write error.
+fn emit_fd_range(mut ob: OutBuf, out: bore.Out, fd: int, from: int, to: int) -> int {
+    var at = from
+    while at < to {
+        var want = to - at
+        if want > block_size() {
+            want = block_size()
+        }
+        var code = 0
+        var got_len = 0
+        region piece {
+            let chunk = fs_read_at(fd, at, want) else |_| {
+                code = 1
+                List[byte]()
+            }
+            if code == 0 {
+                if chunk.len == 0 {
+                    code = 1
+                } else {
+                    got_len = chunk.len
+                    outbuf_write(mut ob, chunk, 0, chunk.len, out) else |_| {
+                        code = 2
+                    }
+                }
+            }
+        }
+        if code != 0 {
+            return code
+        }
+        at += got_len
+    }
+    0
+}
+
+/// Reverse seekable descriptor `fd` over `[start, end)` in bounded memory.
+/// Returns 0 on success, 1 on read error, 2 on write error.
+fn reverse_fd(
+    mut ob: OutBuf,
+    out: bore.Out,
+    fd: int,
+    start: int,
+    end: int,
+    o: Opts,
+    pat: Pattern,
+) -> int {
+    if end <= start {
+        return 0
+    }
+    if !o.regex && o.sep.len == 0 {
+        return emit_fd_range(mut ob, out, fd, start, end)
+    }
+    if o.regex {
+        let lit = literal_regex(pat)
+        if lit.len > 0 {
+            return reverse_fd_lit(mut ob, out, fd, start, end, o.before, lit)
+        }
+        return reverse_fd_regex(mut ob, out, fd, start, end, o.before, pat)
+    }
+    reverse_fd_lit(mut ob, out, fd, start, end, o.before, o.sep.bytes())
+}
+
+fn reverse_fd_lit(
+    mut ob: OutBuf,
+    out: bore.Out,
+    fd: int,
+    start: int,
+    end: int,
+    before: bool,
+    sep: List[byte],
+) -> int {
+    let slen = sep.len
+    var hi = end
+    var record_end = end
+    var bound = end
+    var carry = List[byte]()
+    (mut carry).reserve(block_size())
+    var ci = 0
+    while ci < block_size() {
+        (mut carry).push(0 as byte)
+        ci += 1
+    }
+    var carry_len = 0
+    var carry_valid = true
+    while hi > start {
+        var lo = hi - block_size()
+        if lo < start {
+            lo = start
+        }
+        var read_end = hi + slen - 1
+        if read_end > bound {
+            read_end = bound
+        }
+        let want = read_end - lo
+        var code = 0
+        region pass {
+            let chunk = fs_read_at(fd, lo, want) else |_| {
+                code = 1
+                List[byte]()
+            }
+            if code == 0 && chunk.len != want {
+                code = 1
+            }
+            if code == 0 {
+                let span = hi - lo
+                var hits = List[int]()
+                (mut hits).reserve(2048)
+                collect_lit_hits(mut hits, chunk, sep, chunk.len, span)
+                var search_bound = chunk.len
+                var idx = hits.len
+                while idx > 0 {
+                    idx -= 1
+                    let s_rel = hits[idx]
+                    if s_rel + slen > search_bound {
+                        continue
+                    }
+                    let emit_rel = if before then s_rel else s_rel + slen
+                    let emit_abs = lo + emit_rel
+                    if record_end <= hi {
+                        outbuf_write(mut ob, chunk, emit_rel, record_end - lo, out) else |_| {
+                            code = 2
+                        }
+                    } else if emit_abs < hi {
+                        outbuf_write(mut ob, chunk, emit_rel, span, out) else |_| {
+                            code = 2
+                        }
+                        if code == 0 {
+                            let tail_n = record_end - hi
+                            if carry_valid && tail_n <= carry_len {
+                                outbuf_write(mut ob, carry, 0, tail_n, out) else |_| {
+                                    code = 2
+                                }
+                            } else {
+                                code = emit_fd_range(mut ob, out, fd, hi, record_end)
+                            }
+                        }
+                    } else if emit_abs < record_end {
+                        let skip = emit_abs - hi
+                        let tail_n = record_end - hi
+                        if carry_valid && skip <= tail_n && tail_n <= carry_len {
+                            outbuf_write(mut ob, carry, skip, tail_n, out) else |_| {
+                                code = 2
+                            }
+                        } else {
+                            code = emit_fd_range(mut ob, out, fd, emit_abs, record_end)
+                        }
+                    }
+                    if code != 0 {
+                        break
+                    }
+                    record_end = emit_abs
+                    bound = lo + s_rel
+                    search_bound = s_rel
+                }
+                if code == 0 {
+                    if record_end <= hi {
+                        let need = record_end - lo
+                        if carry.len == block_size() &&
+                            need >= 0 &&
+                            need <= block_size() &&
+                            need <= chunk.len {
+                            copy_span(mut carry, 0, chunk, 0, need)
+                            carry_len = need
+                            carry_valid = true
+                        } else {
+                            carry_len = 0
+                            carry_valid = false
+                        }
+                    } else {
+                        carry_len = 0
+                        carry_valid = false
+                    }
+                }
+            }
+        }
+        if code != 0 {
+            return code
+        }
+        hi = lo
+    }
+    if record_end > start {
+        let tail_n = record_end - start
+        if carry_valid && tail_n <= carry_len {
+            outbuf_write(mut ob, carry, 0, tail_n, out) else |_| {
+                return 2
+            }
+        } else {
+            return emit_fd_range(mut ob, out, fd, start, record_end)
+        }
+    }
+    0
+}
+
+/// Read seekable `[from, to)` once into a pre-reserved `List[byte]` and
+/// finish regex reversal over `[from, to)` plus any trailing separator
+/// bytes `[to, record_end)` on `fd`. Used for anchored patterns and when
+/// an unmatched span exceeds one 64 KiB block so memory stays linear (1x)
+/// instead of growing quadratically across blocks.
+fn reverse_fd_regex_whole(
+    mut ob: OutBuf,
+    out: bore.Out,
+    fd: int,
+    start: int,
+    bound: int,
+    record_end_in: int,
+    before: bool,
+    pat: Pattern,
+) -> int {
+    let total = bound - start
+    if total <= 0 {
+        if record_end_in > start {
+            return emit_fd_range(mut ob, out, fd, start, record_end_in)
+        }
+        return 0
+    }
+    var full = List[byte]()
+    (mut full).reserve(total)
+    var at = start
+    while at < bound {
+        var want = bound - at
+        if want > block_size() {
+            want = block_size()
+        }
+        var err = false
+        region piece {
+            let c = fs_read_at(fd, at, want) else |_| {
+                err = true
+                List[byte]()
+            }
+            if !err && c.len == 0 {
+                err = true
+            }
+            if !err {
+                var i = 0
+                while i < c.len {
+                    (mut full).push(c[i])
+                    i += 1
+                }
+                at += c.len
+            }
+        }
+        if err {
+            return 1
+        }
+    }
+    var rec_end = record_end_in
+    var cur_bound = total
+    var searching = true
+    while searching {
+        let hit = find_back_regex(full, cur_bound, pat)
+        if hit.start < 0 {
+            searching = false
+        } else {
+            let emit_rel = if before then hit.start else hit.stop
+            if rec_end <= bound {
+                outbuf_write(mut ob, full, emit_rel, rec_end - start, out) else |_| {
+                    return 2
+                }
+            } else {
+                outbuf_write(mut ob, full, emit_rel, total, out) else |_| {
+                    return 2
+                }
+                let rc = emit_fd_range(mut ob, out, fd, bound, rec_end)
+                if rc != 0 {
+                    return rc
+                }
+            }
+            rec_end = start + emit_rel
+            cur_bound = hit.start
+        }
+    }
+    if rec_end <= bound {
+        if rec_end > start {
+            outbuf_write(mut ob, full, 0, rec_end - start, out) else |_| {
+                return 2
+            }
+        }
+    } else {
+        outbuf_write(mut ob, full, 0, total, out) else |_| {
+            return 2
+        }
+        return emit_fd_range(mut ob, out, fd, bound, rec_end)
+    }
+    0
+}
+
+/// Chunked backwards regex reversal over seekable `[start, end)`.
+/// Uses a single fixed 64 KiB tail buffer while matches occur within one
+/// block (constant memory for typical inputs); if an unmatched span exceeds
+/// 64 KiB or the pattern is anchored, switches once to `reverse_fd_regex_whole`
+/// so memory stays 1x the remaining range without retaining prior versions.
+fn reverse_fd_regex(
+    mut ob: OutBuf,
+    out: bore.Out,
+    fd: int,
+    start: int,
+    end: int,
+    before: bool,
+    pat: Pattern,
+) -> int {
+    if pat.anchored {
+        return reverse_fd_regex_whole(mut ob, out, fd, start, end, end, before, pat)
+    }
+    var hi = end
+    var record_end = end
+    var bound = end
+    var tail = List[byte]()
+    (mut tail).reserve(block_size())
+    var ti = 0
+    while ti < block_size() {
+        (mut tail).push(0 as byte)
+        ti += 1
+    }
+    var tail_len = 0
+    var fallback = false
+    while hi > start && !fallback {
+        var lo = hi - block_size()
+        if lo < start {
+            lo = start
+        }
+        let span = hi - lo
+        var code = 0
+        region pass {
+            let chunk = fs_read_at(fd, lo, span) else |_| {
+                code = 1
+                List[byte]()
+            }
+            if code == 0 && chunk.len != span {
+                code = 1
+            }
+            if code == 0 {
+                // Build window `[lo, bound)` = `chunk` + `tail[0..tail_len]`.
+                var win = List[byte]()
+                (mut win).reserve(span + tail_len)
+                var i = 0
+                while i < span {
+                    (mut win).push(chunk[i])
+                    i += 1
+                }
+                i = 0
+                while i < tail_len {
+                    (mut win).push(tail[i])
+                    i += 1
+                }
+                var wbound = win.len
+                var s = span - 1
+                while s >= 0 {
+                    let e = match_at(pat, win, s, wbound)
+                    if e >= 0 {
+                        let emit_rel = if before then s else e
+                        let emit_abs = lo + emit_rel
+                        if record_end <= lo + win.len {
+                            outbuf_write(mut ob, win, emit_rel, record_end - lo, out) else |_| {
+                                code = 2
+                            }
+                        } else if emit_rel < win.len {
+                            outbuf_write(mut ob, win, emit_rel, win.len, out) else |_| {
+                                code = 2
+                            }
+                            if code == 0 {
+                                code = emit_fd_range(mut ob, out, fd, lo + win.len, record_end)
+                            }
+                        } else {
+                            code = emit_fd_range(mut ob, out, fd, emit_abs, record_end)
+                        }
+                        if code != 0 {
+                            break
+                        }
+                        record_end = emit_abs
+                        bound = lo + s
+                        wbound = s
+                        s -= 1
+                    } else {
+                        s -= 1
+                    }
+                }
+                if code == 0 {
+                    if wbound <= block_size() {
+                        copy_span(mut tail, 0, win, 0, wbound)
+                        tail_len = wbound
+                    } else {
+                        fallback = true
+                    }
+                }
+            }
+        }
+        if code != 0 {
+            return code
+        }
+        if !fallback {
+            hi = lo
+        }
+    }
+    if fallback {
+        return reverse_fd_regex_whole(mut ob, out, fd, start, bound, record_end, before, pat)
+    }
+    if record_end > start {
+        if record_end - start <= tail_len {
+            outbuf_write(mut ob, tail, 0, record_end - start, out) else |_| {
+                return 2
+            }
+        } else {
+            return emit_fd_range(mut ob, out, fd, start, record_end)
+        }
+    }
+    0
+}
+
+/// Reverse literal-separated records in `buf[0..len)` one 64 KiB window at a
+/// time from the end so peak scratch memory stays bounded even on huge
+/// fallback-in-memory streams full of separators.
+fn reverse_mem_lit(
+    mut ob: OutBuf,
+    out: bore.Out,
+    buf: List[byte],
+    len: int,
+    before: bool,
+    sep: List[byte],
+) -> () ! {io} {
+    let slen = sep.len
+    var hits = List[int]()
+    (mut hits).reserve(2048)
+    var region_end = len
+    var bound = len
+    var hi = len
+    while hi > 0 {
+        var lo = hi - block_size()
+        if lo < 0 {
+            lo = 0
+        }
+        collect_lit_hits_range(mut hits, buf, sep, lo, bound, hi)
+        var idx = hits.len
+        while idx > 0 {
+            idx -= 1
+            let s = hits[idx]
+            if s + slen > bound {
+                continue
+            }
+            if before {
+                outbuf_write(mut ob, buf, s, region_end, out)?
+                region_end = s
+            } else {
+                outbuf_write(mut ob, buf, s + slen, region_end, out)?
+                region_end = s + slen
+            }
+            bound = s
+        }
+        hi = lo
+    }
+    outbuf_write(mut ob, buf, 0, region_end, out)?
+}
+
+/// Write `buf`'s records in reverse (small non-seekable inputs <= 256 KiB, or
+/// larger streams when no temporary directory is usable at the start).
+fn reverse_mem(
+    mut ob: OutBuf,
     out: bore.Out,
     buf: List[byte],
     len: int,
@@ -309,32 +1104,38 @@ fn reverse(
     if len == 0 {
         return
     }
-    // An empty separator names no split at all, so the whole input is
-    // one record. Measured: `tac -s ''` is the identity.
-    if o.sep.len == 0 {
-        put_range(mut sink, buf, 0, len, out)?
+    if !o.regex && o.sep.len == 0 {
+        outbuf_write(mut ob, buf, 0, len, out)?
         return
     }
-    let sep = o.sep.bytes()
+    if !o.regex {
+        reverse_mem_lit(mut ob, out, buf, len, o.before, o.sep.bytes())?
+        return
+    }
+    let lit = literal_regex(pat)
+    if lit.len > 0 {
+        reverse_mem_lit(mut ob, out, buf, len, o.before, lit)?
+        return
+    }
     var region_end = len
     var bound = len
     var searching = true
     while searching {
-        let at = find_back(buf, bound, o, pat, sep)
+        let at = find_back_regex(buf, bound, pat)
         if at.start < 0 {
             searching = false
         } else {
             if o.before {
-                put_range(mut sink, buf, at.start, region_end, out)?
+                outbuf_write(mut ob, buf, at.start, region_end, out)?
                 region_end = at.start
             } else {
-                put_range(mut sink, buf, at.stop, region_end, out)?
+                outbuf_write(mut ob, buf, at.stop, region_end, out)?
                 region_end = at.stop
             }
             bound = at.start
         }
     }
-    put_range(mut sink, buf, 0, region_end, out)?
+    outbuf_write(mut ob, buf, 0, region_end, out)?
 }
 
 /// Where a separator was found: `start` is -1 when there is none.
@@ -343,68 +1144,25 @@ struct Found {
     stop: int,
 }
 
-/// The LAST separator that starts before `bound` and ends at or before
-/// it.
-///
-/// The `bound` is the whole of GNU's discipline: a separator may not run
-/// past the start of the one already found, which is why `[0-9][0-9]*`
-/// splits `22` into two separators rather than taking it whole.
-fn find_back(buf: List[byte], bound: int, o: Opts, pat: Pattern, sep: List[byte]) -> Found {
-    if o.regex {
-        if pat.anchored {
-            if bound > 0 {
-                let e = match_at(pat, buf, 0, bound)
-                if e >= 0 {
-                    return Found { start: 0, stop: e }
-                }
-            }
-            return Found { start: -1, stop: -1 }
-        }
-        var s = bound - 1
-        while s >= 0 {
-            let e = match_at(pat, buf, s, bound)
+fn find_back_regex(buf: List[byte], bound: int, pat: Pattern) -> Found {
+    if pat.anchored {
+        if bound > 0 {
+            let e = match_at(pat, buf, 0, bound)
             if e >= 0 {
-                return Found { start: s, stop: e }
+                return Found { start: 0, stop: e }
             }
-            s -= 1
         }
         return Found { start: -1, stop: -1 }
     }
-    // `sep` is materialized ONCE by the caller: `o.sep.bytes()` here
-    // would build a fresh list per record, and per-record allocations
-    // in the ambient region are what the 29 GB above was made of.
-    var s = bound - sep.len
+    var s = bound - 1
     while s >= 0 {
-        var j = 0
-        var hit = true
-        while j < sep.len {
-            if buf[s + j] != sep[j] {
-                hit = false
-                j = sep.len
-            } else {
-                j += 1
-            }
-        }
-        if hit {
-            return Found { start: s, stop: s + sep.len }
+        let e = match_at(pat, buf, s, bound)
+        if e >= 0 {
+            return Found { start: s, stop: e }
         }
         s -= 1
     }
     Found { start: -1, stop: -1 }
-}
-
-/// Write `buf[from..to]` through the sink.
-///
-/// A `bore.Sink` rather than `bore.put_byte`: the shared writer's flush
-/// allocates a fresh buffer every 64 KiB and abandons the old one, which
-/// costs this program 2.8x its output on top of the input it already
-/// holds. `bore/sink.lu`'s header has the measurement.
-fn put_range(mut sink: bore.Sink, buf: List[byte], from: int, to: int, out: bore.Out) -> () ! {io} {
-    var i = from
-    while i < to {
-        bore.sink_push(mut sink, buf[i], out)?
-        i += 1
-    }
 }
 
 // ------------------------------------------------------------ the subset
@@ -423,9 +1181,6 @@ fn compile(spec: str) -> Pattern {
         var a = Atom { kind: 0, byte: 0 as byte, set: List[bool](), quant: 0 }
         let c = bs[i] as int
         if c == 92 {
-            // A backslash makes the next character literal. GNU gives
-            // `\(`, `\|` and `\{` meanings this subset does not have,
-            // and the header says which.
             if i + 1 >= bs.len {
                 return Pattern {
                     atoms: atoms,
@@ -475,7 +1230,7 @@ struct Bracket {
     err: str,
 }
 
-/// One `[…]`, with `^` negation, ranges and the `[:class:]` names.
+/// One `[…]`, with `^` negation and ranges.
 fn bracket(bs: List[byte], at: int) -> Bracket {
     var set = List[bool]()
     var k = 0
@@ -530,17 +1285,6 @@ fn match_at(pat: Pattern, buf: List[byte], from: int, limit: int) -> int {
     step(pat, 0, buf, from, limit)
 }
 
-/// Match atom `ai` onwards at `si`. Greedy, with backtracking, which is
-/// what makes `ab*c` take all the `b`s and give them back when it must.
-/// **Nothing here copies an `Atom`, and that is a MEASUREMENT.** The
-/// first draft opened with `let a = copy pat.atoms[ai]`, which is the
-/// obvious spelling and copies the atom's 256-entry bracket table on
-/// every call. `step` runs once per input byte per candidate start, and
-/// those copies land in the ambient region, which frees nothing until
-/// the frame ends: `tac -r -s '[aeiou][aeiou]*'` over 256 MiB peaked at
-/// **29 GB of resident memory** and the bench run was killed at exit
-/// 137. Reading the fields through the place instead — `pat.atoms[ai].
-/// quant` — allocates nothing and the same run peaks in megabytes.
 fn step(pat: Pattern, ai: int, buf: List[byte], si: int, limit: int) -> int {
     if ai >= pat.atoms.len {
         return si
@@ -577,8 +1321,6 @@ fn step(pat: Pattern, ai: int, buf: List[byte], si: int, limit: int) -> int {
     -1
 }
 
-/// Whether atom `ai` accepts the byte. Reads through the place; see
-/// `step`'s note on why it does not take the atom by value.
 fn accepts(pat: Pattern, ai: int, b: byte) -> bool {
     if pat.atoms[ai].kind == 1 {
         return true
