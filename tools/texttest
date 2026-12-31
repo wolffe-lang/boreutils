@@ -1600,6 +1600,35 @@ class PasteUnreadableInputTests(unittest.TestCase):
                 self.assertEqual((p.returncode, p.stdout, p.stderr), (0, b'', b''))
 
 
+class UniqCarriedGroupTests(unittest.TestCase):
+    """A run of one short line that outlasts a read stays on the batch path."""
+
+    def test_uniq_one_long_run_work(self):
+        import re
+        import shutil
+        override = os.environ.get('BORE_BIN_DIR')
+        tier = os.environ.get('BORE_TEXT_TIER', 'release')
+        exe = str(Path(override) / 'uniq') if override else str(ROOT / 'target' / tier / 'uniq')
+        env_c = dict(os.environ, LC_ALL='C')
+        with tempfile.TemporaryDirectory(prefix='bore-uniq-run.') as td:
+            path = Path(td) / 'run'
+            path.write_bytes(b'a\n' * (1 << 19))
+            for args, want in (([], b'a\n'), (['-c'], b' 524288 a\n'), (['-d'], b'a\n'),
+                               (['-u'], b''), (['-i'], b'a\n')):
+                with self.subTest(args=args):
+                    p = subprocess.run([exe, *args, str(path)], capture_output=True, env=env_c, timeout=15)
+                    self.assertEqual((p.returncode, p.stdout, p.stderr), (0, want, b''))
+            if os.uname().sysname != 'Linux' or not shutil.which('valgrind'):
+                self.skipTest('callgrind instruction count requires Linux valgrind')
+            p = subprocess.run(
+                ['valgrind', '--tool=callgrind', f'--callgrind-out-file={td}/cg', exe, '-c', str(path)],
+                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, env=env_c, timeout=120,
+            )
+            self.assertEqual(p.returncode, 0, p.stderr)
+            ir = int(re.search(rb'Collected : (\d+)', p.stderr).group(1))
+            self.assertLessEqual(ir, 50_000_000, f'uniq -c on one 1 MiB run: Ir={ir} > 50000000')
+
+
 # The existing CI entrypoint discovers the new utility witnesses as tests;
 # neither CI configuration nor differential-harness semantics change.
 _splitters = runpy.run_path(str(ROOT / 'tools/splittertest'))
