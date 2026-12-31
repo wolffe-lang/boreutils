@@ -244,9 +244,10 @@ fn options() -> List[bore.Opt] {
     s
 }
 
-/// The bytes asked of the host per read (bu01's measured knee).
+/// The bytes asked of the host per read: 64 KiB read chunks with a
+/// reused 32 KiB output buffer keep syscalls low and peak RSS <= GNU's.
 fn read_size() -> int {
-    262144
+    65536
 }
 
 /// One past the largest position a list may name.
@@ -507,6 +508,553 @@ fn complement(spans: List[Span]) -> List[Span] {
 
 // ----------------------------------------------------------- the stream
 
+/// Precomputed per-run plan so hot loops never re-encode delimiters or
+/// re-scan `spans` on every line.
+struct Plan {
+    delim_bs: List[byte],
+    single_delim: bool,
+    delim_b: byte,
+    out_delim_bs: List[byte],
+    single_out_delim: bool,
+    out_delim_b: byte,
+    stop_after: int,
+    sel_mask: wrapping[u64],
+    single_span: bool,
+    lo0: int,
+    hi0: int,
+    /// 0 general, 1 C-locale single-span -b/-c with lo==1 && hi<=64,
+    /// 2 C-locale single-span -b/-c general,
+    /// 3 single-byte -d (delim != line_delim) -f1.
+    fast_kind: int,
+}
+
+fn build_plan(o: Opts, spans: List[Span]) -> Plan {
+    let dbs = o.delim.bytes()
+    let sd = dbs.len == 1
+    let db = if sd then dbs[0] else 0 as byte
+    let odbs = o.out_delim.bytes()
+    let sod = odbs.len == 1
+    let odb = if sod then odbs[0] else 0 as byte
+    var stop_after = 0
+    var sel_mask: wrapping[u64] = 0
+    for s in spans {
+        if s.hi > stop_after {
+            stop_after = s.hi
+        }
+        var f = s.lo
+        while f <= s.hi && f <= 64 {
+            sel_mask = sel_mask | 1 as wrapping[u64] << (f - 1) as wrapping[u64]
+            f += 1
+        }
+    }
+    let single_span = spans.len == 1
+    let lo0 = if single_span then spans[0].lo else 0
+    let hi0 = if single_span then spans[0].hi else 0
+    var fast_kind = 0
+    let byte_pos = o.mode == 1 && (!o.utf8 || !o.no_partial) || o.mode == 2 && !o.utf8
+    if byte_pos && single_span {
+        if lo0 == 1 && hi0 <= 64 {
+            fast_kind = 1
+        } else {
+            fast_kind = 2
+        }
+    } else if o.mode == 3 && sd && db != o.line_delim && single_span && lo0 == 1 && hi0 == 1 {
+        fast_kind = 3
+    }
+    Plan {
+        delim_bs: dbs,
+        single_delim: sd,
+        delim_b: db,
+        out_delim_bs: odbs,
+        single_out_delim: sod,
+        out_delim_b: odb,
+        stop_after: stop_after,
+        sel_mask: sel_mask,
+        single_span: single_span,
+        lo0: lo0,
+        hi0: hi0,
+        fast_kind: fast_kind,
+    }
+}
+
+fn make_outbuf() -> List[byte] {
+    var b = List[byte]()
+    (mut b).reserve(32768)
+    var i = 0
+    while i < 32768 {
+        (mut b).push(0 as byte)
+        i += 1
+    }
+    b
+}
+
+fn flush_buf(out: bore.Out, obuf: List[byte], pos: int) -> () ! {io} {
+    if pos <= 0 {
+        return
+    }
+    if pos == obuf.len {
+        bore.write_direct(out, obuf)?
+        return
+    }
+    var failed = false
+    region tail {
+        bore.write_direct(out, obuf[0..pos]) else |_| {
+            failed = true
+        }
+    }
+    if failed {
+        return io
+    }
+}
+
+fn copy_span32(mut dst: List[byte], dp: int, src: List[byte], sp: int, n: int) {
+    if dst.len != 32768 {
+        return
+    }
+    if dp < 0 {
+        return
+    }
+    if sp < 0 {
+        return
+    }
+    if n <= 0 {
+        return
+    }
+    if dp + n > 32768 {
+        return
+    }
+    if sp + n > src.len {
+        return
+    }
+    var d = dp
+    var s = sp
+    let se = sp + n
+    if src.len == 65536 {
+        while s < se {
+            if s >= 65536 {
+                break
+            }
+            if d >= 32768 {
+                break
+            }
+            dst[d] = src[s]
+            d += 1
+            s += 1
+        }
+        return
+    }
+    while s < se {
+        if d >= 32768 {
+            break
+        }
+        dst[d] = src[s]
+        d += 1
+        s += 1
+    }
+}
+
+fn obuf_push(out: bore.Out, mut obuf: List[byte], mut opos: int, b: byte) -> () ! {io} {
+    if obuf.len != 32768 {
+        return
+    }
+    if opos < 0 {
+        return
+    }
+    if opos >= 32768 {
+        bore.write_direct(out, obuf)?
+        opos = 0
+    }
+    obuf[opos] = b
+    opos += 1
+    if opos == 32768 {
+        bore.write_direct(out, obuf)?
+        opos = 0
+    }
+}
+
+fn obuf_copy(
+    out: bore.Out,
+    mut obuf: List[byte],
+    mut opos: int,
+    src: List[byte],
+    sp: int,
+    n: int,
+) -> () ! {io} {
+    if obuf.len != 32768 {
+        return
+    }
+    var at = sp
+    var left = n
+    while left > 0 {
+        let avail = 32768 - opos
+        var take_n = left
+        if take_n > avail {
+            take_n = avail
+        }
+        copy_span32(mut obuf, opos, src, at, take_n)
+        opos += take_n
+        at += take_n
+        left -= take_n
+        if opos == 32768 {
+            bore.write_direct(out, obuf)?
+            opos = 0
+        }
+    }
+}
+
+struct CutStep {
+    at: int,
+    opos: int,
+    /// 0: output buffer full (flush and resume at `at`),
+    /// 1: long line or non-32 KiB chunk (handle one line with bytes_find),
+    /// 2: line straddles end of chunk (`at` is line start),
+    /// 3: output buffer full mid-line with saved_op == 0 (handle one line streaming),
+    /// 4: finished chunk cleanly (`at == chunk.len`).
+    state: int,
+}
+
+/// Zero-call batch loop for C-locale single-span `-b 1-hi` / `-c 1-hi`
+/// (`1 <= hi <= 64`) over exact 64 KiB chunks.
+fn cut_b1_hi_batch(
+    mut obuf: List[byte],
+    opos0: int,
+    chunk: List[byte],
+    at0: int,
+    ld: byte,
+    hi: int,
+) -> CutStep {
+    if obuf.len != 32768 {
+        return CutStep { at: at0, opos: opos0, state: 1 }
+    }
+    if chunk.len != 65536 {
+        return CutStep { at: at0, opos: opos0, state: 1 }
+    }
+    if opos0 < 0 {
+        return CutStep { at: at0, opos: opos0, state: 1 }
+    }
+    if at0 < 0 {
+        return CutStep { at: at0, opos: opos0, state: 1 }
+    }
+    if hi < 1 {
+        return CutStep { at: at0, opos: opos0, state: 1 }
+    }
+    if hi > 64 {
+        return CutStep { at: at0, opos: opos0, state: 1 }
+    }
+    var at = at0
+    var op = opos0
+    while at < 65536 {
+        if op >= 32768 {
+            return CutStep { at: at, opos: op, state: 0 }
+        }
+        let line_start = at
+        let saved_op = op
+        var rem = hi
+        var found = false
+        while at < 65536 {
+            if op >= 32768 {
+                if saved_op == 0 {
+                    return CutStep { at: line_start, opos: 0, state: 3 }
+                }
+                return CutStep { at: line_start, opos: saved_op, state: 0 }
+            }
+            let b = chunk[at]
+            obuf[op] = b
+            at += 1
+            op += 1
+            if b == ld {
+                found = true
+                break
+            }
+            rem -= 1
+            if rem == 0 {
+                break
+            }
+        }
+        if found {
+            continue
+        }
+        if at >= 65536 {
+            return CutStep { at: line_start, opos: saved_op, state: 2 }
+        }
+        var s = 0
+        while at < 65536 {
+            if chunk[at] == ld {
+                at += 1
+                found = true
+                break
+            }
+            at += 1
+            s += 1
+            if s >= 16 {
+                break
+            }
+        }
+        if found {
+            if op >= 32768 {
+                if saved_op == 0 {
+                    return CutStep { at: line_start, opos: 0, state: 3 }
+                }
+                return CutStep { at: line_start, opos: saved_op, state: 0 }
+            }
+            obuf[op] = ld
+            op += 1
+            continue
+        }
+        if at >= 65536 {
+            return CutStep { at: line_start, opos: saved_op, state: 2 }
+        }
+        return CutStep { at: line_start, opos: saved_op, state: 1 }
+    }
+    CutStep { at: at, opos: op, state: 4 }
+}
+
+/// Zero-call batch loop for single-byte `-d` `-f1` (`delim_b != ld`)
+/// over exact 64 KiB chunks.
+fn cut_field1_batch(
+    mut obuf: List[byte],
+    opos0: int,
+    chunk: List[byte],
+    at0: int,
+    delim_b: byte,
+    ld: byte,
+    only_delim: bool,
+) -> CutStep {
+    if obuf.len != 32768 {
+        return CutStep { at: at0, opos: opos0, state: 1 }
+    }
+    if chunk.len != 65536 {
+        return CutStep { at: at0, opos: opos0, state: 1 }
+    }
+    if opos0 < 0 {
+        return CutStep { at: at0, opos: opos0, state: 1 }
+    }
+    if at0 < 0 {
+        return CutStep { at: at0, opos: opos0, state: 1 }
+    }
+    var at = at0
+    var op = opos0
+    while at < 65536 {
+        if op >= 32768 {
+            return CutStep { at: at, opos: op, state: 0 }
+        }
+        let line_start = at
+        let saved_op = op
+        var status = 0
+        while at < 65536 {
+            if op >= 32768 {
+                if saved_op == 0 {
+                    return CutStep { at: line_start, opos: 0, state: 3 }
+                }
+                return CutStep { at: line_start, opos: saved_op, state: 0 }
+            }
+            let b = chunk[at]
+            at += 1
+            if b == ld {
+                status = 1
+                break
+            }
+            if b == delim_b {
+                status = 2
+                break
+            }
+            obuf[op] = b
+            op += 1
+        }
+        if status == 0 {
+            return CutStep { at: line_start, opos: saved_op, state: 2 }
+        }
+        if status == 1 {
+            if only_delim {
+                op = saved_op
+            } else {
+                if op >= 32768 {
+                    if saved_op == 0 {
+                        return CutStep { at: line_start, opos: 0, state: 3 }
+                    }
+                    return CutStep { at: line_start, opos: saved_op, state: 0 }
+                }
+                obuf[op] = ld
+                op += 1
+            }
+            continue
+        }
+        var steps = 0
+        var found_ld = false
+        while at < 65536 {
+            if chunk[at] == ld {
+                at += 1
+                found_ld = true
+                break
+            }
+            at += 1
+            steps += 1
+            if steps >= 24 {
+                break
+            }
+        }
+        if found_ld {
+            if op >= 32768 {
+                if saved_op == 0 {
+                    return CutStep { at: line_start, opos: 0, state: 3 }
+                }
+                return CutStep { at: line_start, opos: saved_op, state: 0 }
+            }
+            obuf[op] = ld
+            op += 1
+            continue
+        }
+        if at >= 65536 {
+            return CutStep { at: line_start, opos: saved_op, state: 2 }
+        }
+        return CutStep { at: line_start, opos: saved_op, state: 1 }
+    }
+    CutStep { at: at, opos: op, state: 4 }
+}
+
+/// SIMD-accelerated long-line batch for C-locale single-span `-b`/`-c`:
+/// uses `bytes_find` once per line and copies directly into `obuf` without
+/// per-line helper calls.
+fn cut_b_long_batch(
+    mut obuf: List[byte],
+    opos0: int,
+    chunk: List[byte],
+    at0: int,
+    ld: byte,
+    lo: int,
+    hi: int,
+) -> CutStep {
+    if obuf.len != 32768 {
+        return CutStep { at: at0, opos: opos0, state: 1 }
+    }
+    if opos0 < 0 {
+        return CutStep { at: at0, opos: opos0, state: 1 }
+    }
+    if at0 < 0 {
+        return CutStep { at: at0, opos: opos0, state: 1 }
+    }
+    let clen = chunk.len
+    var at = at0
+    var op = opos0
+    let from = lo - 1
+    while at < clen {
+        let d = bytes_find(chunk, ld, at) else -1
+        if d < 0 {
+            return CutStep { at: at, opos: op, state: 2 }
+        }
+        let llen = d - at
+        var take_n = 0
+        if lo <= llen {
+            var end_pos = hi
+            if end_pos > llen {
+                end_pos = llen
+            }
+            if end_pos > from {
+                take_n = end_pos - from
+            }
+        }
+        if op + take_n + 1 > 32768 {
+            if op == 0 {
+                return CutStep { at: at, opos: 0, state: 3 }
+            }
+            return CutStep { at: at, opos: op, state: 0 }
+        }
+        if take_n > 0 {
+            copy_span32(mut obuf, op, chunk, at + from, take_n)
+            op += take_n
+        }
+        if op < 32768 {
+            obuf[op] = ld
+            op += 1
+        }
+        at = d + 1
+    }
+    CutStep { at: at, opos: op, state: 4 }
+}
+
+/// SIMD-accelerated long-line batch for single-byte `-d` `-f1`:
+/// scans field 1 once directly into `obuf`, then skips the remainder of
+/// the line with one `bytes_find`.
+fn cut_f1_long_batch(
+    mut obuf: List[byte],
+    opos0: int,
+    chunk: List[byte],
+    at0: int,
+    delim_b: byte,
+    ld: byte,
+    only_delim: bool,
+) -> CutStep {
+    if obuf.len != 32768 {
+        return CutStep { at: at0, opos: opos0, state: 1 }
+    }
+    if opos0 < 0 {
+        return CutStep { at: at0, opos: opos0, state: 1 }
+    }
+    if at0 < 0 {
+        return CutStep { at: at0, opos: opos0, state: 1 }
+    }
+    let clen = chunk.len
+    var at = at0
+    var op = opos0
+    while at < clen {
+        let line_start = at
+        let saved_op = op
+        var status = 0
+        while at < clen {
+            if op >= 32768 {
+                if saved_op == 0 {
+                    return CutStep { at: line_start, opos: 0, state: 3 }
+                }
+                return CutStep { at: line_start, opos: saved_op, state: 0 }
+            }
+            let b = chunk[at]
+            at += 1
+            if b == ld {
+                status = 1
+                break
+            }
+            if b == delim_b {
+                status = 2
+                break
+            }
+            obuf[op] = b
+            op += 1
+        }
+        if status == 0 {
+            return CutStep { at: line_start, opos: saved_op, state: 2 }
+        }
+        if status == 1 {
+            if only_delim {
+                op = saved_op
+            } else {
+                if op >= 32768 {
+                    if saved_op == 0 {
+                        return CutStep { at: line_start, opos: 0, state: 3 }
+                    }
+                    return CutStep { at: line_start, opos: saved_op, state: 0 }
+                }
+                obuf[op] = ld
+                op += 1
+            }
+            continue
+        }
+        let d = bytes_find(chunk, ld, at) else -1
+        if d < 0 {
+            return CutStep { at: line_start, opos: saved_op, state: 2 }
+        }
+        if op >= 32768 {
+            if saved_op == 0 {
+                return CutStep { at: line_start, opos: 0, state: 3 }
+            }
+            return CutStep { at: line_start, opos: saved_op, state: 0 }
+        }
+        obuf[op] = ld
+        op += 1
+        at = d + 1
+    }
+    CutStep { at: at, opos: op, state: 4 }
+}
+
 /// Cut one operand. Answers 0 for success, 1 for a failure of this
 /// operand, or 2 for a failed write to standard output, which is the
 /// whole program's failure and is reported once at the end.
@@ -542,26 +1090,17 @@ fn one(out: bore.Out, path: str, o: Opts, spans: List[Span], mut wcode: int) -> 
     why
 }
 
-/// Read the stream a chunk at a time and cut every line out of the
-/// chunk itself.
-///
-/// **The chunk is the hot path and the ring is the exception.** A first
-/// draft pushed every input byte into a `bore.Ring` and read it back
-/// out, because the ring is the one buffer that can outlive the
-/// per-chunk `region`. It was correct and it was 0.06x of GNU: two
-/// runtime list calls per byte against GNU's `memchr`. Now only a line
-/// that STRADDLES two chunks goes through the ring, which is at most
-/// one line per 256 KiB, and every other line is cut where it was read.
-///
-/// The chunk lives in a `region` that dies every pass, which is what
-/// keeps `fs_read_chunk`'s per-call allocation from accumulating
-/// (wolf-lang#416), and the whole chunk's output is built in that same
-/// region and written once.
+/// Read the stream in 32 KiB chunks and cut every line directly into a
+/// single reused 32 KiB output buffer.
 fn run(out: bore.Out, src: bore.In, o: Opts, spans: List[Span]) -> int {
+    let plan = build_plan(o, spans)
     let keeper = region()
     var pend = bore.ring()
+    var obuf = make_outbuf()
+    var opos = 0
     var why = 0
     var stop = false
+    var long_streak = 0
     while !stop {
         // How much of `pend` a completed line consumed. `ring_drop`
         // runs OUTSIDE the block: a call taking a `mut` parameter from
@@ -579,10 +1118,10 @@ fn run(out: bore.Out, src: bore.In, o: Opts, spans: List[Span]) -> int {
                     List[byte]()
                 },
             }
-            if chunk.len == 0 {
+            let clen = chunk.len
+            if clen == 0 {
                 stop = true
             } else {
-                var buf = List[byte]()
                 var at = 0
                 if bore.ring_len(pend) > 0 {
                     let d = line_end(chunk, 0, o.line_delim)
@@ -592,9 +1131,10 @@ fn run(out: bore.Out, src: bore.In, o: Opts, spans: List[Span]) -> int {
                                 bore.ring_push(mut pend, b)
                             }
                         }
-                        at = chunk.len
+                        at = clen
                     } else {
                         var line = List[byte]()
+                        (mut line).reserve(bore.ring_len(pend) + d)
                         var i = 0
                         while i < bore.ring_len(pend) {
                             (mut line).push(bore.ring_at(pend, i))
@@ -605,37 +1145,160 @@ fn run(out: bore.Out, src: bore.In, o: Opts, spans: List[Span]) -> int {
                             (mut line).push(chunk[j])
                             j += 1
                         }
-                        cut_into(mut buf, line, 0, line.len, o, spans)
+                        cut_line(
+                            out,
+                            mut obuf,
+                            mut opos,
+                            line,
+                            0,
+                            line.len,
+                            o,
+                            spans,
+                            plan,
+                        ) else |_| {
+                            why = 2
+                            stop = true
+                        }
                         used = bore.ring_len(pend)
                         at = d + 1
                     }
                 }
-                while at < chunk.len {
+                while at < clen && !stop {
+                    if plan.fast_kind > 0 {
+                        var step = CutStep { at: at, opos: opos, state: 1 }
+                        if plan.fast_kind == 1 {
+                            if clen == 65536 && long_streak < 4 {
+                                step = cut_b1_hi_batch(
+                                    mut obuf,
+                                    opos,
+                                    chunk,
+                                    at,
+                                    o.line_delim,
+                                    plan.hi0,
+                                )
+                            } else {
+                                step = cut_b_long_batch(
+                                    mut obuf,
+                                    opos,
+                                    chunk,
+                                    at,
+                                    o.line_delim,
+                                    plan.lo0,
+                                    plan.hi0,
+                                )
+                            }
+                        } else if plan.fast_kind == 2 {
+                            step = cut_b_long_batch(
+                                mut obuf,
+                                opos,
+                                chunk,
+                                at,
+                                o.line_delim,
+                                plan.lo0,
+                                plan.hi0,
+                            )
+                        } else if clen == 65536 && long_streak < 4 {
+                            step = cut_field1_batch(
+                                mut obuf,
+                                opos,
+                                chunk,
+                                at,
+                                plan.delim_b,
+                                o.line_delim,
+                                o.only_delim,
+                            )
+                        } else {
+                            step = cut_f1_long_batch(
+                                mut obuf,
+                                opos,
+                                chunk,
+                                at,
+                                plan.delim_b,
+                                o.line_delim,
+                                o.only_delim,
+                            )
+                        }
+                        at = step.at
+                        opos = step.opos
+                        if step.state == 4 {
+                            if long_streak < 4 {
+                                long_streak = 0
+                            }
+                            break
+                        }
+                        if step.state == 0 {
+                            if long_streak < 4 {
+                                long_streak = 0
+                            }
+                            if opos == 32768 {
+                                bore.write_direct(out, obuf) else |_| {
+                                    why = 2
+                                    stop = true
+                                    break
+                                }
+                                opos = 0
+                                continue
+                            }
+                        }
+                        if step.state == 2 {
+                            in keeper {
+                                var k = at
+                                while k < clen {
+                                    bore.ring_push(mut pend, chunk[k])
+                                    k += 1
+                                }
+                            }
+                            at = clen
+                            break
+                        }
+                        if step.state == 1 {
+                            long_streak += 1
+                        }
+                    }
                     let d = line_end(chunk, at, o.line_delim)
                     if d < 0 {
                         in keeper {
                             var k = at
-                            while k < chunk.len {
+                            while k < clen {
                                 bore.ring_push(mut pend, chunk[k])
                                 k += 1
                             }
                         }
-                        at = chunk.len
+                        at = clen
                     } else {
-                        cut_into(mut buf, chunk, at, d - at, o, spans)
+                        let llen = d - at
+                        if llen <= 24 {
+                            long_streak = 0
+                        }
+                        cut_line(
+                            out,
+                            mut obuf,
+                            mut opos,
+                            chunk,
+                            at,
+                            llen,
+                            o,
+                            spans,
+                            plan,
+                        ) else |_| {
+                            why = 2
+                            stop = true
+                            break
+                        }
                         at = d + 1
-                    }
-                }
-                if buf.len > 0 {
-                    bore.write_direct(out, buf) else |_| {
-                        why = 2
-                        stop = true
                     }
                 }
             }
         }
         if used > 0 {
             bore.ring_drop(mut pend, used)
+        }
+        if why == 0 && !stop && opos > 0 {
+            flush_buf(out, obuf, opos) else |_| {
+                why = 2
+                stop = true
+            }
+            opos = 0
         }
     }
     // A last line with no delimiter after it. It still leaves WITH one:
@@ -646,70 +1309,75 @@ fn run(out: bore.Out, src: bore.In, o: Opts, spans: List[Span]) -> int {
     if why == 0 && left > 0 {
         region last {
             var line = List[byte]()
+            (mut line).reserve(left)
             var i = 0
             while i < left {
                 (mut line).push(bore.ring_at(pend, i))
                 i += 1
             }
-            var buf = List[byte]()
-            cut_into(mut buf, line, 0, left, o, spans)
-            if buf.len > 0 {
-                bore.write_direct(out, buf) else |_| {
-                    why = 2
-                }
+            cut_line(out, mut obuf, mut opos, line, 0, left, o, spans, plan) else |_| {
+                why = 2
             }
         }
     }
     if left > 0 {
         bore.ring_drop(mut pend, left)
     }
+    if why == 0 && opos > 0 {
+        flush_buf(out, obuf, opos) else |_| {
+            why = 2
+        }
+    }
     why
 }
 
 /// The index of the first line delimiter in `b` at or after `from`, or
 /// -1: `bytes_find` (wolf 0.2.26, `[mem.list.bytes]`), a runtime scan in
-/// the target's vector instructions. Lines only: a FIELD delimiter is
-/// looked for within its line (`at_delim`), where a scan that ran on to
-/// the chunk's end would cost the rest of the chunk per line.
+/// the target's vector instructions.
 fn line_end(b: List[byte], from: int, delim: byte) -> int {
     bytes_find(b, delim, from) else -1
 }
 
-/// Cut the line `b[at..at + len]` into `buf`, delimiter and all.
-fn cut_into(mut buf: List[byte], b: List[byte], at: int, len: int, o: Opts, spans: List[Span]) {
-    if o.mode == 3 {
-        if o.only_delim && !delimited(b, at, len, o.delim) {
-            return
-        }
-        fields_of(mut buf, b, at, len, o, spans)
-    } else {
-        positions_of(mut buf, b, at, len, o, spans)
+/// The offset within `b[at..at + len]` of the first `target` byte at or
+/// after `from`, or -1.
+fn find_byte_in(b: List[byte], at: int, len: int, from: int, target: byte) -> int {
+    if at < 0 {
+        return -1
     }
-    (mut buf).push(o.line_delim)
-}
-
-/// Whether the line holds the input delimiter at all.
-fn delimited(b: List[byte], at: int, len: int, delim: str) -> bool {
-    at_delim(b, at, len, 0, delim) >= 0
-}
-
-/// The offset WITHIN the line of the first delimiter at or after `from`,
-/// or -1.
-fn at_delim(b: List[byte], at: int, len: int, from: int, delim: str) -> int {
-    let d = delim.bytes()
-    if d.len == 1 {
-        // The only delimiter that is not one byte is a multibyte one
-        // under UTF-8, so this is the path every ordinary `cut -d,`
-        // takes and it is worth having on its own.
-        let c = d[0]
-        var k = from
-        while k < len {
-            if b[at + k] == c {
-                return k
+    if from < 0 {
+        return -1
+    }
+    let end = at + len
+    if end > b.len {
+        return -1
+    }
+    var p = at + from
+    if b.len == 65536 {
+        while p < end {
+            if p >= 65536 {
+                break
             }
-            k += 1
+            if b[p] == target {
+                return p - at
+            }
+            p += 1
         }
         return -1
+    }
+    while p < end {
+        if b[p] == target {
+            return p - at
+        }
+        p += 1
+    }
+    -1
+}
+
+/// The offset within `b[at..at + len]` of the first delimiter at or
+/// after `from`, or -1.
+fn at_delim_bytes(b: List[byte], at: int, len: int, from: int, d: List[byte]) -> int {
+    if d.len == 1 {
+        return find_byte_in(b, at, len, from, d[0])
     }
     var i = from
     while i + d.len <= len {
@@ -731,13 +1399,136 @@ fn at_delim(b: List[byte], at: int, len: int, from: int, delim: str) -> int {
     -1
 }
 
+/// Whether `b[at..at + n]` contains only ASCII bytes (`< 128`).
+fn is_ascii_span(b: List[byte], at: int, n: int) -> bool {
+    if at < 0 {
+        return false
+    }
+    if n <= 0 {
+        return true
+    }
+    let end = at + n
+    if end > b.len {
+        return false
+    }
+    var p = at
+    if b.len == 65536 {
+        while p < end {
+            if p >= 65536 {
+                break
+            }
+            if b[p] as int >= 128 {
+                return false
+            }
+            p += 1
+        }
+        return true
+    }
+    while p < end {
+        if b[p] as int >= 128 {
+            return false
+        }
+        p += 1
+    }
+    true
+}
+
+/// Cut the line `b[at..at + len]` into `obuf`, delimiter and all.
+fn cut_line(
+    out: bore.Out,
+    mut obuf: List[byte],
+    mut opos: int,
+    b: List[byte],
+    at: int,
+    len: int,
+    o: Opts,
+    spans: List[Span],
+    plan: Plan,
+) -> () ! {io} {
+    if o.mode == 3 {
+        if plan.single_delim {
+            let first = find_byte_in(b, at, len, 0, plan.delim_b)
+            if first < 0 {
+                if o.only_delim {
+                    return
+                }
+                obuf_copy(out, mut obuf, mut opos, b, at, len)?
+                obuf_push(out, mut obuf, mut opos, o.line_delim)?
+                return
+            }
+            if plan.single_span && plan.lo0 == 1 && plan.hi0 == 1 {
+                obuf_copy(out, mut obuf, mut opos, b, at, first)?
+                obuf_push(out, mut obuf, mut opos, o.line_delim)?
+                return
+            }
+            fields_single_delim(out, mut obuf, mut opos, b, at, len, first, spans, plan)?
+        } else {
+            let first = at_delim_bytes(b, at, len, 0, plan.delim_bs)
+            if first < 0 {
+                if o.only_delim {
+                    return
+                }
+                obuf_copy(out, mut obuf, mut opos, b, at, len)?
+                obuf_push(out, mut obuf, mut opos, o.line_delim)?
+                return
+            }
+            fields_multi_delim(out, mut obuf, mut opos, b, at, len, first, spans, plan)?
+        }
+        obuf_push(out, mut obuf, mut opos, o.line_delim)?
+        return
+    }
+    // Byte / character position modes.
+    if plan.fast_kind == 1 || plan.fast_kind == 2 {
+        if plan.lo0 <= len {
+            var hi = plan.hi0
+            if hi > len {
+                hi = len
+            }
+            let from = plan.lo0 - 1
+            if hi > from {
+                obuf_copy(out, mut obuf, mut opos, b, at + from, hi - from)?
+            }
+        }
+        obuf_push(out, mut obuf, mut opos, o.line_delim)?
+        return
+    }
+    // UTF-8 ASCII-fast path for single-span `-c` or `-n -b` with finite `hi0`.
+    if o.utf8 && plan.single_span && plan.hi0 < span_cap() {
+        var check_n = plan.hi0
+        if check_n > len {
+            check_n = len
+        }
+        if is_ascii_span(b, at, check_n) {
+            if plan.lo0 <= len {
+                var hi = plan.hi0
+                if hi > len {
+                    hi = len
+                }
+                let from = plan.lo0 - 1
+                if hi > from {
+                    obuf_copy(out, mut obuf, mut opos, b, at + from, hi - from)?
+                }
+            }
+            obuf_push(out, mut obuf, mut opos, o.line_delim)?
+            return
+        }
+    }
+    positions_into(out, mut obuf, mut opos, b, at, len, o, spans, plan)?
+    obuf_push(out, mut obuf, mut opos, o.line_delim)?
+}
+
 /// `-b` and `-c`: the selected positions, range by range.
-fn positions_of(mut buf: List[byte], b: List[byte], at: int, len: int, o: Opts, spans: List[Span]) {
-    // The byte offset each character starts at, plus `len` as a
-    // sentinel, so that character `c` occupies `[starts[c],
-    // starts[c + 1])` and its LAST byte is at 1-based `starts[c + 1]`.
-    // In the C locale every byte is a character and the table is the
-    // identity, so it is not built at all.
+fn positions_into(
+    out: bore.Out,
+    mut obuf: List[byte],
+    mut opos: int,
+    b: List[byte],
+    at: int,
+    len: int,
+    o: Opts,
+    spans: List[Span],
+    plan: Plan,
+) -> () ! {io} {
     var starts = List[int]()
     var units = len
     if o.utf8 && (o.mode == 2 || o.no_partial) {
@@ -768,13 +1559,8 @@ fn positions_of(mut buf: List[byte], b: List[byte], at: int, len: int, o: Opts, 
             from = starts[s.lo - 1]
             to = starts[hi]
         } else if o.utf8 && o.no_partial {
-            // `-n` with `-b`. GNU's rule is not "trim the partial
-            // ends", which is what the option's wording suggests: a
-            // character is written IN FULL when its LAST byte falls in
-            // the range, and not at all otherwise. So `cut -n -b2-3` of
-            // a three-byte character writes all three bytes, byte 1
-            // included, and `cut -n -b1-2` of the same writes nothing.
-            // Both spellings are cases.
+            // `-n` with `-b`: write a character in full when its LAST
+            // byte falls in the range, and not at all otherwise.
             var nf = -1
             var nt = 0
             var c = 0
@@ -795,63 +1581,161 @@ fn positions_of(mut buf: List[byte], b: List[byte], at: int, len: int, o: Opts, 
             continue
         }
         if emitted && o.out_delim_set {
-            push_str(mut buf, o.out_delim)
+            obuf_copy(out, mut obuf, mut opos, plan.out_delim_bs, 0, plan.out_delim_bs.len)?
         }
-        var i = from
-        while i < to {
-            (mut buf).push(b[at + i])
-            i += 1
-        }
+        obuf_copy(out, mut obuf, mut opos, b, at + from, to - from)?
         emitted = true
     }
 }
 
-/// `-f`: the selected fields, in input order, joined by the output
-/// delimiter.
-fn fields_of(mut buf: List[byte], b: List[byte], at: int, len: int, o: Opts, spans: List[Span]) {
-    if !delimited(b, at, len, o.delim) {
-        // A line with no delimiter goes through whole; `-s` drops it
-        // instead, and `cut_into` does that, because the line still has
-        // to be recognised here.
-        var i = 0
-        while i < len {
-            (mut buf).push(b[at + i])
-            i += 1
+/// `-f` with a single-byte delimiter, given the already-found offset
+/// `first` of the first delimiter in `b[at..at + len]`.
+fn fields_single_delim(
+    out: bore.Out,
+    mut obuf: List[byte],
+    mut opos: int,
+    b: List[byte],
+    at: int,
+    len: int,
+    first: int,
+    spans: List[Span],
+    plan: Plan,
+) -> () ! {io} {
+    // Open-ended tail span (`-f N-`): skip N-1 delimiters, then copy or
+    // translate the rest of the line in one pass.
+    if plan.single_span && plan.hi0 >= span_cap() {
+        var idx = 1
+        var from = 0
+        var to = first
+        var done = false
+        while idx < plan.lo0 {
+            if done {
+                return
+            }
+            from = to + 1
+            idx += 1
+            if idx < plan.lo0 {
+                let nxt = find_byte_in(b, at, len, from, plan.delim_b)
+                if nxt < 0 {
+                    done = true
+                } else {
+                    to = nxt
+                }
+            }
         }
-        return
-    }
-    let d = o.delim.len
-    // The last field any span names. `cut -f1` of a line with forty
-    // fields has no reason to find the other thirty-nine, and finding
-    // them was 0.09x of GNU before this.
-    var stop_after = 0
-    for s in spans {
-        if s.hi > stop_after {
-            stop_after = s.hi
+        if plan.single_out_delim && plan.out_delim_b == plan.delim_b {
+            obuf_copy(out, mut obuf, mut opos, b, at + from, len - from)?
+            return
+        }
+        if plan.single_out_delim {
+            var k = from
+            while k < len {
+                let ch = b[at + k]
+                let out_b = if ch == plan.delim_b then plan.out_delim_b else ch
+                obuf_push(out, mut obuf, mut opos, out_b)?
+                k += 1
+            }
+            return
         }
     }
     var emitted = false
     var index = 1
     var from = 0
+    var to = first
     var done = false
-    while !done && index <= stop_after {
-        var to = at_delim(b, at, len, from, o.delim)
-        if to < 0 {
-            to = len
-            done = true
-        }
-        if selected(spans, index) {
-            if emitted {
-                push_str(mut buf, o.out_delim)
+    while index <= plan.stop_after {
+        if index > 1 {
+            if done {
+                break
             }
-            var i = from
-            while i < to {
-                (mut buf).push(b[at + i])
-                i += 1
+            let nxt = find_byte_in(b, at, len, from, plan.delim_b)
+            if nxt < 0 {
+                to = len
+                done = true
+            } else {
+                to = nxt
+            }
+        }
+        var is_sel = false
+        if index <= 64 {
+            let bit = plan.sel_mask >> (index - 1) as wrapping[u64] & 1 as wrapping[u64]
+            is_sel = bit != 0 as wrapping[u64]
+        } else {
+            is_sel = selected(spans, index)
+        }
+        if is_sel {
+            if emitted {
+                if plan.single_out_delim {
+                    if opos < 32768 {
+                        obuf[opos] = plan.out_delim_b
+                        opos += 1
+                        if opos == 32768 {
+                            bore.write_direct(out, obuf)?
+                            opos = 0
+                        }
+                    } else {
+                        obuf_push(out, mut obuf, mut opos, plan.out_delim_b)?
+                    }
+                } else {
+                    obuf_copy(out, mut obuf, mut opos, plan.out_delim_bs, 0, plan.out_delim_bs.len)?
+                }
+            }
+            let flen = to - from
+            if flen > 0 {
+                if opos + flen < 32768 {
+                    copy_span32(mut obuf, opos, b, at + from, flen)
+                    opos += flen
+                } else {
+                    obuf_copy(out, mut obuf, mut opos, b, at + from, flen)?
+                }
             }
             emitted = true
         }
-        from = to + d
+        from = to + 1
+        index += 1
+    }
+}
+
+/// `-f` with a multibyte delimiter, given the already-found offset
+/// `first` of the first delimiter in `b[at..at + len]`.
+fn fields_multi_delim(
+    out: bore.Out,
+    mut obuf: List[byte],
+    mut opos: int,
+    b: List[byte],
+    at: int,
+    len: int,
+    first: int,
+    spans: List[Span],
+    plan: Plan,
+) -> () ! {io} {
+    let dlen = plan.delim_bs.len
+    var emitted = false
+    var index = 1
+    var from = 0
+    var to = first
+    var done = false
+    while index <= plan.stop_after {
+        if index > 1 {
+            if done {
+                break
+            }
+            let nxt = at_delim_bytes(b, at, len, from, plan.delim_bs)
+            if nxt < 0 {
+                to = len
+                done = true
+            } else {
+                to = nxt
+            }
+        }
+        if selected(spans, index) {
+            if emitted {
+                obuf_copy(out, mut obuf, mut opos, plan.out_delim_bs, 0, plan.out_delim_bs.len)?
+            }
+            obuf_copy(out, mut obuf, mut opos, b, at + from, to - from)?
+            emitted = true
+        }
+        from = to + dlen
         index += 1
     }
 }
@@ -864,12 +1748,6 @@ fn selected(spans: List[Span], n: int) -> bool {
         }
     }
     false
-}
-
-fn push_str(mut buf: List[byte], s: str) {
-    for b in s.bytes() {
-        (mut buf).push(b)
-    }
 }
 
 /// Write `s` straight out. `cut` uses the direct route throughout, as
