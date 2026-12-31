@@ -497,6 +497,50 @@ class Checksums(unittest.TestCase):
             else:
                 self.skipTest("callgrind instruction count requires Linux valgrind")
 
+    def test_sha256_work_and_edges(self):
+        rng = random.Random(0x256224A)
+        with tempfile.TemporaryDirectory(prefix="bore-sha256-edges.") as td:
+            for size in [0, 1, 55, 56, 57, 63, 64, 65, 127, 128, 129, 65535, 65536, 65537]:
+                data = rng.randbytes(size)
+                (Path(td) / "in").write_bytes(data)
+                for tool, alg in [("sha256sum", "sha256"), ("sha224sum", "sha224")]:
+                    want = hashlib.new(alg, data).hexdigest().encode()
+                    for args, suffix in [(["in"], b"  in\n"), (["-"], b"  -\n")]:
+                        with self.subTest(tool=tool, size=size, args=args):
+                            actual = run(BIN / tool, args, data, td)
+                            self.assertEqual((actual.returncode, actual.stdout, actual.stderr),
+                                             (0, want + suffix, b""))
+            # 1-byte-at-a-time pipe across multiple 64-byte blocks.
+            payload = bytes((i * 43) % 256 for i in range(131))
+            r_fd, w_fd = os.pipe()
+            p = subprocess.Popen([str(BIN / "sha256sum")], stdin=r_fd,
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=ENV)
+            os.close(r_fd)
+            for b in payload:
+                os.write(w_fd, bytes([b]))
+            os.close(w_fd)
+            out, err = p.communicate(timeout=30)
+            self.assertEqual((p.returncode, out, err),
+                             (0, hashlib.sha256(payload).hexdigest().encode() + b"  -\n", b""))
+            if os.uname().sysname == "Linux" and shutil.which("valgrind"):
+                one_mib = Path(td) / "one_mib"
+                one_mib.write_bytes(bytes(range(256)) * 4096)
+                cg = Path(td) / "cg.out"
+                p = subprocess.run(
+                    ["valgrind", "--tool=callgrind", f"--callgrind-out-file={cg}",
+                     str(BIN / "sha256sum"), str(one_mib)],
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=ENV, timeout=60,
+                )
+                self.assertEqual(p.returncode, 0, p.stderr)
+                want = hashlib.sha256(one_mib.read_bytes()).hexdigest().encode() + b"  " + os.fsencode(one_mib) + b"\n"
+                self.assertEqual(p.stdout, want)
+                m = re.search(rb"I\s+refs:\s+([0-9,]+)", p.stderr)
+                self.assertIsNotNone(m, p.stderr)
+                ir = int(m.group(1).replace(b",", b""))
+                self.assertLessEqual(ir, 52000000, f"sha256sum 1 MiB: Ir={ir} > 52000000")
+            else:
+                self.skipTest("callgrind instruction count requires Linux valgrind")
+
     def test_reference_identity(self):
         for tool in ["cksum", "sum", *ALGORITHMS]:
             self.assertIn(b"9.11", run(gnu(tool), ["--version"]).stdout.splitlines()[0])
