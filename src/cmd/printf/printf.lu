@@ -195,7 +195,10 @@ pub fn main(args: List[str]) -> int {
     var base = 0
     var pass = 0
     loop {
-        let used = run_format(mut out, fb, rest, base, h, mut st)
+        var used = 0
+        region one {
+            used = run_format(mut out, fb, rest, base, h, mut st)
+        }
         if st.stop || st.fatal {
             break
         }
@@ -1115,35 +1118,12 @@ fn is_space(c: int) -> bool {
 // limb on top; zero is the empty list. 24 bits so that a limb times a
 // limb, plus a carry, stays far inside an `int`.
 
-fn limb() -> int {
-    16777216
-}
-
-fn mask() -> int {
-    16777215
-}
-
-/// `a` without zero limbs on top.
-fn bn_norm(a: List[int]) -> List[int] {
-    var n = a.len
-    while n > 0 && a[n - 1] == 0 {
-        n -= 1
-    }
-    var r = List[int]()
-    var i = 0
-    while i < n {
-        (mut r).push(a[i])
-        i += 1
-    }
-    r
-}
-
 fn bn_of(n: int) -> List[int] {
     var a = List[int]()
     var v = n
     while v > 0 {
-        (mut a).push(v % limb())
-        v = v / limb()
+        (mut a).push(v & 16777215)
+        v = v >> 24
     }
     a
 }
@@ -1156,7 +1136,7 @@ fn bn_bitlen(a: List[int]) -> int {
     var bits = 0
     while top > 0 {
         bits += 1
-        top = top / 2
+        top = top >> 1
     }
     bits + 24 * (a.len - 1)
 }
@@ -1177,9 +1157,11 @@ fn bn_cmp(a: List[int], b: List[int]) -> int {
 
 fn bn_add(a: List[int], b: List[int]) -> List[int] {
     var r = List[int]()
+    let n = if a.len > b.len then a.len else b.len
+    (mut r).reserve(n + 1)
     var carry = 0
     var i = 0
-    while i < a.len || i < b.len || carry > 0 {
+    while i < n || carry > 0 {
         var s = carry
         if i < a.len {
             s += a[i]
@@ -1187,8 +1169,8 @@ fn bn_add(a: List[int], b: List[int]) -> List[int] {
         if i < b.len {
             s += b[i]
         }
-        (mut r).push(s % limb())
-        carry = s / limb()
+        (mut r).push(s & 16777215)
+        carry = s >> 24
         i += 1
     }
     r
@@ -1197,6 +1179,7 @@ fn bn_add(a: List[int], b: List[int]) -> List[int] {
 /// `a - b`, for `a >= b`.
 fn bn_sub(a: List[int], b: List[int]) -> List[int] {
     var r = List[int]()
+    (mut r).reserve(a.len)
     var owe = 0
     var i = 0
     while i < a.len {
@@ -1205,7 +1188,7 @@ fn bn_sub(a: List[int], b: List[int]) -> List[int] {
             s -= b[i]
         }
         if s < 0 {
-            s += limb()
+            s += 16777216
             owe = 1
         } else {
             owe = 0
@@ -1213,37 +1196,68 @@ fn bn_sub(a: List[int], b: List[int]) -> List[int] {
         (mut r).push(s)
         i += 1
     }
-    bn_norm(r)
+    while r.len > 0 && r[r.len - 1] == 0 {
+        let _ = (mut r).pop() else 0
+    }
+    r
 }
 
 /// `a * k` for `0 <= k <= 2^31`.
 fn bn_mul_small(a: List[int], k: int) -> List[int] {
     var r = List[int]()
-    if k == 0 {
+    if k == 0 || a.len == 0 {
         return r
     }
+    if k == 1 {
+        return copy a
+    }
+    (mut r).reserve(a.len + 2)
     var carry: int = 0
     for x in a {
         let p = x * k + carry
-        (mut r).push(p % limb())
-        carry = p / limb()
+        (mut r).push(p & 16777215)
+        carry = p >> 24
     }
     while carry > 0 {
-        (mut r).push(carry % limb())
-        carry = carry / limb()
+        (mut r).push(carry & 16777215)
+        carry = carry >> 24
     }
     r
 }
 
 fn bn_add_small(a: List[int], k: int) -> List[int] {
-    bn_add(a, bn_of(k))
+    if k == 0 {
+        return copy a
+    }
+    var r = List[int]()
+    (mut r).reserve(a.len + 1)
+    var carry = k
+    var i = 0
+    while i < a.len {
+        let s = a[i] + carry
+        (mut r).push(s & 16777215)
+        carry = s >> 24
+        i += 1
+    }
+    while carry > 0 {
+        (mut r).push(carry & 16777215)
+        carry = carry >> 24
+    }
+    r
 }
 
 fn bn_mul(a: List[int], b: List[int]) -> List[int] {
     if a.len == 0 || b.len == 0 {
         return List[int]()
     }
+    if b.len == 1 {
+        return bn_mul_small(a, b[0])
+    }
+    if a.len == 1 {
+        return bn_mul_small(b, a[0])
+    }
     var r = List[int]()
+    (mut r).reserve(a.len + b.len)
     var n = 0
     while n < a.len + b.len {
         (mut r).push(0)
@@ -1255,44 +1269,51 @@ fn bn_mul(a: List[int], b: List[int]) -> List[int] {
         var j = 0
         while j < b.len {
             let cur = r[i + j] + a[i] * b[j] + carry
-            r[i + j] = cur % limb()
-            carry = cur / limb()
+            r[i + j] = cur & 16777215
+            carry = cur >> 24
             j += 1
         }
         var k = i + b.len
         while carry > 0 {
             let cur = r[k] + carry
-            r[k] = cur % limb()
-            carry = cur / limb()
+            r[k] = cur & 16777215
+            carry = cur >> 24
             k += 1
         }
         i += 1
     }
-    bn_norm(r)
+    while r.len > 0 && r[r.len - 1] == 0 {
+        let _ = (mut r).pop() else 0
+    }
+    r
 }
 
 fn bn_shl(a: List[int], s: int) -> List[int] {
     if a.len == 0 {
         return List[int]()
     }
+    if s == 0 {
+        return copy a
+    }
     var r = List[int]()
     var w = s / 24
     let bits = s % 24
+    (mut r).reserve(a.len + w + 1)
     while w > 0 {
         (mut r).push(0)
         w -= 1
     }
-    var mult = 1
-    var k = 0
-    while k < bits {
-        mult = mult * 2
-        k += 1
+    if bits == 0 {
+        for x in a {
+            (mut r).push(x)
+        }
+        return r
     }
     var carry = 0
     for x in a {
-        let p = x * mult + carry
-        (mut r).push(p % limb())
-        carry = p / limb()
+        let p = x << bits | carry
+        (mut r).push(p & 16777215)
+        carry = p >> 24
     }
     if carry > 0 {
         (mut r).push(carry)
@@ -1302,24 +1323,35 @@ fn bn_shl(a: List[int], s: int) -> List[int] {
 
 fn bn_shr(a: List[int], s: int) -> List[int] {
     let w = s / 24
-    let bits = s % 24
-    var div = 1
-    var k = 0
-    while k < bits {
-        div = div * 2
-        k += 1
+    if w >= a.len {
+        return List[int]()
     }
+    let bits = s % 24
     var r = List[int]()
+    (mut r).reserve(a.len - w)
+    if bits == 0 {
+        var i = w
+        while i < a.len {
+            (mut r).push(a[i])
+            i += 1
+        }
+        return r
+    }
+    let rmask = (1 << bits) - 1
+    let lshift = 24 - bits
     var i = w
     while i < a.len {
-        var v = a[i] / div
+        var v = a[i] >> bits
         if i + 1 < a.len {
-            v += a[i + 1] % div * (limb() / div)
+            v = v | (a[i + 1] & rmask) << lshift
         }
         (mut r).push(v)
         i += 1
     }
-    bn_norm(r)
+    while r.len > 0 && r[r.len - 1] == 0 {
+        let _ = (mut r).pop() else 0
+    }
+    r
 }
 
 /// Bit `i` of `a`.
@@ -1328,13 +1360,7 @@ fn bn_bit(a: List[int], i: int) -> int {
     if w >= a.len {
         return 0
     }
-    var v = a[w]
-    var k = i % 24
-    while k > 0 {
-        v = v / 2
-        k -= 1
-    }
-    v % 2
+    a[w] >> i % 24 & 1
 }
 
 /// Whether any of the low `s` bits of `a` is set.
@@ -1348,13 +1374,8 @@ fn bn_low_nonzero(a: List[int], s: int) -> bool {
         i += 1
     }
     if w < a.len {
-        var div = 1
-        var k = 0
-        while k < s % 24 {
-            div = div * 2
-            k += 1
-        }
-        if a[w] % div != 0 {
+        let rem = s % 24
+        if rem > 0 && a[w] & (1 << rem) - 1 != 0 {
             return true
         }
     }
@@ -1369,6 +1390,7 @@ struct DivSmall {
 /// `a / k` and `a % k`, for `0 < k <= 2^24`.
 fn bn_divmod_small(a: List[int], k: int) -> DivSmall {
     var q = List[int]()
+    (mut q).reserve(a.len)
     var n = 0
     while n < a.len {
         (mut q).push(0)
@@ -1377,12 +1399,15 @@ fn bn_divmod_small(a: List[int], k: int) -> DivSmall {
     var r: int = 0
     var i = a.len - 1
     while i >= 0 {
-        let cur = r * limb() + a[i]
+        let cur = r << 24 | a[i]
         q[i] = cur / k
         r = cur % k
         i -= 1
     }
-    DivSmall { q: bn_norm(q), r: r }
+    while q.len > 0 && q[q.len - 1] == 0 {
+        let _ = (mut q).pop() else 0
+    }
+    DivSmall { q: q, r: r }
 }
 
 struct DivBig {
@@ -1983,12 +2008,15 @@ fn conv_float(mut out: bore.Out, sp: Spec, arg: str, have: bool, h: Host, mut st
 /// `%f`: the value rounded to `p` decimals, half to even on the exact
 /// binary value.
 fn fmt_f(v: Flt, p: int, alt: bool) -> List[byte] {
-    var num = bn_mul(v.m, bn_pow(10, p))
     var x = List[int]()
-    if v.e >= 0 {
-        x = bn_shl(num, v.e)
-    } else {
-        x = bn_shr_round(num, 0 - v.e).q
+    if v.m.len > 0 {
+        let num = bn_mul(v.m, bn_pow(5, p))
+        let s = v.e + p
+        if s >= 0 {
+            x = bn_shl(num, s)
+        } else {
+            x = bn_shr_round(num, 0 - s).q
+        }
     }
     let ds = bn_dec(x)
     var all = List[byte]()
@@ -2053,19 +2081,23 @@ fn sci(v: Flt, p: int) -> Sci {
     Sci { ds: bn_dec(d), x10: x10 }
 }
 
-/// `v * 10^k`, rounded half to even.
+/// `v * 10^k`, rounded half to even, cancelling common powers of two
+/// (`10^k * 2^e = 5^k * 2^(e + k)`).
 fn scaled_dec(v: Flt, k: int) -> List[int] {
-    var num = copy v.m
-    var den = bn_of(1)
+    let s = v.e + k
     if k >= 0 {
-        num = bn_mul(num, bn_pow(10, k))
-    } else {
-        den = bn_pow(10, 0 - k)
+        let num = bn_mul(v.m, bn_pow(5, k))
+        if s >= 0 {
+            return bn_shl(num, s)
+        }
+        return bn_shr_round(num, 0 - s).q
     }
-    if v.e >= 0 {
-        num = bn_shl(num, v.e)
+    var num = copy v.m
+    var den = bn_pow(5, 0 - k)
+    if s >= 0 {
+        num = bn_shl(num, s)
     } else {
-        den = bn_shl(den, 0 - v.e)
+        den = bn_shl(den, 0 - s)
     }
     bn_div_round(num, den).q
 }
@@ -2108,49 +2140,59 @@ fn fmt_g(v: Flt, prec: int, alt: bool, upper: bool) -> List[byte] {
     if p == 0 {
         p = 1
     }
-    var x10 = 0
-    if v.m.len > 0 {
-        x10 = sci(v, p - 1).x10
-    }
+    let s = sci(v, p - 1)
+    let x10 = s.x10
     var r = List[byte]()
     var tail = List[byte]()
+    var has_point = false
     if x10 < p && x10 >= -4 {
-        r = fmt_f(v, p - 1 - x10, alt)
+        if x10 < 0 {
+            (mut r).push(48 as byte)
+            (mut r).push(46 as byte)
+            has_point = true
+            var z = 0 - 1 - x10
+            while z > 0 {
+                (mut r).push(48 as byte)
+                z -= 1
+            }
+            for d in s.ds {
+                (mut r).push(d)
+            }
+        } else {
+            let cut = x10 + 1
+            var i = 0
+            while i < cut && i < s.ds.len {
+                (mut r).push(s.ds[i])
+                i += 1
+            }
+            if i < s.ds.len || alt {
+                (mut r).push(46 as byte)
+                has_point = true
+            }
+            while i < s.ds.len {
+                (mut r).push(s.ds[i])
+                i += 1
+            }
+        }
     } else {
-        let s = sci(v, p - 1)
         (mut r).push(s.ds[0])
         if p - 1 > 0 || alt {
             (mut r).push(46 as byte)
+            has_point = true
         }
         var i = 1
         while i < s.ds.len {
             (mut r).push(s.ds[i])
             i += 1
         }
-        push_str(mut tail, exp_text(s.x10, upper))
+        push_str(mut tail, exp_text(x10, upper))
     }
-    if !alt {
-        var has_point = false
-        for d in r {
-            if d as int == 46 {
-                has_point = true
-            }
+    if !alt && has_point {
+        while r.len > 0 && r[r.len - 1] as int == 48 {
+            let _ = (mut r).pop() else 0 as byte
         }
-        if has_point {
-            var n = r.len
-            while n > 0 && r[n - 1] as int == 48 {
-                n -= 1
-            }
-            if n > 0 && r[n - 1] as int == 46 {
-                n -= 1
-            }
-            var cut = List[byte]()
-            var i = 0
-            while i < n {
-                (mut cut).push(r[i])
-                i += 1
-            }
-            r = cut
+        if r.len > 0 && r[r.len - 1] as int == 46 {
+            let _ = (mut r).pop() else 0 as byte
         }
     }
     for d in tail {
