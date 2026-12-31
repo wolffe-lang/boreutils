@@ -1958,6 +1958,26 @@ fn filter(out: bore.Out, src: bore.In, c: Conf) -> int {
                     to = pending_len
                 }
                 let n = to - from
+                // A line with the same bytes as the open group's only adds to
+                // its count. This also lets the batch loop take over a group
+                // carried in from the chunk before, which lives in `first`.
+                if plain_batch && simple_key && have && !straddled && n == first_len {
+                    var same = false
+                    if in_piece {
+                        same = bytes_eq_exact(piece, from, piece, ffrom, n)
+                    } else {
+                        same = bytes_eq_exact(piece, from, first, 0, n)
+                    }
+                    if same {
+                        count += 1
+                        if !in_piece {
+                            in_piece = true
+                            ffrom = from
+                        }
+                        at = k + 1
+                        continue
+                    }
+                }
                 var opens = false
                 if in_piece {
                     if straddled {
