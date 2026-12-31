@@ -402,51 +402,790 @@ fn sha256_compress(mut state: Digest) {
     state.h[7] = (state.h[7] as wrapping[u32] + h) as wrapping[u64]
 }
 
-fn sha512_block(mut d: Digest) {
-    load_words(mut d, 8, false)
-    var i = 16
-    while i < 80 {
-        let x = d.w[i - 15]
-        let y = d.w[i - 2]
-        let s0 = rotr64(x, 1) ^ rotr64(x, 8) ^ x >> 7
-        let s1 = rotr64(y, 19) ^ rotr64(y, 61) ^ y >> 6
-        d.w[i] = d.w[i - 16] + s0 + d.w[i - 7] + s1
-        i += 1
+fn sha512_blocks(
+    mut h: List[wrapping[u64]],
+    mut w: List[wrapping[u64]],
+    k: List[wrapping[u64]],
+    src: List[byte],
+) -> int {
+    let total = src.len
+    if total < 128 || h.len < 8 || w.len != 80 || k.len != 80 {
+        return 0
     }
-    var a = d.h[0]
-    var b = d.h[1]
-    var c = d.h[2]
-    var e = d.h[3]
-    var f = d.h[4]
-    var g = d.h[5]
-    var h = d.h[6]
-    var j = d.h[7]
-    i = 0
-    while i < 80 {
-        let s1 = rotr64(f, 14) ^ rotr64(f, 18) ^ rotr64(f, 41)
-        let ch = f & g ^ (f ^ 0xffffffffffffffff) & h
-        let t1 = j + s1 + ch + d.k[i] + d.w[i]
-        let s0 = rotr64(a, 28) ^ rotr64(a, 34) ^ rotr64(a, 39)
-        let maj = a & b ^ a & c ^ b & c
-        let t2 = s0 + maj
-        j = h
-        h = g
-        g = f
-        f = e + t1
-        e = c
-        c = b
-        b = a
-        a = t1 + t2
-        i += 1
+    var h0 = h[0]
+    var h1 = h[1]
+    var h2 = h[2]
+    var h3 = h[3]
+    var h4 = h[4]
+    var h5 = h[5]
+    var h6 = h[6]
+    var h7 = h[7]
+    var at = 0
+    let stop = total - 128
+    while at <= stop {
+        let hi0 = src[at] as int as wrapping[u32] << 24 |
+            src[at + 1] as int as wrapping[u32] << 16 |
+            src[at + 2] as int as wrapping[u32] << 8 |
+            src[at + 3] as int as wrapping[u32]
+        let lo0 = src[at + 4] as int as wrapping[u32] << 24 |
+            src[at + 5] as int as wrapping[u32] << 16 |
+            src[at + 6] as int as wrapping[u32] << 8 |
+            src[at + 7] as int as wrapping[u32]
+        w[0] = hi0 as wrapping[u64] << 32 | lo0 as wrapping[u64]
+        let hi1 = src[at + 8] as int as wrapping[u32] << 24 |
+            src[at + 9] as int as wrapping[u32] << 16 |
+            src[at + 10] as int as wrapping[u32] << 8 |
+            src[at + 11] as int as wrapping[u32]
+        let lo1 = src[at + 12] as int as wrapping[u32] << 24 |
+            src[at + 13] as int as wrapping[u32] << 16 |
+            src[at + 14] as int as wrapping[u32] << 8 |
+            src[at + 15] as int as wrapping[u32]
+        w[1] = hi1 as wrapping[u64] << 32 | lo1 as wrapping[u64]
+        let hi2 = src[at + 16] as int as wrapping[u32] << 24 |
+            src[at + 17] as int as wrapping[u32] << 16 |
+            src[at + 18] as int as wrapping[u32] << 8 |
+            src[at + 19] as int as wrapping[u32]
+        let lo2 = src[at + 20] as int as wrapping[u32] << 24 |
+            src[at + 21] as int as wrapping[u32] << 16 |
+            src[at + 22] as int as wrapping[u32] << 8 |
+            src[at + 23] as int as wrapping[u32]
+        w[2] = hi2 as wrapping[u64] << 32 | lo2 as wrapping[u64]
+        let hi3 = src[at + 24] as int as wrapping[u32] << 24 |
+            src[at + 25] as int as wrapping[u32] << 16 |
+            src[at + 26] as int as wrapping[u32] << 8 |
+            src[at + 27] as int as wrapping[u32]
+        let lo3 = src[at + 28] as int as wrapping[u32] << 24 |
+            src[at + 29] as int as wrapping[u32] << 16 |
+            src[at + 30] as int as wrapping[u32] << 8 |
+            src[at + 31] as int as wrapping[u32]
+        w[3] = hi3 as wrapping[u64] << 32 | lo3 as wrapping[u64]
+        let hi4 = src[at + 32] as int as wrapping[u32] << 24 |
+            src[at + 33] as int as wrapping[u32] << 16 |
+            src[at + 34] as int as wrapping[u32] << 8 |
+            src[at + 35] as int as wrapping[u32]
+        let lo4 = src[at + 36] as int as wrapping[u32] << 24 |
+            src[at + 37] as int as wrapping[u32] << 16 |
+            src[at + 38] as int as wrapping[u32] << 8 |
+            src[at + 39] as int as wrapping[u32]
+        w[4] = hi4 as wrapping[u64] << 32 | lo4 as wrapping[u64]
+        let hi5 = src[at + 40] as int as wrapping[u32] << 24 |
+            src[at + 41] as int as wrapping[u32] << 16 |
+            src[at + 42] as int as wrapping[u32] << 8 |
+            src[at + 43] as int as wrapping[u32]
+        let lo5 = src[at + 44] as int as wrapping[u32] << 24 |
+            src[at + 45] as int as wrapping[u32] << 16 |
+            src[at + 46] as int as wrapping[u32] << 8 |
+            src[at + 47] as int as wrapping[u32]
+        w[5] = hi5 as wrapping[u64] << 32 | lo5 as wrapping[u64]
+        let hi6 = src[at + 48] as int as wrapping[u32] << 24 |
+            src[at + 49] as int as wrapping[u32] << 16 |
+            src[at + 50] as int as wrapping[u32] << 8 |
+            src[at + 51] as int as wrapping[u32]
+        let lo6 = src[at + 52] as int as wrapping[u32] << 24 |
+            src[at + 53] as int as wrapping[u32] << 16 |
+            src[at + 54] as int as wrapping[u32] << 8 |
+            src[at + 55] as int as wrapping[u32]
+        w[6] = hi6 as wrapping[u64] << 32 | lo6 as wrapping[u64]
+        let hi7 = src[at + 56] as int as wrapping[u32] << 24 |
+            src[at + 57] as int as wrapping[u32] << 16 |
+            src[at + 58] as int as wrapping[u32] << 8 |
+            src[at + 59] as int as wrapping[u32]
+        let lo7 = src[at + 60] as int as wrapping[u32] << 24 |
+            src[at + 61] as int as wrapping[u32] << 16 |
+            src[at + 62] as int as wrapping[u32] << 8 |
+            src[at + 63] as int as wrapping[u32]
+        w[7] = hi7 as wrapping[u64] << 32 | lo7 as wrapping[u64]
+        let hi8 = src[at + 64] as int as wrapping[u32] << 24 |
+            src[at + 65] as int as wrapping[u32] << 16 |
+            src[at + 66] as int as wrapping[u32] << 8 |
+            src[at + 67] as int as wrapping[u32]
+        let lo8 = src[at + 68] as int as wrapping[u32] << 24 |
+            src[at + 69] as int as wrapping[u32] << 16 |
+            src[at + 70] as int as wrapping[u32] << 8 |
+            src[at + 71] as int as wrapping[u32]
+        w[8] = hi8 as wrapping[u64] << 32 | lo8 as wrapping[u64]
+        let hi9 = src[at + 72] as int as wrapping[u32] << 24 |
+            src[at + 73] as int as wrapping[u32] << 16 |
+            src[at + 74] as int as wrapping[u32] << 8 |
+            src[at + 75] as int as wrapping[u32]
+        let lo9 = src[at + 76] as int as wrapping[u32] << 24 |
+            src[at + 77] as int as wrapping[u32] << 16 |
+            src[at + 78] as int as wrapping[u32] << 8 |
+            src[at + 79] as int as wrapping[u32]
+        w[9] = hi9 as wrapping[u64] << 32 | lo9 as wrapping[u64]
+        let hi10 = src[at + 80] as int as wrapping[u32] << 24 |
+            src[at + 81] as int as wrapping[u32] << 16 |
+            src[at + 82] as int as wrapping[u32] << 8 |
+            src[at + 83] as int as wrapping[u32]
+        let lo10 = src[at + 84] as int as wrapping[u32] << 24 |
+            src[at + 85] as int as wrapping[u32] << 16 |
+            src[at + 86] as int as wrapping[u32] << 8 |
+            src[at + 87] as int as wrapping[u32]
+        w[10] = hi10 as wrapping[u64] << 32 | lo10 as wrapping[u64]
+        let hi11 = src[at + 88] as int as wrapping[u32] << 24 |
+            src[at + 89] as int as wrapping[u32] << 16 |
+            src[at + 90] as int as wrapping[u32] << 8 |
+            src[at + 91] as int as wrapping[u32]
+        let lo11 = src[at + 92] as int as wrapping[u32] << 24 |
+            src[at + 93] as int as wrapping[u32] << 16 |
+            src[at + 94] as int as wrapping[u32] << 8 |
+            src[at + 95] as int as wrapping[u32]
+        w[11] = hi11 as wrapping[u64] << 32 | lo11 as wrapping[u64]
+        let hi12 = src[at + 96] as int as wrapping[u32] << 24 |
+            src[at + 97] as int as wrapping[u32] << 16 |
+            src[at + 98] as int as wrapping[u32] << 8 |
+            src[at + 99] as int as wrapping[u32]
+        let lo12 = src[at + 100] as int as wrapping[u32] << 24 |
+            src[at + 101] as int as wrapping[u32] << 16 |
+            src[at + 102] as int as wrapping[u32] << 8 |
+            src[at + 103] as int as wrapping[u32]
+        w[12] = hi12 as wrapping[u64] << 32 | lo12 as wrapping[u64]
+        let hi13 = src[at + 104] as int as wrapping[u32] << 24 |
+            src[at + 105] as int as wrapping[u32] << 16 |
+            src[at + 106] as int as wrapping[u32] << 8 |
+            src[at + 107] as int as wrapping[u32]
+        let lo13 = src[at + 108] as int as wrapping[u32] << 24 |
+            src[at + 109] as int as wrapping[u32] << 16 |
+            src[at + 110] as int as wrapping[u32] << 8 |
+            src[at + 111] as int as wrapping[u32]
+        w[13] = hi13 as wrapping[u64] << 32 | lo13 as wrapping[u64]
+        let hi14 = src[at + 112] as int as wrapping[u32] << 24 |
+            src[at + 113] as int as wrapping[u32] << 16 |
+            src[at + 114] as int as wrapping[u32] << 8 |
+            src[at + 115] as int as wrapping[u32]
+        let lo14 = src[at + 116] as int as wrapping[u32] << 24 |
+            src[at + 117] as int as wrapping[u32] << 16 |
+            src[at + 118] as int as wrapping[u32] << 8 |
+            src[at + 119] as int as wrapping[u32]
+        w[14] = hi14 as wrapping[u64] << 32 | lo14 as wrapping[u64]
+        let hi15 = src[at + 120] as int as wrapping[u32] << 24 |
+            src[at + 121] as int as wrapping[u32] << 16 |
+            src[at + 122] as int as wrapping[u32] << 8 |
+            src[at + 123] as int as wrapping[u32]
+        let lo15 = src[at + 124] as int as wrapping[u32] << 24 |
+            src[at + 125] as int as wrapping[u32] << 16 |
+            src[at + 126] as int as wrapping[u32] << 8 |
+            src[at + 127] as int as wrapping[u32]
+        w[15] = hi15 as wrapping[u64] << 32 | lo15 as wrapping[u64]
+        var si = 0
+        while si <= 60 {
+            let x0 = w[si + 1]
+            let y0 = w[si + 14]
+            let p0 = (x0 >> 7 | x0 << 57) ^ x0
+            let q0 = (y0 >> 42 | y0 << 22) ^ y0
+            let s0_0 = (p0 >> 1 | p0 << 63) ^ x0 >> 7
+            let s1_0 = (q0 >> 19 | q0 << 45) ^ y0 >> 6
+            w[si + 16] = w[si] + s0_0 + w[si + 9] + s1_0
+            let x1 = w[si + 2]
+            let y1 = w[si + 15]
+            let p1 = (x1 >> 7 | x1 << 57) ^ x1
+            let q1 = (y1 >> 42 | y1 << 22) ^ y1
+            let s0_1 = (p1 >> 1 | p1 << 63) ^ x1 >> 7
+            let s1_1 = (q1 >> 19 | q1 << 45) ^ y1 >> 6
+            w[si + 17] = w[si + 1] + s0_1 + w[si + 10] + s1_1
+            let x2 = w[si + 3]
+            let y2 = w[si + 16]
+            let p2 = (x2 >> 7 | x2 << 57) ^ x2
+            let q2 = (y2 >> 42 | y2 << 22) ^ y2
+            let s0_2 = (p2 >> 1 | p2 << 63) ^ x2 >> 7
+            let s1_2 = (q2 >> 19 | q2 << 45) ^ y2 >> 6
+            w[si + 18] = w[si + 2] + s0_2 + w[si + 11] + s1_2
+            let x3 = w[si + 4]
+            let y3 = w[si + 17]
+            let p3 = (x3 >> 7 | x3 << 57) ^ x3
+            let q3 = (y3 >> 42 | y3 << 22) ^ y3
+            let s0_3 = (p3 >> 1 | p3 << 63) ^ x3 >> 7
+            let s1_3 = (q3 >> 19 | q3 << 45) ^ y3 >> 6
+            w[si + 19] = w[si + 3] + s0_3 + w[si + 12] + s1_3
+            si += 4
+        }
+        var a = h0
+        var b = h1
+        var c = h2
+        var d = h3
+        var e = h4
+        var f = h5
+        var g = h6
+        var j = h7
+        let b1a0 = (e >> 23 | e << 41) ^ e
+        let b1b0 = (b1a0 >> 4 | b1a0 << 60) ^ e
+        let z0 = j + w[0] + k[0] + (g ^ e & (f ^ g)) + (b1b0 >> 14 | b1b0 << 50)
+        d += z0
+        let b0a0 = (a >> 5 | a << 59) ^ a
+        let b0b0 = (b0a0 >> 6 | b0a0 << 58) ^ a
+        j = z0 + (a & b | c & (a | b)) + (b0b0 >> 28 | b0b0 << 36)
+        let b1a1 = (d >> 23 | d << 41) ^ d
+        let b1b1 = (b1a1 >> 4 | b1a1 << 60) ^ d
+        let z1 = g + w[1] + k[1] + (f ^ d & (e ^ f)) + (b1b1 >> 14 | b1b1 << 50)
+        c += z1
+        let b0a1 = (j >> 5 | j << 59) ^ j
+        let b0b1 = (b0a1 >> 6 | b0a1 << 58) ^ j
+        g = z1 + (j & a | b & (j | a)) + (b0b1 >> 28 | b0b1 << 36)
+        let b1a2 = (c >> 23 | c << 41) ^ c
+        let b1b2 = (b1a2 >> 4 | b1a2 << 60) ^ c
+        let z2 = f + w[2] + k[2] + (e ^ c & (d ^ e)) + (b1b2 >> 14 | b1b2 << 50)
+        b += z2
+        let b0a2 = (g >> 5 | g << 59) ^ g
+        let b0b2 = (b0a2 >> 6 | b0a2 << 58) ^ g
+        f = z2 + (g & j | a & (g | j)) + (b0b2 >> 28 | b0b2 << 36)
+        let b1a3 = (b >> 23 | b << 41) ^ b
+        let b1b3 = (b1a3 >> 4 | b1a3 << 60) ^ b
+        let z3 = e + w[3] + k[3] + (d ^ b & (c ^ d)) + (b1b3 >> 14 | b1b3 << 50)
+        a += z3
+        let b0a3 = (f >> 5 | f << 59) ^ f
+        let b0b3 = (b0a3 >> 6 | b0a3 << 58) ^ f
+        e = z3 + (f & g | j & (f | g)) + (b0b3 >> 28 | b0b3 << 36)
+        let b1a4 = (a >> 23 | a << 41) ^ a
+        let b1b4 = (b1a4 >> 4 | b1a4 << 60) ^ a
+        let z4 = d + w[4] + k[4] + (c ^ a & (b ^ c)) + (b1b4 >> 14 | b1b4 << 50)
+        j += z4
+        let b0a4 = (e >> 5 | e << 59) ^ e
+        let b0b4 = (b0a4 >> 6 | b0a4 << 58) ^ e
+        d = z4 + (e & f | g & (e | f)) + (b0b4 >> 28 | b0b4 << 36)
+        let b1a5 = (j >> 23 | j << 41) ^ j
+        let b1b5 = (b1a5 >> 4 | b1a5 << 60) ^ j
+        let z5 = c + w[5] + k[5] + (b ^ j & (a ^ b)) + (b1b5 >> 14 | b1b5 << 50)
+        g += z5
+        let b0a5 = (d >> 5 | d << 59) ^ d
+        let b0b5 = (b0a5 >> 6 | b0a5 << 58) ^ d
+        c = z5 + (d & e | f & (d | e)) + (b0b5 >> 28 | b0b5 << 36)
+        let b1a6 = (g >> 23 | g << 41) ^ g
+        let b1b6 = (b1a6 >> 4 | b1a6 << 60) ^ g
+        let z6 = b + w[6] + k[6] + (a ^ g & (j ^ a)) + (b1b6 >> 14 | b1b6 << 50)
+        f += z6
+        let b0a6 = (c >> 5 | c << 59) ^ c
+        let b0b6 = (b0a6 >> 6 | b0a6 << 58) ^ c
+        b = z6 + (c & d | e & (c | d)) + (b0b6 >> 28 | b0b6 << 36)
+        let b1a7 = (f >> 23 | f << 41) ^ f
+        let b1b7 = (b1a7 >> 4 | b1a7 << 60) ^ f
+        let z7 = a + w[7] + k[7] + (j ^ f & (g ^ j)) + (b1b7 >> 14 | b1b7 << 50)
+        e += z7
+        let b0a7 = (b >> 5 | b << 59) ^ b
+        let b0b7 = (b0a7 >> 6 | b0a7 << 58) ^ b
+        a = z7 + (b & c | d & (b | c)) + (b0b7 >> 28 | b0b7 << 36)
+        let b1a8 = (e >> 23 | e << 41) ^ e
+        let b1b8 = (b1a8 >> 4 | b1a8 << 60) ^ e
+        let z8 = j + w[8] + k[8] + (g ^ e & (f ^ g)) + (b1b8 >> 14 | b1b8 << 50)
+        d += z8
+        let b0a8 = (a >> 5 | a << 59) ^ a
+        let b0b8 = (b0a8 >> 6 | b0a8 << 58) ^ a
+        j = z8 + (a & b | c & (a | b)) + (b0b8 >> 28 | b0b8 << 36)
+        let b1a9 = (d >> 23 | d << 41) ^ d
+        let b1b9 = (b1a9 >> 4 | b1a9 << 60) ^ d
+        let z9 = g + w[9] + k[9] + (f ^ d & (e ^ f)) + (b1b9 >> 14 | b1b9 << 50)
+        c += z9
+        let b0a9 = (j >> 5 | j << 59) ^ j
+        let b0b9 = (b0a9 >> 6 | b0a9 << 58) ^ j
+        g = z9 + (j & a | b & (j | a)) + (b0b9 >> 28 | b0b9 << 36)
+        let b1a10 = (c >> 23 | c << 41) ^ c
+        let b1b10 = (b1a10 >> 4 | b1a10 << 60) ^ c
+        let z10 = f + w[10] + k[10] + (e ^ c & (d ^ e)) + (b1b10 >> 14 | b1b10 << 50)
+        b += z10
+        let b0a10 = (g >> 5 | g << 59) ^ g
+        let b0b10 = (b0a10 >> 6 | b0a10 << 58) ^ g
+        f = z10 + (g & j | a & (g | j)) + (b0b10 >> 28 | b0b10 << 36)
+        let b1a11 = (b >> 23 | b << 41) ^ b
+        let b1b11 = (b1a11 >> 4 | b1a11 << 60) ^ b
+        let z11 = e + w[11] + k[11] + (d ^ b & (c ^ d)) + (b1b11 >> 14 | b1b11 << 50)
+        a += z11
+        let b0a11 = (f >> 5 | f << 59) ^ f
+        let b0b11 = (b0a11 >> 6 | b0a11 << 58) ^ f
+        e = z11 + (f & g | j & (f | g)) + (b0b11 >> 28 | b0b11 << 36)
+        let b1a12 = (a >> 23 | a << 41) ^ a
+        let b1b12 = (b1a12 >> 4 | b1a12 << 60) ^ a
+        let z12 = d + w[12] + k[12] + (c ^ a & (b ^ c)) + (b1b12 >> 14 | b1b12 << 50)
+        j += z12
+        let b0a12 = (e >> 5 | e << 59) ^ e
+        let b0b12 = (b0a12 >> 6 | b0a12 << 58) ^ e
+        d = z12 + (e & f | g & (e | f)) + (b0b12 >> 28 | b0b12 << 36)
+        let b1a13 = (j >> 23 | j << 41) ^ j
+        let b1b13 = (b1a13 >> 4 | b1a13 << 60) ^ j
+        let z13 = c + w[13] + k[13] + (b ^ j & (a ^ b)) + (b1b13 >> 14 | b1b13 << 50)
+        g += z13
+        let b0a13 = (d >> 5 | d << 59) ^ d
+        let b0b13 = (b0a13 >> 6 | b0a13 << 58) ^ d
+        c = z13 + (d & e | f & (d | e)) + (b0b13 >> 28 | b0b13 << 36)
+        let b1a14 = (g >> 23 | g << 41) ^ g
+        let b1b14 = (b1a14 >> 4 | b1a14 << 60) ^ g
+        let z14 = b + w[14] + k[14] + (a ^ g & (j ^ a)) + (b1b14 >> 14 | b1b14 << 50)
+        f += z14
+        let b0a14 = (c >> 5 | c << 59) ^ c
+        let b0b14 = (b0a14 >> 6 | b0a14 << 58) ^ c
+        b = z14 + (c & d | e & (c | d)) + (b0b14 >> 28 | b0b14 << 36)
+        let b1a15 = (f >> 23 | f << 41) ^ f
+        let b1b15 = (b1a15 >> 4 | b1a15 << 60) ^ f
+        let z15 = a + w[15] + k[15] + (j ^ f & (g ^ j)) + (b1b15 >> 14 | b1b15 << 50)
+        e += z15
+        let b0a15 = (b >> 5 | b << 59) ^ b
+        let b0b15 = (b0a15 >> 6 | b0a15 << 58) ^ b
+        a = z15 + (b & c | d & (b | c)) + (b0b15 >> 28 | b0b15 << 36)
+        let b1a16 = (e >> 23 | e << 41) ^ e
+        let b1b16 = (b1a16 >> 4 | b1a16 << 60) ^ e
+        let z16 = j + w[16] + k[16] + (g ^ e & (f ^ g)) + (b1b16 >> 14 | b1b16 << 50)
+        d += z16
+        let b0a16 = (a >> 5 | a << 59) ^ a
+        let b0b16 = (b0a16 >> 6 | b0a16 << 58) ^ a
+        j = z16 + (a & b | c & (a | b)) + (b0b16 >> 28 | b0b16 << 36)
+        let b1a17 = (d >> 23 | d << 41) ^ d
+        let b1b17 = (b1a17 >> 4 | b1a17 << 60) ^ d
+        let z17 = g + w[17] + k[17] + (f ^ d & (e ^ f)) + (b1b17 >> 14 | b1b17 << 50)
+        c += z17
+        let b0a17 = (j >> 5 | j << 59) ^ j
+        let b0b17 = (b0a17 >> 6 | b0a17 << 58) ^ j
+        g = z17 + (j & a | b & (j | a)) + (b0b17 >> 28 | b0b17 << 36)
+        let b1a18 = (c >> 23 | c << 41) ^ c
+        let b1b18 = (b1a18 >> 4 | b1a18 << 60) ^ c
+        let z18 = f + w[18] + k[18] + (e ^ c & (d ^ e)) + (b1b18 >> 14 | b1b18 << 50)
+        b += z18
+        let b0a18 = (g >> 5 | g << 59) ^ g
+        let b0b18 = (b0a18 >> 6 | b0a18 << 58) ^ g
+        f = z18 + (g & j | a & (g | j)) + (b0b18 >> 28 | b0b18 << 36)
+        let b1a19 = (b >> 23 | b << 41) ^ b
+        let b1b19 = (b1a19 >> 4 | b1a19 << 60) ^ b
+        let z19 = e + w[19] + k[19] + (d ^ b & (c ^ d)) + (b1b19 >> 14 | b1b19 << 50)
+        a += z19
+        let b0a19 = (f >> 5 | f << 59) ^ f
+        let b0b19 = (b0a19 >> 6 | b0a19 << 58) ^ f
+        e = z19 + (f & g | j & (f | g)) + (b0b19 >> 28 | b0b19 << 36)
+        let b1a20 = (a >> 23 | a << 41) ^ a
+        let b1b20 = (b1a20 >> 4 | b1a20 << 60) ^ a
+        let z20 = d + w[20] + k[20] + (c ^ a & (b ^ c)) + (b1b20 >> 14 | b1b20 << 50)
+        j += z20
+        let b0a20 = (e >> 5 | e << 59) ^ e
+        let b0b20 = (b0a20 >> 6 | b0a20 << 58) ^ e
+        d = z20 + (e & f | g & (e | f)) + (b0b20 >> 28 | b0b20 << 36)
+        let b1a21 = (j >> 23 | j << 41) ^ j
+        let b1b21 = (b1a21 >> 4 | b1a21 << 60) ^ j
+        let z21 = c + w[21] + k[21] + (b ^ j & (a ^ b)) + (b1b21 >> 14 | b1b21 << 50)
+        g += z21
+        let b0a21 = (d >> 5 | d << 59) ^ d
+        let b0b21 = (b0a21 >> 6 | b0a21 << 58) ^ d
+        c = z21 + (d & e | f & (d | e)) + (b0b21 >> 28 | b0b21 << 36)
+        let b1a22 = (g >> 23 | g << 41) ^ g
+        let b1b22 = (b1a22 >> 4 | b1a22 << 60) ^ g
+        let z22 = b + w[22] + k[22] + (a ^ g & (j ^ a)) + (b1b22 >> 14 | b1b22 << 50)
+        f += z22
+        let b0a22 = (c >> 5 | c << 59) ^ c
+        let b0b22 = (b0a22 >> 6 | b0a22 << 58) ^ c
+        b = z22 + (c & d | e & (c | d)) + (b0b22 >> 28 | b0b22 << 36)
+        let b1a23 = (f >> 23 | f << 41) ^ f
+        let b1b23 = (b1a23 >> 4 | b1a23 << 60) ^ f
+        let z23 = a + w[23] + k[23] + (j ^ f & (g ^ j)) + (b1b23 >> 14 | b1b23 << 50)
+        e += z23
+        let b0a23 = (b >> 5 | b << 59) ^ b
+        let b0b23 = (b0a23 >> 6 | b0a23 << 58) ^ b
+        a = z23 + (b & c | d & (b | c)) + (b0b23 >> 28 | b0b23 << 36)
+        let b1a24 = (e >> 23 | e << 41) ^ e
+        let b1b24 = (b1a24 >> 4 | b1a24 << 60) ^ e
+        let z24 = j + w[24] + k[24] + (g ^ e & (f ^ g)) + (b1b24 >> 14 | b1b24 << 50)
+        d += z24
+        let b0a24 = (a >> 5 | a << 59) ^ a
+        let b0b24 = (b0a24 >> 6 | b0a24 << 58) ^ a
+        j = z24 + (a & b | c & (a | b)) + (b0b24 >> 28 | b0b24 << 36)
+        let b1a25 = (d >> 23 | d << 41) ^ d
+        let b1b25 = (b1a25 >> 4 | b1a25 << 60) ^ d
+        let z25 = g + w[25] + k[25] + (f ^ d & (e ^ f)) + (b1b25 >> 14 | b1b25 << 50)
+        c += z25
+        let b0a25 = (j >> 5 | j << 59) ^ j
+        let b0b25 = (b0a25 >> 6 | b0a25 << 58) ^ j
+        g = z25 + (j & a | b & (j | a)) + (b0b25 >> 28 | b0b25 << 36)
+        let b1a26 = (c >> 23 | c << 41) ^ c
+        let b1b26 = (b1a26 >> 4 | b1a26 << 60) ^ c
+        let z26 = f + w[26] + k[26] + (e ^ c & (d ^ e)) + (b1b26 >> 14 | b1b26 << 50)
+        b += z26
+        let b0a26 = (g >> 5 | g << 59) ^ g
+        let b0b26 = (b0a26 >> 6 | b0a26 << 58) ^ g
+        f = z26 + (g & j | a & (g | j)) + (b0b26 >> 28 | b0b26 << 36)
+        let b1a27 = (b >> 23 | b << 41) ^ b
+        let b1b27 = (b1a27 >> 4 | b1a27 << 60) ^ b
+        let z27 = e + w[27] + k[27] + (d ^ b & (c ^ d)) + (b1b27 >> 14 | b1b27 << 50)
+        a += z27
+        let b0a27 = (f >> 5 | f << 59) ^ f
+        let b0b27 = (b0a27 >> 6 | b0a27 << 58) ^ f
+        e = z27 + (f & g | j & (f | g)) + (b0b27 >> 28 | b0b27 << 36)
+        let b1a28 = (a >> 23 | a << 41) ^ a
+        let b1b28 = (b1a28 >> 4 | b1a28 << 60) ^ a
+        let z28 = d + w[28] + k[28] + (c ^ a & (b ^ c)) + (b1b28 >> 14 | b1b28 << 50)
+        j += z28
+        let b0a28 = (e >> 5 | e << 59) ^ e
+        let b0b28 = (b0a28 >> 6 | b0a28 << 58) ^ e
+        d = z28 + (e & f | g & (e | f)) + (b0b28 >> 28 | b0b28 << 36)
+        let b1a29 = (j >> 23 | j << 41) ^ j
+        let b1b29 = (b1a29 >> 4 | b1a29 << 60) ^ j
+        let z29 = c + w[29] + k[29] + (b ^ j & (a ^ b)) + (b1b29 >> 14 | b1b29 << 50)
+        g += z29
+        let b0a29 = (d >> 5 | d << 59) ^ d
+        let b0b29 = (b0a29 >> 6 | b0a29 << 58) ^ d
+        c = z29 + (d & e | f & (d | e)) + (b0b29 >> 28 | b0b29 << 36)
+        let b1a30 = (g >> 23 | g << 41) ^ g
+        let b1b30 = (b1a30 >> 4 | b1a30 << 60) ^ g
+        let z30 = b + w[30] + k[30] + (a ^ g & (j ^ a)) + (b1b30 >> 14 | b1b30 << 50)
+        f += z30
+        let b0a30 = (c >> 5 | c << 59) ^ c
+        let b0b30 = (b0a30 >> 6 | b0a30 << 58) ^ c
+        b = z30 + (c & d | e & (c | d)) + (b0b30 >> 28 | b0b30 << 36)
+        let b1a31 = (f >> 23 | f << 41) ^ f
+        let b1b31 = (b1a31 >> 4 | b1a31 << 60) ^ f
+        let z31 = a + w[31] + k[31] + (j ^ f & (g ^ j)) + (b1b31 >> 14 | b1b31 << 50)
+        e += z31
+        let b0a31 = (b >> 5 | b << 59) ^ b
+        let b0b31 = (b0a31 >> 6 | b0a31 << 58) ^ b
+        a = z31 + (b & c | d & (b | c)) + (b0b31 >> 28 | b0b31 << 36)
+        let b1a32 = (e >> 23 | e << 41) ^ e
+        let b1b32 = (b1a32 >> 4 | b1a32 << 60) ^ e
+        let z32 = j + w[32] + k[32] + (g ^ e & (f ^ g)) + (b1b32 >> 14 | b1b32 << 50)
+        d += z32
+        let b0a32 = (a >> 5 | a << 59) ^ a
+        let b0b32 = (b0a32 >> 6 | b0a32 << 58) ^ a
+        j = z32 + (a & b | c & (a | b)) + (b0b32 >> 28 | b0b32 << 36)
+        let b1a33 = (d >> 23 | d << 41) ^ d
+        let b1b33 = (b1a33 >> 4 | b1a33 << 60) ^ d
+        let z33 = g + w[33] + k[33] + (f ^ d & (e ^ f)) + (b1b33 >> 14 | b1b33 << 50)
+        c += z33
+        let b0a33 = (j >> 5 | j << 59) ^ j
+        let b0b33 = (b0a33 >> 6 | b0a33 << 58) ^ j
+        g = z33 + (j & a | b & (j | a)) + (b0b33 >> 28 | b0b33 << 36)
+        let b1a34 = (c >> 23 | c << 41) ^ c
+        let b1b34 = (b1a34 >> 4 | b1a34 << 60) ^ c
+        let z34 = f + w[34] + k[34] + (e ^ c & (d ^ e)) + (b1b34 >> 14 | b1b34 << 50)
+        b += z34
+        let b0a34 = (g >> 5 | g << 59) ^ g
+        let b0b34 = (b0a34 >> 6 | b0a34 << 58) ^ g
+        f = z34 + (g & j | a & (g | j)) + (b0b34 >> 28 | b0b34 << 36)
+        let b1a35 = (b >> 23 | b << 41) ^ b
+        let b1b35 = (b1a35 >> 4 | b1a35 << 60) ^ b
+        let z35 = e + w[35] + k[35] + (d ^ b & (c ^ d)) + (b1b35 >> 14 | b1b35 << 50)
+        a += z35
+        let b0a35 = (f >> 5 | f << 59) ^ f
+        let b0b35 = (b0a35 >> 6 | b0a35 << 58) ^ f
+        e = z35 + (f & g | j & (f | g)) + (b0b35 >> 28 | b0b35 << 36)
+        let b1a36 = (a >> 23 | a << 41) ^ a
+        let b1b36 = (b1a36 >> 4 | b1a36 << 60) ^ a
+        let z36 = d + w[36] + k[36] + (c ^ a & (b ^ c)) + (b1b36 >> 14 | b1b36 << 50)
+        j += z36
+        let b0a36 = (e >> 5 | e << 59) ^ e
+        let b0b36 = (b0a36 >> 6 | b0a36 << 58) ^ e
+        d = z36 + (e & f | g & (e | f)) + (b0b36 >> 28 | b0b36 << 36)
+        let b1a37 = (j >> 23 | j << 41) ^ j
+        let b1b37 = (b1a37 >> 4 | b1a37 << 60) ^ j
+        let z37 = c + w[37] + k[37] + (b ^ j & (a ^ b)) + (b1b37 >> 14 | b1b37 << 50)
+        g += z37
+        let b0a37 = (d >> 5 | d << 59) ^ d
+        let b0b37 = (b0a37 >> 6 | b0a37 << 58) ^ d
+        c = z37 + (d & e | f & (d | e)) + (b0b37 >> 28 | b0b37 << 36)
+        let b1a38 = (g >> 23 | g << 41) ^ g
+        let b1b38 = (b1a38 >> 4 | b1a38 << 60) ^ g
+        let z38 = b + w[38] + k[38] + (a ^ g & (j ^ a)) + (b1b38 >> 14 | b1b38 << 50)
+        f += z38
+        let b0a38 = (c >> 5 | c << 59) ^ c
+        let b0b38 = (b0a38 >> 6 | b0a38 << 58) ^ c
+        b = z38 + (c & d | e & (c | d)) + (b0b38 >> 28 | b0b38 << 36)
+        let b1a39 = (f >> 23 | f << 41) ^ f
+        let b1b39 = (b1a39 >> 4 | b1a39 << 60) ^ f
+        let z39 = a + w[39] + k[39] + (j ^ f & (g ^ j)) + (b1b39 >> 14 | b1b39 << 50)
+        e += z39
+        let b0a39 = (b >> 5 | b << 59) ^ b
+        let b0b39 = (b0a39 >> 6 | b0a39 << 58) ^ b
+        a = z39 + (b & c | d & (b | c)) + (b0b39 >> 28 | b0b39 << 36)
+        let b1a40 = (e >> 23 | e << 41) ^ e
+        let b1b40 = (b1a40 >> 4 | b1a40 << 60) ^ e
+        let z40 = j + w[40] + k[40] + (g ^ e & (f ^ g)) + (b1b40 >> 14 | b1b40 << 50)
+        d += z40
+        let b0a40 = (a >> 5 | a << 59) ^ a
+        let b0b40 = (b0a40 >> 6 | b0a40 << 58) ^ a
+        j = z40 + (a & b | c & (a | b)) + (b0b40 >> 28 | b0b40 << 36)
+        let b1a41 = (d >> 23 | d << 41) ^ d
+        let b1b41 = (b1a41 >> 4 | b1a41 << 60) ^ d
+        let z41 = g + w[41] + k[41] + (f ^ d & (e ^ f)) + (b1b41 >> 14 | b1b41 << 50)
+        c += z41
+        let b0a41 = (j >> 5 | j << 59) ^ j
+        let b0b41 = (b0a41 >> 6 | b0a41 << 58) ^ j
+        g = z41 + (j & a | b & (j | a)) + (b0b41 >> 28 | b0b41 << 36)
+        let b1a42 = (c >> 23 | c << 41) ^ c
+        let b1b42 = (b1a42 >> 4 | b1a42 << 60) ^ c
+        let z42 = f + w[42] + k[42] + (e ^ c & (d ^ e)) + (b1b42 >> 14 | b1b42 << 50)
+        b += z42
+        let b0a42 = (g >> 5 | g << 59) ^ g
+        let b0b42 = (b0a42 >> 6 | b0a42 << 58) ^ g
+        f = z42 + (g & j | a & (g | j)) + (b0b42 >> 28 | b0b42 << 36)
+        let b1a43 = (b >> 23 | b << 41) ^ b
+        let b1b43 = (b1a43 >> 4 | b1a43 << 60) ^ b
+        let z43 = e + w[43] + k[43] + (d ^ b & (c ^ d)) + (b1b43 >> 14 | b1b43 << 50)
+        a += z43
+        let b0a43 = (f >> 5 | f << 59) ^ f
+        let b0b43 = (b0a43 >> 6 | b0a43 << 58) ^ f
+        e = z43 + (f & g | j & (f | g)) + (b0b43 >> 28 | b0b43 << 36)
+        let b1a44 = (a >> 23 | a << 41) ^ a
+        let b1b44 = (b1a44 >> 4 | b1a44 << 60) ^ a
+        let z44 = d + w[44] + k[44] + (c ^ a & (b ^ c)) + (b1b44 >> 14 | b1b44 << 50)
+        j += z44
+        let b0a44 = (e >> 5 | e << 59) ^ e
+        let b0b44 = (b0a44 >> 6 | b0a44 << 58) ^ e
+        d = z44 + (e & f | g & (e | f)) + (b0b44 >> 28 | b0b44 << 36)
+        let b1a45 = (j >> 23 | j << 41) ^ j
+        let b1b45 = (b1a45 >> 4 | b1a45 << 60) ^ j
+        let z45 = c + w[45] + k[45] + (b ^ j & (a ^ b)) + (b1b45 >> 14 | b1b45 << 50)
+        g += z45
+        let b0a45 = (d >> 5 | d << 59) ^ d
+        let b0b45 = (b0a45 >> 6 | b0a45 << 58) ^ d
+        c = z45 + (d & e | f & (d | e)) + (b0b45 >> 28 | b0b45 << 36)
+        let b1a46 = (g >> 23 | g << 41) ^ g
+        let b1b46 = (b1a46 >> 4 | b1a46 << 60) ^ g
+        let z46 = b + w[46] + k[46] + (a ^ g & (j ^ a)) + (b1b46 >> 14 | b1b46 << 50)
+        f += z46
+        let b0a46 = (c >> 5 | c << 59) ^ c
+        let b0b46 = (b0a46 >> 6 | b0a46 << 58) ^ c
+        b = z46 + (c & d | e & (c | d)) + (b0b46 >> 28 | b0b46 << 36)
+        let b1a47 = (f >> 23 | f << 41) ^ f
+        let b1b47 = (b1a47 >> 4 | b1a47 << 60) ^ f
+        let z47 = a + w[47] + k[47] + (j ^ f & (g ^ j)) + (b1b47 >> 14 | b1b47 << 50)
+        e += z47
+        let b0a47 = (b >> 5 | b << 59) ^ b
+        let b0b47 = (b0a47 >> 6 | b0a47 << 58) ^ b
+        a = z47 + (b & c | d & (b | c)) + (b0b47 >> 28 | b0b47 << 36)
+        let b1a48 = (e >> 23 | e << 41) ^ e
+        let b1b48 = (b1a48 >> 4 | b1a48 << 60) ^ e
+        let z48 = j + w[48] + k[48] + (g ^ e & (f ^ g)) + (b1b48 >> 14 | b1b48 << 50)
+        d += z48
+        let b0a48 = (a >> 5 | a << 59) ^ a
+        let b0b48 = (b0a48 >> 6 | b0a48 << 58) ^ a
+        j = z48 + (a & b | c & (a | b)) + (b0b48 >> 28 | b0b48 << 36)
+        let b1a49 = (d >> 23 | d << 41) ^ d
+        let b1b49 = (b1a49 >> 4 | b1a49 << 60) ^ d
+        let z49 = g + w[49] + k[49] + (f ^ d & (e ^ f)) + (b1b49 >> 14 | b1b49 << 50)
+        c += z49
+        let b0a49 = (j >> 5 | j << 59) ^ j
+        let b0b49 = (b0a49 >> 6 | b0a49 << 58) ^ j
+        g = z49 + (j & a | b & (j | a)) + (b0b49 >> 28 | b0b49 << 36)
+        let b1a50 = (c >> 23 | c << 41) ^ c
+        let b1b50 = (b1a50 >> 4 | b1a50 << 60) ^ c
+        let z50 = f + w[50] + k[50] + (e ^ c & (d ^ e)) + (b1b50 >> 14 | b1b50 << 50)
+        b += z50
+        let b0a50 = (g >> 5 | g << 59) ^ g
+        let b0b50 = (b0a50 >> 6 | b0a50 << 58) ^ g
+        f = z50 + (g & j | a & (g | j)) + (b0b50 >> 28 | b0b50 << 36)
+        let b1a51 = (b >> 23 | b << 41) ^ b
+        let b1b51 = (b1a51 >> 4 | b1a51 << 60) ^ b
+        let z51 = e + w[51] + k[51] + (d ^ b & (c ^ d)) + (b1b51 >> 14 | b1b51 << 50)
+        a += z51
+        let b0a51 = (f >> 5 | f << 59) ^ f
+        let b0b51 = (b0a51 >> 6 | b0a51 << 58) ^ f
+        e = z51 + (f & g | j & (f | g)) + (b0b51 >> 28 | b0b51 << 36)
+        let b1a52 = (a >> 23 | a << 41) ^ a
+        let b1b52 = (b1a52 >> 4 | b1a52 << 60) ^ a
+        let z52 = d + w[52] + k[52] + (c ^ a & (b ^ c)) + (b1b52 >> 14 | b1b52 << 50)
+        j += z52
+        let b0a52 = (e >> 5 | e << 59) ^ e
+        let b0b52 = (b0a52 >> 6 | b0a52 << 58) ^ e
+        d = z52 + (e & f | g & (e | f)) + (b0b52 >> 28 | b0b52 << 36)
+        let b1a53 = (j >> 23 | j << 41) ^ j
+        let b1b53 = (b1a53 >> 4 | b1a53 << 60) ^ j
+        let z53 = c + w[53] + k[53] + (b ^ j & (a ^ b)) + (b1b53 >> 14 | b1b53 << 50)
+        g += z53
+        let b0a53 = (d >> 5 | d << 59) ^ d
+        let b0b53 = (b0a53 >> 6 | b0a53 << 58) ^ d
+        c = z53 + (d & e | f & (d | e)) + (b0b53 >> 28 | b0b53 << 36)
+        let b1a54 = (g >> 23 | g << 41) ^ g
+        let b1b54 = (b1a54 >> 4 | b1a54 << 60) ^ g
+        let z54 = b + w[54] + k[54] + (a ^ g & (j ^ a)) + (b1b54 >> 14 | b1b54 << 50)
+        f += z54
+        let b0a54 = (c >> 5 | c << 59) ^ c
+        let b0b54 = (b0a54 >> 6 | b0a54 << 58) ^ c
+        b = z54 + (c & d | e & (c | d)) + (b0b54 >> 28 | b0b54 << 36)
+        let b1a55 = (f >> 23 | f << 41) ^ f
+        let b1b55 = (b1a55 >> 4 | b1a55 << 60) ^ f
+        let z55 = a + w[55] + k[55] + (j ^ f & (g ^ j)) + (b1b55 >> 14 | b1b55 << 50)
+        e += z55
+        let b0a55 = (b >> 5 | b << 59) ^ b
+        let b0b55 = (b0a55 >> 6 | b0a55 << 58) ^ b
+        a = z55 + (b & c | d & (b | c)) + (b0b55 >> 28 | b0b55 << 36)
+        let b1a56 = (e >> 23 | e << 41) ^ e
+        let b1b56 = (b1a56 >> 4 | b1a56 << 60) ^ e
+        let z56 = j + w[56] + k[56] + (g ^ e & (f ^ g)) + (b1b56 >> 14 | b1b56 << 50)
+        d += z56
+        let b0a56 = (a >> 5 | a << 59) ^ a
+        let b0b56 = (b0a56 >> 6 | b0a56 << 58) ^ a
+        j = z56 + (a & b | c & (a | b)) + (b0b56 >> 28 | b0b56 << 36)
+        let b1a57 = (d >> 23 | d << 41) ^ d
+        let b1b57 = (b1a57 >> 4 | b1a57 << 60) ^ d
+        let z57 = g + w[57] + k[57] + (f ^ d & (e ^ f)) + (b1b57 >> 14 | b1b57 << 50)
+        c += z57
+        let b0a57 = (j >> 5 | j << 59) ^ j
+        let b0b57 = (b0a57 >> 6 | b0a57 << 58) ^ j
+        g = z57 + (j & a | b & (j | a)) + (b0b57 >> 28 | b0b57 << 36)
+        let b1a58 = (c >> 23 | c << 41) ^ c
+        let b1b58 = (b1a58 >> 4 | b1a58 << 60) ^ c
+        let z58 = f + w[58] + k[58] + (e ^ c & (d ^ e)) + (b1b58 >> 14 | b1b58 << 50)
+        b += z58
+        let b0a58 = (g >> 5 | g << 59) ^ g
+        let b0b58 = (b0a58 >> 6 | b0a58 << 58) ^ g
+        f = z58 + (g & j | a & (g | j)) + (b0b58 >> 28 | b0b58 << 36)
+        let b1a59 = (b >> 23 | b << 41) ^ b
+        let b1b59 = (b1a59 >> 4 | b1a59 << 60) ^ b
+        let z59 = e + w[59] + k[59] + (d ^ b & (c ^ d)) + (b1b59 >> 14 | b1b59 << 50)
+        a += z59
+        let b0a59 = (f >> 5 | f << 59) ^ f
+        let b0b59 = (b0a59 >> 6 | b0a59 << 58) ^ f
+        e = z59 + (f & g | j & (f | g)) + (b0b59 >> 28 | b0b59 << 36)
+        let b1a60 = (a >> 23 | a << 41) ^ a
+        let b1b60 = (b1a60 >> 4 | b1a60 << 60) ^ a
+        let z60 = d + w[60] + k[60] + (c ^ a & (b ^ c)) + (b1b60 >> 14 | b1b60 << 50)
+        j += z60
+        let b0a60 = (e >> 5 | e << 59) ^ e
+        let b0b60 = (b0a60 >> 6 | b0a60 << 58) ^ e
+        d = z60 + (e & f | g & (e | f)) + (b0b60 >> 28 | b0b60 << 36)
+        let b1a61 = (j >> 23 | j << 41) ^ j
+        let b1b61 = (b1a61 >> 4 | b1a61 << 60) ^ j
+        let z61 = c + w[61] + k[61] + (b ^ j & (a ^ b)) + (b1b61 >> 14 | b1b61 << 50)
+        g += z61
+        let b0a61 = (d >> 5 | d << 59) ^ d
+        let b0b61 = (b0a61 >> 6 | b0a61 << 58) ^ d
+        c = z61 + (d & e | f & (d | e)) + (b0b61 >> 28 | b0b61 << 36)
+        let b1a62 = (g >> 23 | g << 41) ^ g
+        let b1b62 = (b1a62 >> 4 | b1a62 << 60) ^ g
+        let z62 = b + w[62] + k[62] + (a ^ g & (j ^ a)) + (b1b62 >> 14 | b1b62 << 50)
+        f += z62
+        let b0a62 = (c >> 5 | c << 59) ^ c
+        let b0b62 = (b0a62 >> 6 | b0a62 << 58) ^ c
+        b = z62 + (c & d | e & (c | d)) + (b0b62 >> 28 | b0b62 << 36)
+        let b1a63 = (f >> 23 | f << 41) ^ f
+        let b1b63 = (b1a63 >> 4 | b1a63 << 60) ^ f
+        let z63 = a + w[63] + k[63] + (j ^ f & (g ^ j)) + (b1b63 >> 14 | b1b63 << 50)
+        e += z63
+        let b0a63 = (b >> 5 | b << 59) ^ b
+        let b0b63 = (b0a63 >> 6 | b0a63 << 58) ^ b
+        a = z63 + (b & c | d & (b | c)) + (b0b63 >> 28 | b0b63 << 36)
+        let b1a64 = (e >> 23 | e << 41) ^ e
+        let b1b64 = (b1a64 >> 4 | b1a64 << 60) ^ e
+        let z64 = j + w[64] + k[64] + (g ^ e & (f ^ g)) + (b1b64 >> 14 | b1b64 << 50)
+        d += z64
+        let b0a64 = (a >> 5 | a << 59) ^ a
+        let b0b64 = (b0a64 >> 6 | b0a64 << 58) ^ a
+        j = z64 + (a & b | c & (a | b)) + (b0b64 >> 28 | b0b64 << 36)
+        let b1a65 = (d >> 23 | d << 41) ^ d
+        let b1b65 = (b1a65 >> 4 | b1a65 << 60) ^ d
+        let z65 = g + w[65] + k[65] + (f ^ d & (e ^ f)) + (b1b65 >> 14 | b1b65 << 50)
+        c += z65
+        let b0a65 = (j >> 5 | j << 59) ^ j
+        let b0b65 = (b0a65 >> 6 | b0a65 << 58) ^ j
+        g = z65 + (j & a | b & (j | a)) + (b0b65 >> 28 | b0b65 << 36)
+        let b1a66 = (c >> 23 | c << 41) ^ c
+        let b1b66 = (b1a66 >> 4 | b1a66 << 60) ^ c
+        let z66 = f + w[66] + k[66] + (e ^ c & (d ^ e)) + (b1b66 >> 14 | b1b66 << 50)
+        b += z66
+        let b0a66 = (g >> 5 | g << 59) ^ g
+        let b0b66 = (b0a66 >> 6 | b0a66 << 58) ^ g
+        f = z66 + (g & j | a & (g | j)) + (b0b66 >> 28 | b0b66 << 36)
+        let b1a67 = (b >> 23 | b << 41) ^ b
+        let b1b67 = (b1a67 >> 4 | b1a67 << 60) ^ b
+        let z67 = e + w[67] + k[67] + (d ^ b & (c ^ d)) + (b1b67 >> 14 | b1b67 << 50)
+        a += z67
+        let b0a67 = (f >> 5 | f << 59) ^ f
+        let b0b67 = (b0a67 >> 6 | b0a67 << 58) ^ f
+        e = z67 + (f & g | j & (f | g)) + (b0b67 >> 28 | b0b67 << 36)
+        let b1a68 = (a >> 23 | a << 41) ^ a
+        let b1b68 = (b1a68 >> 4 | b1a68 << 60) ^ a
+        let z68 = d + w[68] + k[68] + (c ^ a & (b ^ c)) + (b1b68 >> 14 | b1b68 << 50)
+        j += z68
+        let b0a68 = (e >> 5 | e << 59) ^ e
+        let b0b68 = (b0a68 >> 6 | b0a68 << 58) ^ e
+        d = z68 + (e & f | g & (e | f)) + (b0b68 >> 28 | b0b68 << 36)
+        let b1a69 = (j >> 23 | j << 41) ^ j
+        let b1b69 = (b1a69 >> 4 | b1a69 << 60) ^ j
+        let z69 = c + w[69] + k[69] + (b ^ j & (a ^ b)) + (b1b69 >> 14 | b1b69 << 50)
+        g += z69
+        let b0a69 = (d >> 5 | d << 59) ^ d
+        let b0b69 = (b0a69 >> 6 | b0a69 << 58) ^ d
+        c = z69 + (d & e | f & (d | e)) + (b0b69 >> 28 | b0b69 << 36)
+        let b1a70 = (g >> 23 | g << 41) ^ g
+        let b1b70 = (b1a70 >> 4 | b1a70 << 60) ^ g
+        let z70 = b + w[70] + k[70] + (a ^ g & (j ^ a)) + (b1b70 >> 14 | b1b70 << 50)
+        f += z70
+        let b0a70 = (c >> 5 | c << 59) ^ c
+        let b0b70 = (b0a70 >> 6 | b0a70 << 58) ^ c
+        b = z70 + (c & d | e & (c | d)) + (b0b70 >> 28 | b0b70 << 36)
+        let b1a71 = (f >> 23 | f << 41) ^ f
+        let b1b71 = (b1a71 >> 4 | b1a71 << 60) ^ f
+        let z71 = a + w[71] + k[71] + (j ^ f & (g ^ j)) + (b1b71 >> 14 | b1b71 << 50)
+        e += z71
+        let b0a71 = (b >> 5 | b << 59) ^ b
+        let b0b71 = (b0a71 >> 6 | b0a71 << 58) ^ b
+        a = z71 + (b & c | d & (b | c)) + (b0b71 >> 28 | b0b71 << 36)
+        let b1a72 = (e >> 23 | e << 41) ^ e
+        let b1b72 = (b1a72 >> 4 | b1a72 << 60) ^ e
+        let z72 = j + w[72] + k[72] + (g ^ e & (f ^ g)) + (b1b72 >> 14 | b1b72 << 50)
+        d += z72
+        let b0a72 = (a >> 5 | a << 59) ^ a
+        let b0b72 = (b0a72 >> 6 | b0a72 << 58) ^ a
+        j = z72 + (a & b | c & (a | b)) + (b0b72 >> 28 | b0b72 << 36)
+        let b1a73 = (d >> 23 | d << 41) ^ d
+        let b1b73 = (b1a73 >> 4 | b1a73 << 60) ^ d
+        let z73 = g + w[73] + k[73] + (f ^ d & (e ^ f)) + (b1b73 >> 14 | b1b73 << 50)
+        c += z73
+        let b0a73 = (j >> 5 | j << 59) ^ j
+        let b0b73 = (b0a73 >> 6 | b0a73 << 58) ^ j
+        g = z73 + (j & a | b & (j | a)) + (b0b73 >> 28 | b0b73 << 36)
+        let b1a74 = (c >> 23 | c << 41) ^ c
+        let b1b74 = (b1a74 >> 4 | b1a74 << 60) ^ c
+        let z74 = f + w[74] + k[74] + (e ^ c & (d ^ e)) + (b1b74 >> 14 | b1b74 << 50)
+        b += z74
+        let b0a74 = (g >> 5 | g << 59) ^ g
+        let b0b74 = (b0a74 >> 6 | b0a74 << 58) ^ g
+        f = z74 + (g & j | a & (g | j)) + (b0b74 >> 28 | b0b74 << 36)
+        let b1a75 = (b >> 23 | b << 41) ^ b
+        let b1b75 = (b1a75 >> 4 | b1a75 << 60) ^ b
+        let z75 = e + w[75] + k[75] + (d ^ b & (c ^ d)) + (b1b75 >> 14 | b1b75 << 50)
+        a += z75
+        let b0a75 = (f >> 5 | f << 59) ^ f
+        let b0b75 = (b0a75 >> 6 | b0a75 << 58) ^ f
+        e = z75 + (f & g | j & (f | g)) + (b0b75 >> 28 | b0b75 << 36)
+        let b1a76 = (a >> 23 | a << 41) ^ a
+        let b1b76 = (b1a76 >> 4 | b1a76 << 60) ^ a
+        let z76 = d + w[76] + k[76] + (c ^ a & (b ^ c)) + (b1b76 >> 14 | b1b76 << 50)
+        j += z76
+        let b0a76 = (e >> 5 | e << 59) ^ e
+        let b0b76 = (b0a76 >> 6 | b0a76 << 58) ^ e
+        d = z76 + (e & f | g & (e | f)) + (b0b76 >> 28 | b0b76 << 36)
+        let b1a77 = (j >> 23 | j << 41) ^ j
+        let b1b77 = (b1a77 >> 4 | b1a77 << 60) ^ j
+        let z77 = c + w[77] + k[77] + (b ^ j & (a ^ b)) + (b1b77 >> 14 | b1b77 << 50)
+        g += z77
+        let b0a77 = (d >> 5 | d << 59) ^ d
+        let b0b77 = (b0a77 >> 6 | b0a77 << 58) ^ d
+        c = z77 + (d & e | f & (d | e)) + (b0b77 >> 28 | b0b77 << 36)
+        let b1a78 = (g >> 23 | g << 41) ^ g
+        let b1b78 = (b1a78 >> 4 | b1a78 << 60) ^ g
+        let z78 = b + w[78] + k[78] + (a ^ g & (j ^ a)) + (b1b78 >> 14 | b1b78 << 50)
+        f += z78
+        let b0a78 = (c >> 5 | c << 59) ^ c
+        let b0b78 = (b0a78 >> 6 | b0a78 << 58) ^ c
+        b = z78 + (c & d | e & (c | d)) + (b0b78 >> 28 | b0b78 << 36)
+        let b1a79 = (f >> 23 | f << 41) ^ f
+        let b1b79 = (b1a79 >> 4 | b1a79 << 60) ^ f
+        let z79 = a + w[79] + k[79] + (j ^ f & (g ^ j)) + (b1b79 >> 14 | b1b79 << 50)
+        e += z79
+        let b0a79 = (b >> 5 | b << 59) ^ b
+        let b0b79 = (b0a79 >> 6 | b0a79 << 58) ^ b
+        a = z79 + (b & c | d & (b | c)) + (b0b79 >> 28 | b0b79 << 36)
+        h0 += a
+        h1 += b
+        h2 += c
+        h3 += d
+        h4 += e
+        h5 += f
+        h6 += g
+        h7 += j
+        at += 128
     }
-    d.h[0] += a
-    d.h[1] += b
-    d.h[2] += c
-    d.h[3] += e
-    d.h[4] += f
-    d.h[5] += g
-    d.h[6] += h
-    d.h[7] += j
+    h[0] = h0
+    h[1] = h1
+    h[2] = h2
+    h[3] = h3
+    h[4] = h4
+    h[5] = h5
+    h[6] = h6
+    h[7] = h7
+    at
 }
 
 fn sha_initial(kind: int) -> List[wrapping[u64]] {

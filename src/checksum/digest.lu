@@ -61,10 +61,9 @@ pub fn digest_new(kind: int, bits: int) -> Digest {
             (mut d.w32).push(0)
             i += 1
         }
-    } else {
+    } else if kind == 8 || kind == 9 {
         while i < 80 {
             (mut d.w).push(0)
-            if i < 16 { (mut d.m).push(0) }
             i += 1
         }
     }
@@ -99,7 +98,7 @@ fn digest_block(mut d: Digest, last: bool) {
         sha256_load(mut d.w32, d.buf, 0)
         sha256_compress(mut d)
     } else if d.kind < 10 {
-        sha512_block(mut d)
+        let _ = sha512_blocks(mut d.h, mut d.w, d.k, d.buf)
     } else {
         let _ = blake_blocks(mut d.h, d.lo, d.hi, d.buf, false, last)
     }
@@ -134,6 +133,10 @@ pub fn digest_feed(mut d: Digest, data: List[byte]) {
     }
     if d.kind == 6 || d.kind == 7 {
         sha256_feed(mut d, data)
+        return
+    }
+    if d.kind == 8 || d.kind == 9 {
+        sha512_feed(mut d, data)
         return
     }
     if d.kind == 10 {
@@ -220,6 +223,43 @@ fn sha1_feed(mut d: Digest, data: List[byte]) {
             }
             let _ = sha1_blocks(mut d.h, d.buf)
             at += 64
+        }
+    }
+    while at < total {
+        d.buf[d.used] = data[at]
+        d.used += 1
+        at += 1
+    }
+}
+
+fn sha512_feed(mut d: Digest, data: List[byte]) {
+    let total = data.len
+    if total == 0 { return }
+    let before = d.lo
+    d.lo += total as wrapping[u64]
+    if d.lo < before { d.hi += 1 }
+    var at = 0
+    if d.used > 0 {
+        while d.used < 128 && at < total {
+            d.buf[d.used] = data[at]
+            d.used += 1
+            at += 1
+        }
+        if d.used < 128 { return }
+        let _ = sha512_blocks(mut d.h, mut d.w, d.k, d.buf)
+        d.used = 0
+    }
+    if at == 0 {
+        at = sha512_blocks(mut d.h, mut d.w, d.k, data)
+    } else {
+        while at <= total - 128 {
+            var j = 0
+            while j < 128 {
+                d.buf[j] = data[at + j]
+                j += 1
+            }
+            let _ = sha512_blocks(mut d.h, mut d.w, d.k, d.buf)
+            at += 128
         }
     }
     while at < total {
@@ -358,25 +398,6 @@ pub fn digest_end(mut d: Digest) -> List[byte] {
         j += 1
     }
     result
-}
-
-fn load_words(mut d: Digest, width: int, little: bool) {
-    var i = 0
-    while i < 16 {
-        var x: wrapping[u64] = 0
-        var j = 0
-        while j < width {
-            let shift = (if little then j else width - 1 - j) * 8
-            x = x | d.buf[i * width + j] as int as wrapping[u64] << shift as wrapping[u64]
-            j += 1
-        }
-        d.w[i] = x
-        i += 1
-    }
-}
-
-fn rotr64(x: wrapping[u64], n: int) -> wrapping[u64] {
-    x >> n as wrapping[u64] | x << (64 - n) as wrapping[u64]
 }
 
 /// Encode bytes as lowercase hexadecimal.
