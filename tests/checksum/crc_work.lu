@@ -1,0 +1,21 @@
+//! Appended to an instrumented copy of the digest module by tools/checksumtest.
+
+/// Print CRC loop-step counts, byte total and digest for one chunk partition.
+pub fn crc_work_probe(kind: int, name: str, chunks: List[int]) {
+    var d = digest_new(kind, 32)
+    var offset = 0
+    for len in chunks {
+        var data = List[byte]()
+        var i = 0
+        while i < len {
+            (mut data).push(((offset * 13 + offset / 17) % 256) as byte)
+            offset += 1
+            i += 1
+        }
+        digest_feed(mut d, data)
+    }
+    let steps = d.probe_steps
+    let total = d.lo
+    let hash = hex_bytes(digest_end(mut d))
+    print("{kind} {name} {steps} {total} {hash}")
+}
