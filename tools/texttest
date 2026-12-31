@@ -614,6 +614,82 @@ class StreamAndRefusals(unittest.TestCase):
             else:
                 self.skipTest('callgrind instruction count requires Linux valgrind')
 
+    def test_wc_work_and_edges(self):
+        import re
+        import shutil
+        tier = os.environ.get('BORE_TEXT_TIER', 'release')
+        exe = str(ROOT / 'target' / tier / 'wc')
+        env_c = dict(os.environ, LC_ALL='C')
+        env_u = dict(os.environ, LC_ALL='C.UTF-8')
+        with tempfile.TemporaryDirectory(prefix='bore-wc-work.') as td:
+            pdir = Path(td)
+            # C-locale -L edges: tabs, \r/\f resets preserving maxline, non-printables, no final \n.
+            p = subprocess.run([exe, '-L'], input=b'abcd\rx\n\tab\x00\x01\x7f\xff\nab\fcde',
+                               capture_output=True, env=env_c, timeout=15)
+            self.assertEqual((p.returncode, p.stdout, p.stderr), (0, b'10\n', b''))
+            # C-locale -w edges: byte 160 is whitespace in GNU 9.11, non-printables belong to words,
+            # and a word straddling the 64 KiB chunk boundary stays one word.
+            straddle_c = b'a' * 65535 + b'b' * 10 + b'\xa0\x01\x02\n'
+            p = subprocess.run([exe, '-w'], input=straddle_c, capture_output=True, env=env_c, timeout=15)
+            self.assertEqual((p.returncode, p.stdout, p.stderr), (0, b'2\n', b''))
+            # UTF-8 straddling multibyte at 64 KiB boundary (2-byte and width-2 3-byte CJK),
+            # U+00A0/U+2060 separators, U+200B/U+FEFF non-separators, invalid bytes & truncated seqs.
+            straddle_u = (
+                b'a' * 65535 + 'é'.encode() + b'\n'
+                + b'b' * 65534 + '中'.encode() + b'\n'
+                + 'x\u00a0y\u2060z\u200bw\ufeffv\n'.encode()
+                + b'\xff \xc3\n'
+            )
+            for flags, want in [
+                (['-l', '-w', '-m', '-L'], [b'4', b'6', b'131085', b'65536']),
+                (['-m'], [b'131085']),
+                (['-w'], [b'6']),
+                (['-L'], [b'65536']),
+                (['-l', '-m'], [b'4', b'131085']),
+                (['-l', '-w'], [b'4', b'6']),
+            ]:
+                p = subprocess.run([exe] + flags, input=straddle_u,
+                                   capture_output=True, env=env_u, timeout=15)
+                self.assertEqual((p.returncode, p.stdout.strip().split(), p.stderr),
+                                 (0, want, b''), f'flags={flags}')
+            if os.uname().sysname == 'Linux' and shutil.which('valgrind'):
+                text1m = pdir / 'text1m'
+                unit = b'the quick brown fox jumps over the lazy dog 0123456789\n'
+                text1m.write_bytes((unit * (1048576 // len(unit) + 1))[:1048576])
+                noise = bytearray(1048576)
+                x = 0x12345678
+                for i in range(1048576):
+                    x = (x * 1664525 + 1013904223) & 0xFFFFFFFF
+                    noise[i] = (x >> 24) & 0xFF
+                noise1m = pdir / 'noise1m'
+                noise1m.write_bytes(bytes(noise))
+                for label, env, args, limit in [
+                    ('wc -L noise1m C', env_c, ['-L', str(noise1m)], 12000000),
+                    ('wc -m text1m UTF-8', env_u, ['-m', str(text1m)], 10000000),
+                    ('wc -w text1m UTF-8', env_u, ['-w', str(text1m)], 12000000),
+                ]:
+                    cg = pdir / 'cg.out'
+                    p = subprocess.run(
+                        ['valgrind', '--tool=callgrind', f'--callgrind-out-file={cg}', exe] + args,
+                        stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, env=env, timeout=60,
+                    )
+                    self.assertEqual(p.returncode, 0, p.stderr)
+                    m = re.search(rb'I\s+refs:\s+([0-9,]+)', p.stderr)
+                    self.assertIsNotNone(m, p.stderr)
+                    ir = int(m.group(1).replace(b',', b''))
+                    self.assertLessEqual(ir, limit, f'{label}: Ir={ir} > {limit}')
+                if Path('/usr/bin/time').exists():
+                    p = subprocess.run(['/usr/bin/time', '-v', exe, '-l', str(text1m)],
+                                       stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, env=env_c, timeout=15)
+                    self.assertEqual(p.returncode, 0, p.stderr)
+                    rm = re.search(rb'Maximum resident set size \(kbytes\):\s+([0-9]+)', p.stderr)
+                    self.assertIsNotNone(rm, p.stderr)
+                    rss = int(rm.group(1))
+                    self.assertLessEqual(rss, 3000, f'wc -l peak RSS={rss} KiB > 3000 KiB')
+            else:
+                self.skipTest('callgrind instruction count requires Linux valgrind')
+
+
 
 class CpDestinationValidationTests(unittest.TestCase):
     """cp -r must run per-entry pre-action destination checks even in fresh directories."""
