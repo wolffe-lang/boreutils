@@ -64,46 +64,47 @@ use bore
 
 // ------------------------------------------------ basic regular expressions
 
-/// One compiled atom of a BRE: a byte set, with `star` for `*`.
+/// A compiled BRE stored as flat parallel arrays so matching never copies
+/// atom structs or byte-set tables.
 ///
-/// `kind` is 0 for a set (the common case, which covers a literal, `.`
-/// and a bracket expression), 1 for `^` and 2 for `$`.
-struct Atom {
-    kind: int,
-    set: List[bool],
-    star: bool,
-}
-
-/// A compiled pattern, or the reason it would not compile.
+/// `kinds[a]` is:
+///   0: general byte set at `sets[set_off[a] .. set_off[a] + 256]`
+///   1: `^` anchor
+///   2: `$` anchor
+///   3: single literal byte `lits[a]`
 struct Regex {
-    atoms: List[Atom],
+    kinds: List[int],
+    lits: List[byte],
+    stars: List[bool],
+    set_off: List[int],
+    sets: List[byte],
     error: str,
     /// Matches everything, which is what an empty pattern does.
     always: bool,
-}
-
-fn any_set() -> List[bool] {
-    var t = List[bool]()
-    var i = 0
-    while i < 256 {
-        (mut t).push(true)
-        i += 1
-    }
-    t
-}
-
-fn one_set(b: int) -> List[bool] {
-    var t = List[bool]()
-    var i = 0
-    while i < 256 {
-        (mut t).push(i == b)
-        i += 1
-    }
-    t
+    /// True when the pattern starts with `^`.
+    anchored: bool,
+    /// Literal byte required at index 0 (`^X...` with non-star literal X), or -1.
+    req_first: int,
+    /// True when the entire pattern is `^X` (a single anchored literal byte).
+    exact_first_only: bool,
+    /// Non-empty when the entire pattern is an anchored literal string `^abc`.
+    exact_prefix: List[byte],
 }
 
 fn empty_regex() -> Regex {
-    Regex { atoms: List[Atom](), error: "", always: true }
+    Regex {
+        kinds: List[int](),
+        lits: List[byte](),
+        stars: List[bool](),
+        set_off: List[int](),
+        sets: List[byte](),
+        error: "",
+        always: true,
+        anchored: false,
+        req_first: -1,
+        exact_first_only: false,
+        exact_prefix: List[byte](),
+    }
 }
 
 /// Whether the byte `n` belongs to the named POSIX class, in the C
@@ -163,18 +164,32 @@ pub fn compile(pattern: str) -> Regex {
     while i < bs.len {
         let n = bs[i] as int
         if n == 94 && i == 0 {
-            (mut re.atoms).push(Atom { kind: 1, set: List[bool](), star: false })
+            (mut re.kinds).push(1)
+            (mut re.lits).push(0 as byte)
+            (mut re.stars).push(false)
+            (mut re.set_off).push(-1)
             i += 1
             continue
         }
         if n == 36 && i == bs.len - 1 {
-            (mut re.atoms).push(Atom { kind: 2, set: List[bool](), star: false })
+            (mut re.kinds).push(2)
+            (mut re.lits).push(0 as byte)
+            (mut re.stars).push(false)
+            (mut re.set_off).push(-1)
             i += 1
             continue
         }
-        var set = List[bool]()
+        var kind = 3
+        var lit = 0 as byte
+        var off = -1
         if n == 46 {
-            set = any_set()
+            kind = 0
+            off = re.sets.len
+            var c = 0
+            while c < 256 {
+                (mut re.sets).push(1 as byte)
+                c += 1
+            }
             i += 1
         } else if n == 91 {
             let br = bracket(bs, i)
@@ -182,23 +197,57 @@ pub fn compile(pattern: str) -> Regex {
                 re.error = br.error
                 return re
             }
-            set = br.set
+            kind = 0
+            off = re.sets.len
+            var c = 0
+            while c < 256 {
+                (mut re.sets).push(if br.set[c] then 1 as byte else 0 as byte)
+                c += 1
+            }
             i = br.next
         } else if n == 92 && i + 1 < bs.len {
-            set = one_set(bs[i + 1] as int)
+            lit = bs[i + 1]
             i += 2
         } else {
             // A `*` with nothing to repeat is an ordinary character in a
             // BRE, which is why this branch takes it.
-            set = one_set(n)
+            lit = n as byte
             i += 1
         }
         var star = false
-        if i < bs.len && bs[i] as int == 42 && re.atoms.len + 1 > 0 {
+        if i < bs.len && bs[i] as int == 42 {
             star = true
             i += 1
         }
-        (mut re.atoms).push(Atom { kind: 0, set: set, star: star })
+        (mut re.kinds).push(kind)
+        (mut re.lits).push(lit)
+        (mut re.stars).push(star)
+        (mut re.set_off).push(off)
+    }
+    if re.kinds.len > 0 && re.kinds[0] == 1 {
+        re.anchored = true
+        if re.kinds.len >= 2 && re.kinds[1] == 3 && !re.stars[1] {
+            re.req_first = re.lits[1] as int
+            if re.kinds.len == 2 {
+                re.exact_first_only = true
+            }
+            var all_lit = true
+            var j = 1
+            while j < re.kinds.len {
+                if re.kinds[j] != 3 || re.stars[j] {
+                    all_lit = false
+                    break
+                }
+                j += 1
+            }
+            if all_lit {
+                j = 1
+                while j < re.kinds.len {
+                    (mut re.exact_prefix).push(re.lits[j])
+                    j += 1
+                }
+            }
+        }
     }
     re
 }
@@ -285,16 +334,39 @@ pub fn matches(re: Regex, line: List[byte], from: int, to: int) -> bool {
     if re.always {
         return true
     }
-    if re.atoms.len == 0 {
+    if re.kinds.len == 0 {
         return true
+    }
+    if re.req_first >= 0 {
+        if from >= to || line[from] as int != re.req_first {
+            return false
+        }
+        if re.exact_first_only {
+            return true
+        }
+        let plen = re.exact_prefix.len
+        if plen > 0 {
+            if to - from < plen {
+                return false
+            }
+            var k = 1
+            while k < plen {
+                if line[from + k] != re.exact_prefix[k] {
+                    return false
+                }
+                k += 1
+            }
+            return true
+        }
+        return match_at(re, 2, line, from, to, from + 1)
+    }
+    if re.anchored {
+        return match_at(re, 1, line, from, to, from)
     }
     var start = from
     while start <= to {
         if match_at(re, 0, line, from, to, start) {
             return true
-        }
-        if (copy re.atoms[0]).kind == 1 {
-            return false
         }
         start += 1
     }
@@ -302,36 +374,59 @@ pub fn matches(re: Regex, line: List[byte], from: int, to: int) -> bool {
 }
 
 /// Backtracking match of `re` from atom `a` at offset `at`, over the
-/// window `line[from..to]`.
+/// window `line[from..to]`. Zero allocations or copies per step.
 fn match_at(re: Regex, a: int, line: List[byte], from: int, to: int, at: int) -> bool {
-    if a >= re.atoms.len {
+    if a >= re.kinds.len {
         return true
     }
-    let atom = copy re.atoms[a]
-    if atom.kind == 1 {
+    let kind = re.kinds[a]
+    if kind == 1 {
         if at != from {
             return false
         }
         return match_at(re, a + 1, line, from, to, at)
     }
-    if atom.kind == 2 {
+    if kind == 2 {
         if at != to {
             return false
         }
         return match_at(re, a + 1, line, from, to, at)
     }
-    if !atom.star {
+    let star = re.stars[a]
+    if kind == 3 {
+        let lit = re.lits[a]
+        if !star {
+            if at >= to || line[at] != lit {
+                return false
+            }
+            return match_at(re, a + 1, line, from, to, at + 1)
+        }
+        var most = at
+        while most < to && line[most] == lit {
+            most += 1
+        }
+        var k = most
+        while k >= at {
+            if match_at(re, a + 1, line, from, to, k) {
+                return true
+            }
+            k -= 1
+        }
+        return false
+    }
+    let off = re.set_off[a]
+    if !star {
         if at >= to {
             return false
         }
-        if !atom.set[line[at] as int] {
+        if re.sets[off + line[at] as int] == 0 as byte {
             return false
         }
         return match_at(re, a + 1, line, from, to, at + 1)
     }
     // Greedy, then give back one at a time.
     var most = at
-    while most < to && atom.set[line[most] as int] {
+    while most < to && re.sets[off + line[most] as int] != 0 as byte {
         most += 1
     }
     var k = most
@@ -369,7 +464,7 @@ struct Conf {
 }
 
 fn chunk() -> int {
-    1048576
+    32768
 }
 
 fn spaces(n: int) -> str {
@@ -759,41 +854,607 @@ fn delim_bytes(delim: str, times: int) -> List[byte] {
     out
 }
 
-/// One line, written into the chunk's own output buffer.
-///
-/// `line[from..to]` is the line WHERE IT WAS READ — in the chunk when it
-/// arrived whole, and in the carry-over buffer only when it straddled a
-/// boundary. The streaming lane measured that cutting a line out of the
-/// chunk it arrived in beats copying it anywhere first, and this is that
-/// shape.
-fn put_line(
-    mut buf: List[byte],
+fn make_outbuf() -> List[byte] {
+    var b = List[byte]()
+    (mut b).reserve(32768)
+    var i = 0
+    while i < 32768 {
+        (mut b).push(0 as byte)
+        i += 1
+    }
+    b
+}
+
+fn flush_buf(out: bore.Out, obuf: List[byte], pos: int) -> () ! {io} {
+    if pos <= 0 {
+        return
+    }
+    if pos == obuf.len {
+        bore.write_direct(out, obuf)?
+        return
+    }
+    var failed = false
+    region tail {
+        bore.write_direct(out, obuf[0..pos]) else |_| {
+            failed = true
+        }
+    }
+    if failed {
+        return io
+    }
+}
+
+fn copy_span32(mut dst: List[byte], dp: int, src: List[byte], sp: int, n: int) {
+    if dst.len != 32768 {
+        return
+    }
+    if dp < 0 {
+        return
+    }
+    if sp < 0 {
+        return
+    }
+    if n <= 0 {
+        return
+    }
+    if dp + n > 32768 {
+        return
+    }
+    if sp + n > src.len {
+        return
+    }
+    var d = dp
+    var s = sp
+    let se = sp + n
+    if src.len == 32768 {
+        while s < se {
+            if s >= 32768 {
+                break
+            }
+            if d >= 32768 {
+                break
+            }
+            dst[d] = src[s]
+            d += 1
+            s += 1
+        }
+        return
+    }
+    while s < se {
+        if d >= 32768 {
+            break
+        }
+        dst[d] = src[s]
+        d += 1
+        s += 1
+    }
+}
+
+fn obuf_push(out: bore.Out, mut obuf: List[byte], mut opos: int, b: byte) -> () ! {io} {
+    if obuf.len != 32768 {
+        return
+    }
+    if opos < 0 {
+        return
+    }
+    if opos >= 32768 {
+        bore.write_direct(out, obuf)?
+        opos = 0
+    }
+    obuf[opos] = b
+    opos += 1
+    if opos == 32768 {
+        bore.write_direct(out, obuf)?
+        opos = 0
+    }
+}
+
+fn obuf_copy(
+    out: bore.Out,
+    mut obuf: List[byte],
+    mut opos: int,
+    src: List[byte],
+    sp: int,
+    n: int,
+) -> () ! {io} {
+    if obuf.len != 32768 {
+        return
+    }
+    var at = sp
+    var left = n
+    while left > 0 {
+        let avail = 32768 - opos
+        var take_n = left
+        if take_n > avail {
+            take_n = avail
+        }
+        copy_span32(mut obuf, opos, src, at, take_n)
+        opos += take_n
+        at += take_n
+        left -= take_n
+        if opos == 32768 {
+            bore.write_direct(out, obuf)?
+            opos = 0
+        }
+    }
+}
+
+fn obuf_repeat(out: bore.Out, mut obuf: List[byte], mut opos: int, b: byte, n: int) -> () ! {io} {
+    var i = 0
+    while i < n {
+        obuf_push(out, mut obuf, mut opos, b)?
+        i += 1
+    }
+}
+
+fn make_digits_buf() -> List[byte] {
+    var b = List[byte]()
+    (mut b).reserve(24)
+    var i = 0
+    while i < 24 {
+        (mut b).push(48 as byte)
+        i += 1
+    }
+    b
+}
+
+/// Format `num` directly into `obuf` with zero heap allocations.
+fn emit_number(
+    out: bore.Out,
+    mut obuf: List[byte],
+    mut opos: int,
+    mut dbuf: List[byte],
+    num: int,
+    format: int,
+    width: int,
+    sep_bs: List[byte],
+) -> () ! {io} {
+    if dbuf.len != 24 {
+        return
+    }
+    var neg = false
+    var uv: wrapping[u64] = 0
+    if num < 0 {
+        neg = true
+        uv = 0 as wrapping[u64] - num as wrapping[u64]
+    } else {
+        uv = num as wrapping[u64]
+    }
+    var pos = 24
+    if uv == 0 as wrapping[u64] {
+        pos = 23
+        dbuf[23] = 48 as byte
+    } else {
+        while uv > 0 as wrapping[u64] && pos > 0 {
+            pos -= 1
+            let rem = uv % 10 as wrapping[u64]
+            dbuf[pos] = (48 + rem as int) as byte
+            uv = uv / 10 as wrapping[u64]
+        }
+    }
+    let dlen = 24 - pos
+    let total_len = dlen + if neg then 1 else 0
+    let pad_n = width - total_len
+    if format == 0 {
+        if neg {
+            obuf_push(out, mut obuf, mut opos, 45 as byte)?
+        }
+        obuf_copy(out, mut obuf, mut opos, dbuf, pos, dlen)?
+        if pad_n > 0 {
+            obuf_repeat(out, mut obuf, mut opos, 32 as byte, pad_n)?
+        }
+    } else if format == 1 {
+        if pad_n > 0 {
+            obuf_repeat(out, mut obuf, mut opos, 32 as byte, pad_n)?
+        }
+        if neg {
+            obuf_push(out, mut obuf, mut opos, 45 as byte)?
+        }
+        obuf_copy(out, mut obuf, mut opos, dbuf, pos, dlen)?
+    } else {
+        if neg {
+            obuf_push(out, mut obuf, mut opos, 45 as byte)?
+        }
+        if pad_n > 0 {
+            obuf_repeat(out, mut obuf, mut opos, 48 as byte, pad_n)?
+        }
+        obuf_copy(out, mut obuf, mut opos, dbuf, pos, dlen)?
+    }
+    if sep_bs.len > 0 {
+        obuf_copy(out, mut obuf, mut opos, sep_bs, 0, sep_bs.len)?
+    }
+}
+
+/// Initialize a 24-byte incremental ASCII counter (`nb[start..24]`, with
+/// `sep_b` at index 23 and the ones digit at index 22) for `rn` or `rz`.
+fn init_inc_buf(mut nb: List[byte], num: int, zero_fill: bool, sep_b: byte) -> int {
+    if nb.len != 24 {
+        return 22
+    }
+    let fill = if zero_fill then 48 as byte else 32 as byte
+    var i = 0
+    while i < 23 {
+        nb[i] = fill
+        i += 1
+    }
+    nb[23] = sep_b
+    var v = num
+    var k = 22
+    if v == 0 {
+        nb[22] = 48 as byte
+        return 22
+    }
+    while v > 0 && k >= 0 {
+        nb[k] = (48 + v % 10) as byte
+        v = v / 10
+        k -= 1
+    }
+    k + 1
+}
+
+struct NlStep {
+    at: int,
+    opos: int,
+    nlo: int,
+    nstart: int,
+    num: int,
+    /// 0: obuf full, 1: hit potential section delimiter, 2: straddling end of chunk, 4: chunk done.
+    state: int,
+}
+
+/// Zero-call constant-bound batch loop for `nl` in body/header/footer
+/// when style is `a` (join==1), `t`, or `n`, with `step == 1`, `num >= 0`,
+/// `format` in `{rn, rz}`, `width <= 18`, and single-byte separator.
+fn nl_fast_batch(
+    mut obuf: List[byte],
+    opos0: int,
+    mut nb: List[byte],
+    nlo0: int,
+    nstart0: int,
+    num0: int,
+    chunk: List[byte],
+    at0: int,
+    style_kind: int,
+    pad_len: int,
+    delim_on: bool,
+    delim_first: byte,
+) -> NlStep {
+    if obuf.len != 32768 {
+        return NlStep { at: at0, opos: opos0, nlo: nlo0, nstart: nstart0, num: num0, state: 1 }
+    }
+    if chunk.len != 32768 {
+        return NlStep { at: at0, opos: opos0, nlo: nlo0, nstart: nstart0, num: num0, state: 1 }
+    }
+    if nb.len != 24 {
+        return NlStep { at: at0, opos: opos0, nlo: nlo0, nstart: nstart0, num: num0, state: 1 }
+    }
+    if opos0 < 0 {
+        return NlStep { at: at0, opos: opos0, nlo: nlo0, nstart: nstart0, num: num0, state: 1 }
+    }
+    if at0 < 0 {
+        return NlStep { at: at0, opos: opos0, nlo: nlo0, nstart: nstart0, num: num0, state: 1 }
+    }
+    if nstart0 < 0 {
+        return NlStep { at: at0, opos: opos0, nlo: nlo0, nstart: nstart0, num: num0, state: 1 }
+    }
+    if nstart0 > 22 {
+        return NlStep { at: at0, opos: opos0, nlo: nlo0, nstart: nstart0, num: num0, state: 1 }
+    }
+    if nlo0 < 0 {
+        return NlStep { at: at0, opos: opos0, nlo: nlo0, nstart: nstart0, num: num0, state: 1 }
+    }
+    if nlo0 > 22 {
+        return NlStep { at: at0, opos: opos0, nlo: nlo0, nstart: nstart0, num: num0, state: 1 }
+    }
+    if pad_len < 0 {
+        return NlStep { at: at0, opos: opos0, nlo: nlo0, nstart: nstart0, num: num0, state: 1 }
+    }
+    if pad_len > 32 {
+        return NlStep { at: at0, opos: opos0, nlo: nlo0, nstart: nstart0, num: num0, state: 1 }
+    }
+    var at = at0
+    var op = opos0
+    var nlo = nlo0
+    var nstart = nstart0
+    var added: wrapping[u64] = 0
+    var d22 = nb[22]
+    while at < 32768 {
+        if op > 32730 {
+            nb[22] = d22
+            return NlStep {
+                at: at,
+                opos: op,
+                nlo: nlo,
+                nstart: nstart,
+                num: num0 + added as int,
+                state: 0,
+            }
+        }
+        let line_start = at
+        let first_b = chunk[at]
+        // Quick section-delimiter guard: only lines starting with `delim_first`
+        // can possibly be a header/body/footer marker.
+        if delim_on && first_b == delim_first {
+            nb[22] = d22
+            return NlStep {
+                at: line_start,
+                opos: op,
+                nlo: nlo,
+                nstart: nstart,
+                num: num0 + added as int,
+                state: 1,
+            }
+        }
+        // Empty line (`first_b == '\n'`).
+        if first_b == 10 as byte {
+            if style_kind == 0 {
+                nb[22] = d22
+                if nstart == 17 {
+                    obuf[op] = nb[17]
+                    obuf[op + 1] = nb[18]
+                    obuf[op + 2] = nb[19]
+                    obuf[op + 3] = nb[20]
+                    obuf[op + 4] = nb[21]
+                    obuf[op + 5] = d22
+                    obuf[op + 6] = nb[23]
+                    op += 7
+                } else if nstart == 16 {
+                    obuf[op] = nb[16]
+                    obuf[op + 1] = nb[17]
+                    obuf[op + 2] = nb[18]
+                    obuf[op + 3] = nb[19]
+                    obuf[op + 4] = nb[20]
+                    obuf[op + 5] = nb[21]
+                    obuf[op + 6] = d22
+                    obuf[op + 7] = nb[23]
+                    op += 8
+                } else if nstart == 15 {
+                    obuf[op] = nb[15]
+                    obuf[op + 1] = nb[16]
+                    obuf[op + 2] = nb[17]
+                    obuf[op + 3] = nb[18]
+                    obuf[op + 4] = nb[19]
+                    obuf[op + 5] = nb[20]
+                    obuf[op + 6] = nb[21]
+                    obuf[op + 7] = d22
+                    obuf[op + 8] = nb[23]
+                    op += 9
+                } else if nstart == 14 {
+                    obuf[op] = nb[14]
+                    obuf[op + 1] = nb[15]
+                    obuf[op + 2] = nb[16]
+                    obuf[op + 3] = nb[17]
+                    obuf[op + 4] = nb[18]
+                    obuf[op + 5] = nb[19]
+                    obuf[op + 6] = nb[20]
+                    obuf[op + 7] = nb[21]
+                    obuf[op + 8] = d22
+                    obuf[op + 9] = nb[23]
+                    op += 10
+                } else {
+                    var k = nstart
+                    while k < 24 {
+                        if op >= 32768 {
+                            break
+                        }
+                        obuf[op] = nb[k]
+                        op += 1
+                        k += 1
+                    }
+                }
+                if d22 < 57 as byte {
+                    d22 = (d22 as int + 1) as byte
+                } else {
+                    nb[22] = d22
+                    var j = 22
+                    while j >= nlo && nb[j] == 57 as byte {
+                        nb[j] = 48 as byte
+                        j -= 1
+                    }
+                    if j < nlo {
+                        if j >= 0 {
+                            nlo = j
+                            nb[j] = 49 as byte
+                            if nlo < nstart {
+                                nstart = nlo
+                            }
+                        }
+                    } else {
+                        nb[j] = (nb[j] as int + 1) as byte
+                    }
+                    d22 = nb[22]
+                }
+                added += 1
+            } else {
+                var p = 0
+                while p < pad_len {
+                    if op >= 32768 {
+                        break
+                    }
+                    obuf[op] = 32 as byte
+                    op += 1
+                    p += 1
+                }
+            }
+            if op < 32768 {
+                obuf[op] = 10 as byte
+                op += 1
+            }
+            at += 1
+            continue
+        }
+        // Non-empty line: verify it terminates within this chunk and fits `obuf`.
+        let saved_op = op
+        if style_kind == 0 || style_kind == 1 {
+            if nstart == 17 {
+                obuf[op] = nb[17]
+                obuf[op + 1] = nb[18]
+                obuf[op + 2] = nb[19]
+                obuf[op + 3] = nb[20]
+                obuf[op + 4] = nb[21]
+                obuf[op + 5] = d22
+                obuf[op + 6] = nb[23]
+                op += 7
+            } else if nstart == 16 {
+                obuf[op] = nb[16]
+                obuf[op + 1] = nb[17]
+                obuf[op + 2] = nb[18]
+                obuf[op + 3] = nb[19]
+                obuf[op + 4] = nb[20]
+                obuf[op + 5] = nb[21]
+                obuf[op + 6] = d22
+                obuf[op + 7] = nb[23]
+                op += 8
+            } else if nstart == 15 {
+                obuf[op] = nb[15]
+                obuf[op + 1] = nb[16]
+                obuf[op + 2] = nb[17]
+                obuf[op + 3] = nb[18]
+                obuf[op + 4] = nb[19]
+                obuf[op + 5] = nb[20]
+                obuf[op + 6] = nb[21]
+                obuf[op + 7] = d22
+                obuf[op + 8] = nb[23]
+                op += 9
+            } else if nstart == 14 {
+                obuf[op] = nb[14]
+                obuf[op + 1] = nb[15]
+                obuf[op + 2] = nb[16]
+                obuf[op + 3] = nb[17]
+                obuf[op + 4] = nb[18]
+                obuf[op + 5] = nb[19]
+                obuf[op + 6] = nb[20]
+                obuf[op + 7] = nb[21]
+                obuf[op + 8] = d22
+                obuf[op + 9] = nb[23]
+                op += 10
+            } else {
+                nb[22] = d22
+                var k = nstart
+                while k < 24 {
+                    if op >= 32768 {
+                        break
+                    }
+                    obuf[op] = nb[k]
+                    op += 1
+                    k += 1
+                }
+            }
+        } else if pad_len == 7 {
+            obuf[op] = 32 as byte
+            obuf[op + 1] = 32 as byte
+            obuf[op + 2] = 32 as byte
+            obuf[op + 3] = 32 as byte
+            obuf[op + 4] = 32 as byte
+            obuf[op + 5] = 32 as byte
+            obuf[op + 6] = 32 as byte
+            op += 7
+        } else {
+            var p = 0
+            while p < pad_len {
+                if op >= 32768 {
+                    break
+                }
+                obuf[op] = 32 as byte
+                op += 1
+                p += 1
+            }
+        }
+        var hit = false
+        while at < 32768 {
+            if op >= 32768 {
+                nb[22] = d22
+                return NlStep {
+                    at: line_start,
+                    opos: saved_op,
+                    nlo: nlo,
+                    nstart: nstart,
+                    num: num0 + added as int,
+                    state: 0,
+                }
+            }
+            let b = chunk[at]
+            obuf[op] = b
+            at += 1
+            op += 1
+            if b == 10 as byte {
+                hit = true
+                break
+            }
+        }
+        if !hit {
+            nb[22] = d22
+            return NlStep {
+                at: line_start,
+                opos: saved_op,
+                nlo: nlo,
+                nstart: nstart,
+                num: num0 + added as int,
+                state: 2,
+            }
+        }
+        if style_kind == 0 || style_kind == 1 {
+            if d22 < 57 as byte {
+                d22 = (d22 as int + 1) as byte
+            } else {
+                nb[22] = d22
+                var j = 22
+                while j >= nlo && nb[j] == 57 as byte {
+                    nb[j] = 48 as byte
+                    j -= 1
+                }
+                if j < nlo {
+                    if j >= 0 {
+                        nlo = j
+                        nb[j] = 49 as byte
+                        if nlo < nstart {
+                            nstart = nlo
+                        }
+                    }
+                } else {
+                    nb[j] = (nb[j] as int + 1) as byte
+                }
+                d22 = nb[22]
+            }
+            added += 1
+        }
+    }
+    nb[22] = d22
+    NlStep {
+        at: at,
+        opos: op,
+        nlo: nlo,
+        nstart: nstart,
+        num: num0 + added as int,
+        state: 4,
+    }
+}
+
+/// Write one line directly into `obuf` without allocations.
+fn put_line_obuf(
+    out: bore.Out,
+    mut obuf: List[byte],
+    mut opos: int,
+    mut dbuf: List[byte],
     line: List[byte],
     from: int,
     to: int,
-    prefix: str,
-    sep: str,
-    pad: str,
+    num: int,
+    c: Conf,
+    sep_bs: List[byte],
+    pad_bs: List[byte],
     show: bool,
-) {
+) -> () ! {io} {
     if show {
-        for b in prefix.bytes() {
-            (mut buf).push(b)
-        }
-        for b in sep.bytes() {
-            (mut buf).push(b)
-        }
-    } else {
-        for b in pad.bytes() {
-            (mut buf).push(b)
-        }
+        emit_number(out, mut obuf, mut opos, mut dbuf, num, c.format, c.width, sep_bs)?
+    } else if pad_bs.len > 0 {
+        obuf_copy(out, mut obuf, mut opos, pad_bs, 0, pad_bs.len)?
     }
-    var i = from
-    while i < to {
-        (mut buf).push(line[i])
-        i += 1
+    let n = to - from
+    if n > 0 {
+        obuf_copy(out, mut obuf, mut opos, line, from, n)?
     }
-    (mut buf).push(10 as byte)
+    obuf_push(out, mut obuf, mut opos, 10 as byte)?
 }
 
 /// Number one file, answering where the next one starts.
@@ -804,185 +1465,411 @@ fn number_file(out: bore.Out, src: bore.In, c: Conf, at_in: Where) -> Where {
         pending = List[byte]()
     }
     var pending_len = 0
+    var obuf = make_outbuf()
+    var opos = 0
+    var dbuf = make_digits_buf()
+    var nb = make_digits_buf()
     var num = at_in.num
     var section = at_in.section
     var wfail = at_in.wfail
     var blanks = 0
     var stop = false
+    let delim_on = c.delim.len > 0
     let head = delim_bytes(c.delim, 3)
     let body = delim_bytes(c.delim, 2)
     let foot = delim_bytes(c.delim, 1)
-    let pad = spaces(c.width + c.sep.len)
+    let delim_first = if delim_on then foot[0] else 0 as byte
+    let sep_bs = c.sep.bytes()
+    let pad_len = c.width + sep_bs.len
+    var pad_bs = List[byte]()
+    (mut pad_bs).reserve(pad_len)
+    var pi = 0
+    while pi < pad_len {
+        (mut pad_bs).push(32 as byte)
+        pi += 1
+    }
+    let inc_eligible = c.step == 1 &&
+        c.width <= 18 &&
+        (c.format == 1 || c.format == 2) &&
+        sep_bs.len == 1 &&
+        pad_len <= 32
+    let sep_b = if sep_bs.len == 1 then sep_bs[0] else 9 as byte
+    var nlo = 22
+    var nstart = 23 - c.width
+    if nstart < 0 {
+        nstart = 0
+    }
+    var inc_ready = false
+    if inc_eligible && num >= 0 {
+        nlo = init_inc_buf(mut nb, num, c.format == 2, sep_b)
+        nstart = 23 - c.width
+        if nlo < nstart {
+            nstart = nlo
+        }
+        inc_ready = true
+    }
     while !stop {
         region pass {
             let piece = bore.read_chunk(src, chunk()) else |err| match err {
                 eof => { stop = true; List[byte]() },
                 io => { stop = true; List[byte]() },
             }
-            if piece.len == 0 {
+            let plen = piece.len
+            if plen == 0 {
                 stop = true
             }
-            var buf = List[byte]()
             var at = 0
-            var k = 0
-            while k < piece.len {
-                // Straight to the next newline: `bytes_find` (wolf
-                // 0.2.26) scans in the target's vector instructions.
-                let next = bytes_find(piece, 10 as byte, k) else piece.len
-                k = next
-                if k < piece.len {
-                    // A line that straddled the boundary finishes in the
-                    // carry-over buffer; every other line is read where
-                    // it lies, with no copy at all.
-                    var from = at
-                    var to = k
-                    var straddled = pending_len > 0
-                    if straddled {
-                        in keep {
-                            var j = at
-                            while j < k {
-                                if pending_len < pending.len {
-                                    pending[pending_len] = piece[j]
-                                } else {
-                                    (mut pending).push(piece[j])
+            while at < plen && !stop {
+                if pending_len == 0 && plen == 32768 && delim_on {
+                    let sk = if section == 1 {
+                        c.body.kind
+                    } else if section == 0 {
+                        c.header.kind
+                    } else {
+                        c.footer.kind
+                    }
+                    let batch_ok = sk == 2 ||
+                        sk == 1 && inc_ready ||
+                        sk == 0 && c.join == 1 && inc_ready
+                    if batch_ok {
+                        let st = nl_fast_batch(
+                            mut obuf,
+                            opos,
+                            mut nb,
+                            nlo,
+                            nstart,
+                            num,
+                            piece,
+                            at,
+                            sk,
+                            pad_len,
+                            delim_on,
+                            delim_first,
+                        )
+                        at = st.at
+                        opos = st.opos
+                        nlo = st.nlo
+                        nstart = st.nstart
+                        num = st.num
+                        if st.state == 4 {
+                            break
+                        }
+                        if st.state == 0 {
+                            if opos == 32768 {
+                                bore.write_direct(out, obuf) else |_| {
+                                    wfail = true
+                                    stop = true
+                                    break
                                 }
-                                pending_len += 1
-                                j += 1
+                                opos = 0
+                                continue
                             }
                         }
-                        from = 0
-                        to = pending_len
+                        if st.state == 2 {
+                            in keep {
+                                var j = at
+                                while j < plen {
+                                    if pending_len < pending.len {
+                                        pending[pending_len] = piece[j]
+                                    } else {
+                                        (mut pending).push(piece[j])
+                                    }
+                                    pending_len += 1
+                                    j += 1
+                                }
+                            }
+                            at = plen
+                            break
+                        }
                     }
-                    var marked = -1
+                }
+                let next = bytes_find(piece, 10 as byte, at) else -1
+                if next < 0 {
+                    in keep {
+                        var j = at
+                        while j < plen {
+                            if pending_len < pending.len {
+                                pending[pending_len] = piece[j]
+                            } else {
+                                (mut pending).push(piece[j])
+                            }
+                            pending_len += 1
+                            j += 1
+                        }
+                    }
+                    at = plen
+                    break
+                }
+                var from = at
+                var to = next
+                let straddled = pending_len > 0
+                if straddled {
+                    in keep {
+                        var j = at
+                        while j < next {
+                            if pending_len < pending.len {
+                                pending[pending_len] = piece[j]
+                            } else {
+                                (mut pending).push(piece[j])
+                            }
+                            pending_len += 1
+                            j += 1
+                        }
+                    }
+                    from = 0
+                    to = pending_len
+                }
+                let n = to - from
+                var marked = -1
+                if !delim_on {
+                    if n == 0 {
+                        marked = 0
+                    }
+                } else if n > 0 {
                     if straddled {
-                        if is_delim(pending, from, to, head) {
+                        if pending[0] == delim_first {
+                            if is_delim(pending, from, to, head) {
+                                marked = 0
+                            } else if is_delim(pending, from, to, body) {
+                                marked = 1
+                            } else if is_delim(pending, from, to, foot) {
+                                marked = 2
+                            }
+                        }
+                    } else if piece[from] == delim_first {
+                        if is_delim(piece, from, to, head) {
                             marked = 0
-                        } else if is_delim(pending, from, to, body) {
+                        } else if is_delim(piece, from, to, body) {
                             marked = 1
-                        } else if is_delim(pending, from, to, foot) {
+                        } else if is_delim(piece, from, to, foot) {
                             marked = 2
                         }
-                    } else if is_delim(piece, from, to, head) {
-                        marked = 0
-                    } else if is_delim(piece, from, to, body) {
-                        marked = 1
-                    } else if is_delim(piece, from, to, foot) {
-                        marked = 2
                     }
-                    if marked >= 0 {
-                        section = marked
-                        blanks = 0
-                        if c.renumber {
-                            num = c.start
+                }
+                if marked >= 0 {
+                    section = marked
+                    blanks = 0
+                    if c.renumber {
+                        num = c.start
+                        if inc_eligible && num >= 0 {
+                            nlo = init_inc_buf(mut nb, num, c.format == 2, sep_b)
+                            nstart = 23 - c.width
+                            if nlo < nstart {
+                                nstart = nlo
+                            }
+                            inc_ready = true
+                        } else {
+                            inc_ready = false
                         }
-                        (mut buf).push(10 as byte)
+                    }
+                    obuf_push(out, mut obuf, mut opos, 10 as byte) else |_| {
+                        wfail = true
+                        stop = true
+                    }
+                } else {
+                    let sk = if section == 1 {
+                        c.body.kind
+                    } else if section == 0 {
+                        c.header.kind
                     } else {
-                        var style = copy c.body
-                        if section == 0 {
-                            style = copy c.header
-                        }
-                        if section == 2 {
-                            style = copy c.footer
-                        }
-                        var show = false
-                        let n = to - from
-                        if style.kind == 0 {
-                            if n == 0 {
-                                blanks += 1
-                                if blanks >= c.join {
-                                    blanks = 0
-                                    show = true
-                                }
-                            } else {
+                        c.footer.kind
+                    }
+                    var show = false
+                    if sk == 0 {
+                        if n == 0 {
+                            blanks += 1
+                            if blanks >= c.join {
                                 blanks = 0
                                 show = true
                             }
-                        } else if style.kind == 1 {
+                        } else {
                             blanks = 0
-                            show = n > 0
-                        } else if style.kind == 3 {
-                            blanks = 0
-                            if straddled {
-                                show = matches(style.re, pending, from, to)
+                            show = true
+                        }
+                    } else if sk == 1 {
+                        blanks = 0
+                        show = n > 0
+                    } else if sk == 3 {
+                        blanks = 0
+                        if section == 1 {
+                            show = if straddled {
+                                matches(c.body.re, pending, from, to)
                             } else {
-                                show = matches(style.re, piece, from, to)
+                                matches(c.body.re, piece, from, to)
+                            }
+                        } else if section == 0 {
+                            show = if straddled {
+                                matches(c.header.re, pending, from, to)
+                            } else {
+                                matches(c.header.re, piece, from, to)
                             }
                         } else {
-                            blanks = 0
+                            show = if straddled {
+                                matches(c.footer.re, pending, from, to)
+                            } else {
+                                matches(c.footer.re, piece, from, to)
+                            }
                         }
-                        var prefix = ""
-                        if show {
-                            prefix = numbered(num, c.format, c.width)
-                            num += c.step
+                    } else {
+                        blanks = 0
+                    }
+                    let line_num = num
+                    let use_inc = show && inc_ready
+                    if use_inc && !straddled && opos + (24 - nstart) + n + 1 < 32768 {
+                        copy_span32(mut obuf, opos, nb, nstart, 24 - nstart)
+                        opos += 24 - nstart
+                        if n > 0 {
+                            copy_span32(mut obuf, opos, piece, from, n)
+                            opos += n
                         }
-                        if straddled {
-                            put_line(mut buf, pending, from, to, prefix, c.sep, pad, show)
+                        obuf[opos] = 10 as byte
+                        opos += 1
+                    } else if !show && !straddled && opos + pad_len + n + 1 < 32768 {
+                        if pad_len > 0 {
+                            copy_span32(mut obuf, opos, pad_bs, 0, pad_len)
+                            opos += pad_len
+                        }
+                        if n > 0 {
+                            copy_span32(mut obuf, opos, piece, from, n)
+                            opos += n
+                        }
+                        obuf[opos] = 10 as byte
+                        opos += 1
+                    } else if straddled {
+                        put_line_obuf(
+                            out,
+                            mut obuf,
+                            mut opos,
+                            mut dbuf,
+                            pending,
+                            from,
+                            to,
+                            line_num,
+                            c,
+                            sep_bs,
+                            pad_bs,
+                            show,
+                        ) else |_| {
+                            wfail = true
+                            stop = true
+                        }
+                    } else {
+                        put_line_obuf(
+                            out,
+                            mut obuf,
+                            mut opos,
+                            mut dbuf,
+                            piece,
+                            from,
+                            to,
+                            line_num,
+                            c,
+                            sep_bs,
+                            pad_bs,
+                            show,
+                        ) else |_| {
+                            wfail = true
+                            stop = true
+                        }
+                    }
+                    if show {
+                        num += c.step
+                        if inc_eligible && num >= 0 {
+                            if inc_ready && c.step == 1 {
+                                let d = nb[22] as int
+                                if d < 57 {
+                                    nb[22] = (d + 1) as byte
+                                } else {
+                                    var j = 22
+                                    while j >= nlo && nb[j] == 57 as byte {
+                                        nb[j] = 48 as byte
+                                        j -= 1
+                                    }
+                                    if j < nlo {
+                                        if j >= 0 {
+                                            nlo = j
+                                            nb[j] = 49 as byte
+                                            if nlo < nstart {
+                                                nstart = nlo
+                                            }
+                                        }
+                                    } else {
+                                        nb[j] = (nb[j] as int + 1) as byte
+                                    }
+                                }
+                            } else {
+                                nlo = init_inc_buf(mut nb, num, c.format == 2, sep_b)
+                                nstart = 23 - c.width
+                                if nlo < nstart {
+                                    nstart = nlo
+                                }
+                                inc_ready = true
+                            }
                         } else {
-                            put_line(mut buf, piece, from, to, prefix, c.sep, pad, show)
+                            inc_ready = false
                         }
                     }
-                    if straddled {
-                        pending_len = 0
-                    }
-                    at = k + 1
                 }
-                k += 1
-            }
-            if at < piece.len {
-                in keep {
-                    var j = at
-                    while j < piece.len {
-                        if pending_len < pending.len {
-                            pending[pending_len] = piece[j]
-                        } else {
-                            (mut pending).push(piece[j])
-                        }
-                        pending_len += 1
-                        j += 1
-                    }
+                if straddled {
+                    pending_len = 0
                 }
+                at = next + 1
             }
-            // Nothing written is never a failure, which is rule five of
-            // the exit convention.
-            if buf.len > 0 {
-                bore.write_direct(out, buf) else |_| {
-                    wfail = true
-                    stop = true
-                }
+        }
+        if !stop && !wfail && opos > 0 {
+            flush_buf(out, obuf, opos) else |_| {
+                wfail = true
+                stop = true
             }
+            opos = 0
         }
     }
     // A last line with no newline still gets one.
-    region tail {
-        var buf = List[byte]()
-        if pending_len > 0 {
-            var style = copy c.body
-            if section == 0 {
-                style = copy c.header
-            }
-            if section == 2 {
-                style = copy c.footer
-            }
-            var show = false
-            if style.kind == 0 {
-                blanks = 0
-                show = true
-            } else if style.kind == 1 {
-                show = true
-            } else if style.kind == 3 {
-                show = matches(style.re, pending, 0, pending_len)
-            }
-            var prefix = ""
-            if show {
-                prefix = numbered(num, c.format, c.width)
-                num += c.step
-            }
-            put_line(mut buf, pending, 0, pending_len, prefix, c.sep, pad, show)
+    if !wfail && pending_len > 0 {
+        let sk = if section == 1 {
+            c.body.kind
+        } else if section == 0 {
+            c.header.kind
+        } else {
+            c.footer.kind
         }
-        if buf.len > 0 {
-            bore.write_direct(out, buf) else |_| {
-                wfail = true
+        var show = false
+        if sk == 0 || sk == 1 {
+            blanks = 0
+            show = true
+        } else if sk == 3 {
+            if section == 1 {
+                show = matches(c.body.re, pending, 0, pending_len)
+            } else if section == 0 {
+                show = matches(c.header.re, pending, 0, pending_len)
+            } else {
+                show = matches(c.footer.re, pending, 0, pending_len)
             }
+        }
+        let line_num = num
+        if show {
+            num += c.step
+        }
+        put_line_obuf(
+            out,
+            mut obuf,
+            mut opos,
+            mut dbuf,
+            pending,
+            0,
+            pending_len,
+            line_num,
+            c,
+            sep_bs,
+            pad_bs,
+            show,
+        ) else |_| {
+            wfail = true
+        }
+    }
+    if !wfail && opos > 0 {
+        flush_buf(out, obuf, opos) else |_| {
+            wfail = true
         }
     }
     Where { num: num, section: section, wfail: wfail }
