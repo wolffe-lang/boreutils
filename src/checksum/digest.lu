@@ -81,9 +81,7 @@ pub fn digest_new(kind: int, bits: int) -> Digest {
         d.k = sha_constants(kind >= 8)
     } else {
         d.h = sha_initial(9)
-        d.k = sha_initial(9)
         d.h[0] = d.h[0] ^ (0x01010000 + bits / 8) as wrapping[u64]
-        d.order = blake_order()
     }
     d
 }
@@ -103,7 +101,7 @@ fn digest_block(mut d: Digest, last: bool) {
     } else if d.kind < 10 {
         sha512_block(mut d)
     } else {
-        blake_block(mut d, last)
+        let _ = blake_blocks(mut d.h, d.lo, d.hi, d.buf, false, last)
     }
 }
 
@@ -136,6 +134,10 @@ pub fn digest_feed(mut d: Digest, data: List[byte]) {
     }
     if d.kind == 6 || d.kind == 7 {
         sha256_feed(mut d, data)
+        return
+    }
+    if d.kind == 10 {
+        blake_feed(mut d, data)
         return
     }
     let size = block_size(d)
@@ -225,6 +227,61 @@ fn sha1_feed(mut d: Digest, data: List[byte]) {
         d.used += 1
         at += 1
     }
+}
+
+fn blake_feed(mut d: Digest, data: List[byte]) {
+    let total = data.len
+    if total == 0 { return }
+    var at = 0
+    if d.used == 128 {
+        let _ = blake_blocks(mut d.h, d.lo, d.hi, d.buf, false, false)
+        d.used = 0
+    } else if d.used > 0 {
+        let start = at
+        while d.used < 128 && at < total {
+            d.buf[d.used] = data[at]
+            d.used += 1
+            at += 1
+        }
+        let added = (at - start) as wrapping[u64]
+        let before = d.lo
+        d.lo += added
+        if d.lo < before { d.hi += 1 }
+        if at == total { return }
+        let _ = blake_blocks(mut d.h, d.lo, d.hi, d.buf, false, false)
+        d.used = 0
+    }
+    if at == 0 {
+        at = blake_blocks(mut d.h, d.lo, d.hi, data, true, false)
+        if at > 0 {
+            let before = d.lo
+            d.lo += at as wrapping[u64]
+            if d.lo < before { d.hi += 1 }
+        }
+    } else {
+        while at < total - 128 {
+            var j = 0
+            while j < 128 {
+                d.buf[j] = data[at + j]
+                j += 1
+            }
+            let before = d.lo
+            d.lo += 128
+            if d.lo < before { d.hi += 1 }
+            let _ = blake_blocks(mut d.h, d.lo, d.hi, d.buf, false, false)
+            at += 128
+        }
+    }
+    let tail_start = at
+    while at < total {
+        d.buf[d.used] = data[at]
+        d.used += 1
+        at += 1
+    }
+    let tail_added = (at - tail_start) as wrapping[u64]
+    let before = d.lo
+    d.lo += tail_added
+    if d.lo < before { d.hi += 1 }
 }
 
 // SHA-224/256 can finish a full block immediately. Other digest kinds

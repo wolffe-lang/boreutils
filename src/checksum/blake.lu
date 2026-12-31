@@ -4,214 +4,986 @@
 //! The SHA-512 IV is shared exactly as section 2.6 requires.
 //! uutils (MIT) and toybox (0BSD): design references only, no source read.
 
-fn blake_mix(mut d: Digest, a: int, b: int, c: int, e: int, x: wrapping[u64], y: wrapping[u64]) {
-    d.w[a] = d.w[a] + d.w[b] + x
-    d.w[e] = rotr64(d.w[e] ^ d.w[a], 32)
-    d.w[c] = d.w[c] + d.w[e]
-    d.w[b] = rotr64(d.w[b] ^ d.w[c], 24)
-    d.w[a] = d.w[a] + d.w[b] + y
-    d.w[e] = rotr64(d.w[e] ^ d.w[a], 16)
-    d.w[c] = d.w[c] + d.w[e]
-    d.w[b] = rotr64(d.w[b] ^ d.w[c], 63)
+fn b2_ror(x: wrapping[u64], n: wrapping[u64]) -> wrapping[u64] {
+    x >> n | x << 64 - n
 }
 
-fn blake_block(mut d: Digest, last: bool) {
-    load_words(mut d, 8, true)
-    var i = 0
-    while i < 16 { d.m[i] = d.w[i]; i += 1 }
-    i = 0
-    while i < 8 {
-        d.w[i] = d.h[i]
-        d.w[i + 8] = d.k[i]
-        i += 1
+fn blake_blocks(
+    mut h: List[wrapping[u64]],
+    lo0: wrapping[u64],
+    hi0: wrapping[u64],
+    src: List[byte],
+    keep_tail: bool,
+    last: bool,
+) -> int {
+    let total = src.len
+    if total < 128 || h.len < 8 {
+        return 0
     }
-    d.w[12] = d.w[12] ^ d.lo
-    d.w[13] = d.w[13] ^ d.hi
-    if last { d.w[14] = d.w[14] ^ 0xffffffffffffffff }
-    var r = 0
-    while r < 12 {
-        let s = r % 10 * 16
-        i = 0
-        while i < 4 {
-            let x = d.m[d.order[s + i * 2]]
-            let y = d.m[d.order[s + i * 2 + 1]]
-            blake_mix(mut d, i, i + 4, i + 8, i + 12, x, y)
-            i += 1
+    var h0 = h[0]
+    var h1 = h[1]
+    var h2 = h[2]
+    var h3 = h[3]
+    var h4 = h[4]
+    var h5 = h[5]
+    var h6 = h[6]
+    var h7 = h[7]
+    var lo = lo0
+    var hi = hi0
+    let f0: wrapping[u64] = if last then 0xffffffffffffffff else 0
+    var at = 0
+    let stop = total - 128
+    while at <= stop {
+        if keep_tail && at + 128 >= total {
+            break
         }
-        i = 0
-        while i < 4 {
-            let x = d.m[d.order[s + 8 + i * 2]]
-            let y = d.m[d.order[s + 9 + i * 2]]
-            blake_mix(mut d, i, (i + 1) % 4 + 4, (i + 2) % 4 + 8, (i + 3) % 4 + 12, x, y)
-            i += 1
+        if keep_tail {
+            lo += 128
+            if lo < 128 {
+                hi += 1
+            }
         }
-        r += 1
+        let m0 = src[at] as int as wrapping[u64] |
+            src[at + 1] as int as wrapping[u64] << 8 |
+            src[at + 2] as int as wrapping[u64] << 16 |
+            src[at + 3] as int as wrapping[u64] << 24 |
+            src[at + 4] as int as wrapping[u64] << 32 |
+            src[at + 5] as int as wrapping[u64] << 40 |
+            src[at + 6] as int as wrapping[u64] << 48 |
+            src[at + 7] as int as wrapping[u64] << 56
+        let m1 = src[at + 8] as int as wrapping[u64] |
+            src[at + 9] as int as wrapping[u64] << 8 |
+            src[at + 10] as int as wrapping[u64] << 16 |
+            src[at + 11] as int as wrapping[u64] << 24 |
+            src[at + 12] as int as wrapping[u64] << 32 |
+            src[at + 13] as int as wrapping[u64] << 40 |
+            src[at + 14] as int as wrapping[u64] << 48 |
+            src[at + 15] as int as wrapping[u64] << 56
+        let m2 = src[at + 16] as int as wrapping[u64] |
+            src[at + 17] as int as wrapping[u64] << 8 |
+            src[at + 18] as int as wrapping[u64] << 16 |
+            src[at + 19] as int as wrapping[u64] << 24 |
+            src[at + 20] as int as wrapping[u64] << 32 |
+            src[at + 21] as int as wrapping[u64] << 40 |
+            src[at + 22] as int as wrapping[u64] << 48 |
+            src[at + 23] as int as wrapping[u64] << 56
+        let m3 = src[at + 24] as int as wrapping[u64] |
+            src[at + 25] as int as wrapping[u64] << 8 |
+            src[at + 26] as int as wrapping[u64] << 16 |
+            src[at + 27] as int as wrapping[u64] << 24 |
+            src[at + 28] as int as wrapping[u64] << 32 |
+            src[at + 29] as int as wrapping[u64] << 40 |
+            src[at + 30] as int as wrapping[u64] << 48 |
+            src[at + 31] as int as wrapping[u64] << 56
+        let m4 = src[at + 32] as int as wrapping[u64] |
+            src[at + 33] as int as wrapping[u64] << 8 |
+            src[at + 34] as int as wrapping[u64] << 16 |
+            src[at + 35] as int as wrapping[u64] << 24 |
+            src[at + 36] as int as wrapping[u64] << 32 |
+            src[at + 37] as int as wrapping[u64] << 40 |
+            src[at + 38] as int as wrapping[u64] << 48 |
+            src[at + 39] as int as wrapping[u64] << 56
+        let m5 = src[at + 40] as int as wrapping[u64] |
+            src[at + 41] as int as wrapping[u64] << 8 |
+            src[at + 42] as int as wrapping[u64] << 16 |
+            src[at + 43] as int as wrapping[u64] << 24 |
+            src[at + 44] as int as wrapping[u64] << 32 |
+            src[at + 45] as int as wrapping[u64] << 40 |
+            src[at + 46] as int as wrapping[u64] << 48 |
+            src[at + 47] as int as wrapping[u64] << 56
+        let m6 = src[at + 48] as int as wrapping[u64] |
+            src[at + 49] as int as wrapping[u64] << 8 |
+            src[at + 50] as int as wrapping[u64] << 16 |
+            src[at + 51] as int as wrapping[u64] << 24 |
+            src[at + 52] as int as wrapping[u64] << 32 |
+            src[at + 53] as int as wrapping[u64] << 40 |
+            src[at + 54] as int as wrapping[u64] << 48 |
+            src[at + 55] as int as wrapping[u64] << 56
+        let m7 = src[at + 56] as int as wrapping[u64] |
+            src[at + 57] as int as wrapping[u64] << 8 |
+            src[at + 58] as int as wrapping[u64] << 16 |
+            src[at + 59] as int as wrapping[u64] << 24 |
+            src[at + 60] as int as wrapping[u64] << 32 |
+            src[at + 61] as int as wrapping[u64] << 40 |
+            src[at + 62] as int as wrapping[u64] << 48 |
+            src[at + 63] as int as wrapping[u64] << 56
+        let m8 = src[at + 64] as int as wrapping[u64] |
+            src[at + 65] as int as wrapping[u64] << 8 |
+            src[at + 66] as int as wrapping[u64] << 16 |
+            src[at + 67] as int as wrapping[u64] << 24 |
+            src[at + 68] as int as wrapping[u64] << 32 |
+            src[at + 69] as int as wrapping[u64] << 40 |
+            src[at + 70] as int as wrapping[u64] << 48 |
+            src[at + 71] as int as wrapping[u64] << 56
+        let m9 = src[at + 72] as int as wrapping[u64] |
+            src[at + 73] as int as wrapping[u64] << 8 |
+            src[at + 74] as int as wrapping[u64] << 16 |
+            src[at + 75] as int as wrapping[u64] << 24 |
+            src[at + 76] as int as wrapping[u64] << 32 |
+            src[at + 77] as int as wrapping[u64] << 40 |
+            src[at + 78] as int as wrapping[u64] << 48 |
+            src[at + 79] as int as wrapping[u64] << 56
+        let m10 = src[at + 80] as int as wrapping[u64] |
+            src[at + 81] as int as wrapping[u64] << 8 |
+            src[at + 82] as int as wrapping[u64] << 16 |
+            src[at + 83] as int as wrapping[u64] << 24 |
+            src[at + 84] as int as wrapping[u64] << 32 |
+            src[at + 85] as int as wrapping[u64] << 40 |
+            src[at + 86] as int as wrapping[u64] << 48 |
+            src[at + 87] as int as wrapping[u64] << 56
+        let m11 = src[at + 88] as int as wrapping[u64] |
+            src[at + 89] as int as wrapping[u64] << 8 |
+            src[at + 90] as int as wrapping[u64] << 16 |
+            src[at + 91] as int as wrapping[u64] << 24 |
+            src[at + 92] as int as wrapping[u64] << 32 |
+            src[at + 93] as int as wrapping[u64] << 40 |
+            src[at + 94] as int as wrapping[u64] << 48 |
+            src[at + 95] as int as wrapping[u64] << 56
+        let m12 = src[at + 96] as int as wrapping[u64] |
+            src[at + 97] as int as wrapping[u64] << 8 |
+            src[at + 98] as int as wrapping[u64] << 16 |
+            src[at + 99] as int as wrapping[u64] << 24 |
+            src[at + 100] as int as wrapping[u64] << 32 |
+            src[at + 101] as int as wrapping[u64] << 40 |
+            src[at + 102] as int as wrapping[u64] << 48 |
+            src[at + 103] as int as wrapping[u64] << 56
+        let m13 = src[at + 104] as int as wrapping[u64] |
+            src[at + 105] as int as wrapping[u64] << 8 |
+            src[at + 106] as int as wrapping[u64] << 16 |
+            src[at + 107] as int as wrapping[u64] << 24 |
+            src[at + 108] as int as wrapping[u64] << 32 |
+            src[at + 109] as int as wrapping[u64] << 40 |
+            src[at + 110] as int as wrapping[u64] << 48 |
+            src[at + 111] as int as wrapping[u64] << 56
+        let m14 = src[at + 112] as int as wrapping[u64] |
+            src[at + 113] as int as wrapping[u64] << 8 |
+            src[at + 114] as int as wrapping[u64] << 16 |
+            src[at + 115] as int as wrapping[u64] << 24 |
+            src[at + 116] as int as wrapping[u64] << 32 |
+            src[at + 117] as int as wrapping[u64] << 40 |
+            src[at + 118] as int as wrapping[u64] << 48 |
+            src[at + 119] as int as wrapping[u64] << 56
+        let m15 = src[at + 120] as int as wrapping[u64] |
+            src[at + 121] as int as wrapping[u64] << 8 |
+            src[at + 122] as int as wrapping[u64] << 16 |
+            src[at + 123] as int as wrapping[u64] << 24 |
+            src[at + 124] as int as wrapping[u64] << 32 |
+            src[at + 125] as int as wrapping[u64] << 40 |
+            src[at + 126] as int as wrapping[u64] << 48 |
+            src[at + 127] as int as wrapping[u64] << 56
+        var v0 = h0
+        var v1 = h1
+        var v2 = h2
+        var v3 = h3
+        var v4 = h4
+        var v5 = h5
+        var v6 = h6
+        var v7 = h7
+        var v8: wrapping[u64] = 0x6a09e667f3bcc908
+        var v9: wrapping[u64] = 0xbb67ae8584caa73b
+        var v10: wrapping[u64] = 0x3c6ef372fe94f82b
+        var v11: wrapping[u64] = 0xa54ff53a5f1d36f1
+        var v12: wrapping[u64] = 0x510e527fade682d1 ^ lo
+        var v13: wrapping[u64] = 0x9b05688c2b3e6c1f ^ hi
+        var v14: wrapping[u64] = 0x1f83d9abfb41bd6b ^ f0
+        var v15: wrapping[u64] = 0x5be0cd19137e2179
+        // Round 0
+        v0 += v4 + m0
+        v12 = b2_ror(v12 ^ v0, 32)
+        v8 += v12
+        v4 = b2_ror(v4 ^ v8, 24)
+        v0 += v4 + m1
+        v12 = b2_ror(v12 ^ v0, 16)
+        v8 += v12
+        v4 = b2_ror(v4 ^ v8, 63)
+        v1 += v5 + m2
+        v13 = b2_ror(v13 ^ v1, 32)
+        v9 += v13
+        v5 = b2_ror(v5 ^ v9, 24)
+        v1 += v5 + m3
+        v13 = b2_ror(v13 ^ v1, 16)
+        v9 += v13
+        v5 = b2_ror(v5 ^ v9, 63)
+        v2 += v6 + m4
+        v14 = b2_ror(v14 ^ v2, 32)
+        v10 += v14
+        v6 = b2_ror(v6 ^ v10, 24)
+        v2 += v6 + m5
+        v14 = b2_ror(v14 ^ v2, 16)
+        v10 += v14
+        v6 = b2_ror(v6 ^ v10, 63)
+        v3 += v7 + m6
+        v15 = b2_ror(v15 ^ v3, 32)
+        v11 += v15
+        v7 = b2_ror(v7 ^ v11, 24)
+        v3 += v7 + m7
+        v15 = b2_ror(v15 ^ v3, 16)
+        v11 += v15
+        v7 = b2_ror(v7 ^ v11, 63)
+        v0 += v5 + m8
+        v15 = b2_ror(v15 ^ v0, 32)
+        v10 += v15
+        v5 = b2_ror(v5 ^ v10, 24)
+        v0 += v5 + m9
+        v15 = b2_ror(v15 ^ v0, 16)
+        v10 += v15
+        v5 = b2_ror(v5 ^ v10, 63)
+        v1 += v6 + m10
+        v12 = b2_ror(v12 ^ v1, 32)
+        v11 += v12
+        v6 = b2_ror(v6 ^ v11, 24)
+        v1 += v6 + m11
+        v12 = b2_ror(v12 ^ v1, 16)
+        v11 += v12
+        v6 = b2_ror(v6 ^ v11, 63)
+        v2 += v7 + m12
+        v13 = b2_ror(v13 ^ v2, 32)
+        v8 += v13
+        v7 = b2_ror(v7 ^ v8, 24)
+        v2 += v7 + m13
+        v13 = b2_ror(v13 ^ v2, 16)
+        v8 += v13
+        v7 = b2_ror(v7 ^ v8, 63)
+        v3 += v4 + m14
+        v14 = b2_ror(v14 ^ v3, 32)
+        v9 += v14
+        v4 = b2_ror(v4 ^ v9, 24)
+        v3 += v4 + m15
+        v14 = b2_ror(v14 ^ v3, 16)
+        v9 += v14
+        v4 = b2_ror(v4 ^ v9, 63)
+        // Round 1
+        v0 += v4 + m14
+        v12 = b2_ror(v12 ^ v0, 32)
+        v8 += v12
+        v4 = b2_ror(v4 ^ v8, 24)
+        v0 += v4 + m10
+        v12 = b2_ror(v12 ^ v0, 16)
+        v8 += v12
+        v4 = b2_ror(v4 ^ v8, 63)
+        v1 += v5 + m4
+        v13 = b2_ror(v13 ^ v1, 32)
+        v9 += v13
+        v5 = b2_ror(v5 ^ v9, 24)
+        v1 += v5 + m8
+        v13 = b2_ror(v13 ^ v1, 16)
+        v9 += v13
+        v5 = b2_ror(v5 ^ v9, 63)
+        v2 += v6 + m9
+        v14 = b2_ror(v14 ^ v2, 32)
+        v10 += v14
+        v6 = b2_ror(v6 ^ v10, 24)
+        v2 += v6 + m15
+        v14 = b2_ror(v14 ^ v2, 16)
+        v10 += v14
+        v6 = b2_ror(v6 ^ v10, 63)
+        v3 += v7 + m13
+        v15 = b2_ror(v15 ^ v3, 32)
+        v11 += v15
+        v7 = b2_ror(v7 ^ v11, 24)
+        v3 += v7 + m6
+        v15 = b2_ror(v15 ^ v3, 16)
+        v11 += v15
+        v7 = b2_ror(v7 ^ v11, 63)
+        v0 += v5 + m1
+        v15 = b2_ror(v15 ^ v0, 32)
+        v10 += v15
+        v5 = b2_ror(v5 ^ v10, 24)
+        v0 += v5 + m12
+        v15 = b2_ror(v15 ^ v0, 16)
+        v10 += v15
+        v5 = b2_ror(v5 ^ v10, 63)
+        v1 += v6 + m0
+        v12 = b2_ror(v12 ^ v1, 32)
+        v11 += v12
+        v6 = b2_ror(v6 ^ v11, 24)
+        v1 += v6 + m2
+        v12 = b2_ror(v12 ^ v1, 16)
+        v11 += v12
+        v6 = b2_ror(v6 ^ v11, 63)
+        v2 += v7 + m11
+        v13 = b2_ror(v13 ^ v2, 32)
+        v8 += v13
+        v7 = b2_ror(v7 ^ v8, 24)
+        v2 += v7 + m7
+        v13 = b2_ror(v13 ^ v2, 16)
+        v8 += v13
+        v7 = b2_ror(v7 ^ v8, 63)
+        v3 += v4 + m5
+        v14 = b2_ror(v14 ^ v3, 32)
+        v9 += v14
+        v4 = b2_ror(v4 ^ v9, 24)
+        v3 += v4 + m3
+        v14 = b2_ror(v14 ^ v3, 16)
+        v9 += v14
+        v4 = b2_ror(v4 ^ v9, 63)
+        // Round 2
+        v0 += v4 + m11
+        v12 = b2_ror(v12 ^ v0, 32)
+        v8 += v12
+        v4 = b2_ror(v4 ^ v8, 24)
+        v0 += v4 + m8
+        v12 = b2_ror(v12 ^ v0, 16)
+        v8 += v12
+        v4 = b2_ror(v4 ^ v8, 63)
+        v1 += v5 + m12
+        v13 = b2_ror(v13 ^ v1, 32)
+        v9 += v13
+        v5 = b2_ror(v5 ^ v9, 24)
+        v1 += v5 + m0
+        v13 = b2_ror(v13 ^ v1, 16)
+        v9 += v13
+        v5 = b2_ror(v5 ^ v9, 63)
+        v2 += v6 + m5
+        v14 = b2_ror(v14 ^ v2, 32)
+        v10 += v14
+        v6 = b2_ror(v6 ^ v10, 24)
+        v2 += v6 + m2
+        v14 = b2_ror(v14 ^ v2, 16)
+        v10 += v14
+        v6 = b2_ror(v6 ^ v10, 63)
+        v3 += v7 + m15
+        v15 = b2_ror(v15 ^ v3, 32)
+        v11 += v15
+        v7 = b2_ror(v7 ^ v11, 24)
+        v3 += v7 + m13
+        v15 = b2_ror(v15 ^ v3, 16)
+        v11 += v15
+        v7 = b2_ror(v7 ^ v11, 63)
+        v0 += v5 + m10
+        v15 = b2_ror(v15 ^ v0, 32)
+        v10 += v15
+        v5 = b2_ror(v5 ^ v10, 24)
+        v0 += v5 + m14
+        v15 = b2_ror(v15 ^ v0, 16)
+        v10 += v15
+        v5 = b2_ror(v5 ^ v10, 63)
+        v1 += v6 + m3
+        v12 = b2_ror(v12 ^ v1, 32)
+        v11 += v12
+        v6 = b2_ror(v6 ^ v11, 24)
+        v1 += v6 + m6
+        v12 = b2_ror(v12 ^ v1, 16)
+        v11 += v12
+        v6 = b2_ror(v6 ^ v11, 63)
+        v2 += v7 + m7
+        v13 = b2_ror(v13 ^ v2, 32)
+        v8 += v13
+        v7 = b2_ror(v7 ^ v8, 24)
+        v2 += v7 + m1
+        v13 = b2_ror(v13 ^ v2, 16)
+        v8 += v13
+        v7 = b2_ror(v7 ^ v8, 63)
+        v3 += v4 + m9
+        v14 = b2_ror(v14 ^ v3, 32)
+        v9 += v14
+        v4 = b2_ror(v4 ^ v9, 24)
+        v3 += v4 + m4
+        v14 = b2_ror(v14 ^ v3, 16)
+        v9 += v14
+        v4 = b2_ror(v4 ^ v9, 63)
+        // Round 3
+        v0 += v4 + m7
+        v12 = b2_ror(v12 ^ v0, 32)
+        v8 += v12
+        v4 = b2_ror(v4 ^ v8, 24)
+        v0 += v4 + m9
+        v12 = b2_ror(v12 ^ v0, 16)
+        v8 += v12
+        v4 = b2_ror(v4 ^ v8, 63)
+        v1 += v5 + m3
+        v13 = b2_ror(v13 ^ v1, 32)
+        v9 += v13
+        v5 = b2_ror(v5 ^ v9, 24)
+        v1 += v5 + m1
+        v13 = b2_ror(v13 ^ v1, 16)
+        v9 += v13
+        v5 = b2_ror(v5 ^ v9, 63)
+        v2 += v6 + m13
+        v14 = b2_ror(v14 ^ v2, 32)
+        v10 += v14
+        v6 = b2_ror(v6 ^ v10, 24)
+        v2 += v6 + m12
+        v14 = b2_ror(v14 ^ v2, 16)
+        v10 += v14
+        v6 = b2_ror(v6 ^ v10, 63)
+        v3 += v7 + m11
+        v15 = b2_ror(v15 ^ v3, 32)
+        v11 += v15
+        v7 = b2_ror(v7 ^ v11, 24)
+        v3 += v7 + m14
+        v15 = b2_ror(v15 ^ v3, 16)
+        v11 += v15
+        v7 = b2_ror(v7 ^ v11, 63)
+        v0 += v5 + m2
+        v15 = b2_ror(v15 ^ v0, 32)
+        v10 += v15
+        v5 = b2_ror(v5 ^ v10, 24)
+        v0 += v5 + m6
+        v15 = b2_ror(v15 ^ v0, 16)
+        v10 += v15
+        v5 = b2_ror(v5 ^ v10, 63)
+        v1 += v6 + m5
+        v12 = b2_ror(v12 ^ v1, 32)
+        v11 += v12
+        v6 = b2_ror(v6 ^ v11, 24)
+        v1 += v6 + m10
+        v12 = b2_ror(v12 ^ v1, 16)
+        v11 += v12
+        v6 = b2_ror(v6 ^ v11, 63)
+        v2 += v7 + m4
+        v13 = b2_ror(v13 ^ v2, 32)
+        v8 += v13
+        v7 = b2_ror(v7 ^ v8, 24)
+        v2 += v7 + m0
+        v13 = b2_ror(v13 ^ v2, 16)
+        v8 += v13
+        v7 = b2_ror(v7 ^ v8, 63)
+        v3 += v4 + m15
+        v14 = b2_ror(v14 ^ v3, 32)
+        v9 += v14
+        v4 = b2_ror(v4 ^ v9, 24)
+        v3 += v4 + m8
+        v14 = b2_ror(v14 ^ v3, 16)
+        v9 += v14
+        v4 = b2_ror(v4 ^ v9, 63)
+        // Round 4
+        v0 += v4 + m9
+        v12 = b2_ror(v12 ^ v0, 32)
+        v8 += v12
+        v4 = b2_ror(v4 ^ v8, 24)
+        v0 += v4 + m0
+        v12 = b2_ror(v12 ^ v0, 16)
+        v8 += v12
+        v4 = b2_ror(v4 ^ v8, 63)
+        v1 += v5 + m5
+        v13 = b2_ror(v13 ^ v1, 32)
+        v9 += v13
+        v5 = b2_ror(v5 ^ v9, 24)
+        v1 += v5 + m7
+        v13 = b2_ror(v13 ^ v1, 16)
+        v9 += v13
+        v5 = b2_ror(v5 ^ v9, 63)
+        v2 += v6 + m2
+        v14 = b2_ror(v14 ^ v2, 32)
+        v10 += v14
+        v6 = b2_ror(v6 ^ v10, 24)
+        v2 += v6 + m4
+        v14 = b2_ror(v14 ^ v2, 16)
+        v10 += v14
+        v6 = b2_ror(v6 ^ v10, 63)
+        v3 += v7 + m10
+        v15 = b2_ror(v15 ^ v3, 32)
+        v11 += v15
+        v7 = b2_ror(v7 ^ v11, 24)
+        v3 += v7 + m15
+        v15 = b2_ror(v15 ^ v3, 16)
+        v11 += v15
+        v7 = b2_ror(v7 ^ v11, 63)
+        v0 += v5 + m14
+        v15 = b2_ror(v15 ^ v0, 32)
+        v10 += v15
+        v5 = b2_ror(v5 ^ v10, 24)
+        v0 += v5 + m1
+        v15 = b2_ror(v15 ^ v0, 16)
+        v10 += v15
+        v5 = b2_ror(v5 ^ v10, 63)
+        v1 += v6 + m11
+        v12 = b2_ror(v12 ^ v1, 32)
+        v11 += v12
+        v6 = b2_ror(v6 ^ v11, 24)
+        v1 += v6 + m12
+        v12 = b2_ror(v12 ^ v1, 16)
+        v11 += v12
+        v6 = b2_ror(v6 ^ v11, 63)
+        v2 += v7 + m6
+        v13 = b2_ror(v13 ^ v2, 32)
+        v8 += v13
+        v7 = b2_ror(v7 ^ v8, 24)
+        v2 += v7 + m8
+        v13 = b2_ror(v13 ^ v2, 16)
+        v8 += v13
+        v7 = b2_ror(v7 ^ v8, 63)
+        v3 += v4 + m3
+        v14 = b2_ror(v14 ^ v3, 32)
+        v9 += v14
+        v4 = b2_ror(v4 ^ v9, 24)
+        v3 += v4 + m13
+        v14 = b2_ror(v14 ^ v3, 16)
+        v9 += v14
+        v4 = b2_ror(v4 ^ v9, 63)
+        // Round 5
+        v0 += v4 + m2
+        v12 = b2_ror(v12 ^ v0, 32)
+        v8 += v12
+        v4 = b2_ror(v4 ^ v8, 24)
+        v0 += v4 + m12
+        v12 = b2_ror(v12 ^ v0, 16)
+        v8 += v12
+        v4 = b2_ror(v4 ^ v8, 63)
+        v1 += v5 + m6
+        v13 = b2_ror(v13 ^ v1, 32)
+        v9 += v13
+        v5 = b2_ror(v5 ^ v9, 24)
+        v1 += v5 + m10
+        v13 = b2_ror(v13 ^ v1, 16)
+        v9 += v13
+        v5 = b2_ror(v5 ^ v9, 63)
+        v2 += v6 + m0
+        v14 = b2_ror(v14 ^ v2, 32)
+        v10 += v14
+        v6 = b2_ror(v6 ^ v10, 24)
+        v2 += v6 + m11
+        v14 = b2_ror(v14 ^ v2, 16)
+        v10 += v14
+        v6 = b2_ror(v6 ^ v10, 63)
+        v3 += v7 + m8
+        v15 = b2_ror(v15 ^ v3, 32)
+        v11 += v15
+        v7 = b2_ror(v7 ^ v11, 24)
+        v3 += v7 + m3
+        v15 = b2_ror(v15 ^ v3, 16)
+        v11 += v15
+        v7 = b2_ror(v7 ^ v11, 63)
+        v0 += v5 + m4
+        v15 = b2_ror(v15 ^ v0, 32)
+        v10 += v15
+        v5 = b2_ror(v5 ^ v10, 24)
+        v0 += v5 + m13
+        v15 = b2_ror(v15 ^ v0, 16)
+        v10 += v15
+        v5 = b2_ror(v5 ^ v10, 63)
+        v1 += v6 + m7
+        v12 = b2_ror(v12 ^ v1, 32)
+        v11 += v12
+        v6 = b2_ror(v6 ^ v11, 24)
+        v1 += v6 + m5
+        v12 = b2_ror(v12 ^ v1, 16)
+        v11 += v12
+        v6 = b2_ror(v6 ^ v11, 63)
+        v2 += v7 + m15
+        v13 = b2_ror(v13 ^ v2, 32)
+        v8 += v13
+        v7 = b2_ror(v7 ^ v8, 24)
+        v2 += v7 + m14
+        v13 = b2_ror(v13 ^ v2, 16)
+        v8 += v13
+        v7 = b2_ror(v7 ^ v8, 63)
+        v3 += v4 + m1
+        v14 = b2_ror(v14 ^ v3, 32)
+        v9 += v14
+        v4 = b2_ror(v4 ^ v9, 24)
+        v3 += v4 + m9
+        v14 = b2_ror(v14 ^ v3, 16)
+        v9 += v14
+        v4 = b2_ror(v4 ^ v9, 63)
+        // Round 6
+        v0 += v4 + m12
+        v12 = b2_ror(v12 ^ v0, 32)
+        v8 += v12
+        v4 = b2_ror(v4 ^ v8, 24)
+        v0 += v4 + m5
+        v12 = b2_ror(v12 ^ v0, 16)
+        v8 += v12
+        v4 = b2_ror(v4 ^ v8, 63)
+        v1 += v5 + m1
+        v13 = b2_ror(v13 ^ v1, 32)
+        v9 += v13
+        v5 = b2_ror(v5 ^ v9, 24)
+        v1 += v5 + m15
+        v13 = b2_ror(v13 ^ v1, 16)
+        v9 += v13
+        v5 = b2_ror(v5 ^ v9, 63)
+        v2 += v6 + m14
+        v14 = b2_ror(v14 ^ v2, 32)
+        v10 += v14
+        v6 = b2_ror(v6 ^ v10, 24)
+        v2 += v6 + m13
+        v14 = b2_ror(v14 ^ v2, 16)
+        v10 += v14
+        v6 = b2_ror(v6 ^ v10, 63)
+        v3 += v7 + m4
+        v15 = b2_ror(v15 ^ v3, 32)
+        v11 += v15
+        v7 = b2_ror(v7 ^ v11, 24)
+        v3 += v7 + m10
+        v15 = b2_ror(v15 ^ v3, 16)
+        v11 += v15
+        v7 = b2_ror(v7 ^ v11, 63)
+        v0 += v5 + m0
+        v15 = b2_ror(v15 ^ v0, 32)
+        v10 += v15
+        v5 = b2_ror(v5 ^ v10, 24)
+        v0 += v5 + m7
+        v15 = b2_ror(v15 ^ v0, 16)
+        v10 += v15
+        v5 = b2_ror(v5 ^ v10, 63)
+        v1 += v6 + m6
+        v12 = b2_ror(v12 ^ v1, 32)
+        v11 += v12
+        v6 = b2_ror(v6 ^ v11, 24)
+        v1 += v6 + m3
+        v12 = b2_ror(v12 ^ v1, 16)
+        v11 += v12
+        v6 = b2_ror(v6 ^ v11, 63)
+        v2 += v7 + m9
+        v13 = b2_ror(v13 ^ v2, 32)
+        v8 += v13
+        v7 = b2_ror(v7 ^ v8, 24)
+        v2 += v7 + m2
+        v13 = b2_ror(v13 ^ v2, 16)
+        v8 += v13
+        v7 = b2_ror(v7 ^ v8, 63)
+        v3 += v4 + m8
+        v14 = b2_ror(v14 ^ v3, 32)
+        v9 += v14
+        v4 = b2_ror(v4 ^ v9, 24)
+        v3 += v4 + m11
+        v14 = b2_ror(v14 ^ v3, 16)
+        v9 += v14
+        v4 = b2_ror(v4 ^ v9, 63)
+        // Round 7
+        v0 += v4 + m13
+        v12 = b2_ror(v12 ^ v0, 32)
+        v8 += v12
+        v4 = b2_ror(v4 ^ v8, 24)
+        v0 += v4 + m11
+        v12 = b2_ror(v12 ^ v0, 16)
+        v8 += v12
+        v4 = b2_ror(v4 ^ v8, 63)
+        v1 += v5 + m7
+        v13 = b2_ror(v13 ^ v1, 32)
+        v9 += v13
+        v5 = b2_ror(v5 ^ v9, 24)
+        v1 += v5 + m14
+        v13 = b2_ror(v13 ^ v1, 16)
+        v9 += v13
+        v5 = b2_ror(v5 ^ v9, 63)
+        v2 += v6 + m12
+        v14 = b2_ror(v14 ^ v2, 32)
+        v10 += v14
+        v6 = b2_ror(v6 ^ v10, 24)
+        v2 += v6 + m1
+        v14 = b2_ror(v14 ^ v2, 16)
+        v10 += v14
+        v6 = b2_ror(v6 ^ v10, 63)
+        v3 += v7 + m3
+        v15 = b2_ror(v15 ^ v3, 32)
+        v11 += v15
+        v7 = b2_ror(v7 ^ v11, 24)
+        v3 += v7 + m9
+        v15 = b2_ror(v15 ^ v3, 16)
+        v11 += v15
+        v7 = b2_ror(v7 ^ v11, 63)
+        v0 += v5 + m5
+        v15 = b2_ror(v15 ^ v0, 32)
+        v10 += v15
+        v5 = b2_ror(v5 ^ v10, 24)
+        v0 += v5 + m0
+        v15 = b2_ror(v15 ^ v0, 16)
+        v10 += v15
+        v5 = b2_ror(v5 ^ v10, 63)
+        v1 += v6 + m15
+        v12 = b2_ror(v12 ^ v1, 32)
+        v11 += v12
+        v6 = b2_ror(v6 ^ v11, 24)
+        v1 += v6 + m4
+        v12 = b2_ror(v12 ^ v1, 16)
+        v11 += v12
+        v6 = b2_ror(v6 ^ v11, 63)
+        v2 += v7 + m8
+        v13 = b2_ror(v13 ^ v2, 32)
+        v8 += v13
+        v7 = b2_ror(v7 ^ v8, 24)
+        v2 += v7 + m6
+        v13 = b2_ror(v13 ^ v2, 16)
+        v8 += v13
+        v7 = b2_ror(v7 ^ v8, 63)
+        v3 += v4 + m2
+        v14 = b2_ror(v14 ^ v3, 32)
+        v9 += v14
+        v4 = b2_ror(v4 ^ v9, 24)
+        v3 += v4 + m10
+        v14 = b2_ror(v14 ^ v3, 16)
+        v9 += v14
+        v4 = b2_ror(v4 ^ v9, 63)
+        // Round 8
+        v0 += v4 + m6
+        v12 = b2_ror(v12 ^ v0, 32)
+        v8 += v12
+        v4 = b2_ror(v4 ^ v8, 24)
+        v0 += v4 + m15
+        v12 = b2_ror(v12 ^ v0, 16)
+        v8 += v12
+        v4 = b2_ror(v4 ^ v8, 63)
+        v1 += v5 + m14
+        v13 = b2_ror(v13 ^ v1, 32)
+        v9 += v13
+        v5 = b2_ror(v5 ^ v9, 24)
+        v1 += v5 + m9
+        v13 = b2_ror(v13 ^ v1, 16)
+        v9 += v13
+        v5 = b2_ror(v5 ^ v9, 63)
+        v2 += v6 + m11
+        v14 = b2_ror(v14 ^ v2, 32)
+        v10 += v14
+        v6 = b2_ror(v6 ^ v10, 24)
+        v2 += v6 + m3
+        v14 = b2_ror(v14 ^ v2, 16)
+        v10 += v14
+        v6 = b2_ror(v6 ^ v10, 63)
+        v3 += v7 + m0
+        v15 = b2_ror(v15 ^ v3, 32)
+        v11 += v15
+        v7 = b2_ror(v7 ^ v11, 24)
+        v3 += v7 + m8
+        v15 = b2_ror(v15 ^ v3, 16)
+        v11 += v15
+        v7 = b2_ror(v7 ^ v11, 63)
+        v0 += v5 + m12
+        v15 = b2_ror(v15 ^ v0, 32)
+        v10 += v15
+        v5 = b2_ror(v5 ^ v10, 24)
+        v0 += v5 + m2
+        v15 = b2_ror(v15 ^ v0, 16)
+        v10 += v15
+        v5 = b2_ror(v5 ^ v10, 63)
+        v1 += v6 + m13
+        v12 = b2_ror(v12 ^ v1, 32)
+        v11 += v12
+        v6 = b2_ror(v6 ^ v11, 24)
+        v1 += v6 + m7
+        v12 = b2_ror(v12 ^ v1, 16)
+        v11 += v12
+        v6 = b2_ror(v6 ^ v11, 63)
+        v2 += v7 + m1
+        v13 = b2_ror(v13 ^ v2, 32)
+        v8 += v13
+        v7 = b2_ror(v7 ^ v8, 24)
+        v2 += v7 + m4
+        v13 = b2_ror(v13 ^ v2, 16)
+        v8 += v13
+        v7 = b2_ror(v7 ^ v8, 63)
+        v3 += v4 + m10
+        v14 = b2_ror(v14 ^ v3, 32)
+        v9 += v14
+        v4 = b2_ror(v4 ^ v9, 24)
+        v3 += v4 + m5
+        v14 = b2_ror(v14 ^ v3, 16)
+        v9 += v14
+        v4 = b2_ror(v4 ^ v9, 63)
+        // Round 9
+        v0 += v4 + m10
+        v12 = b2_ror(v12 ^ v0, 32)
+        v8 += v12
+        v4 = b2_ror(v4 ^ v8, 24)
+        v0 += v4 + m2
+        v12 = b2_ror(v12 ^ v0, 16)
+        v8 += v12
+        v4 = b2_ror(v4 ^ v8, 63)
+        v1 += v5 + m8
+        v13 = b2_ror(v13 ^ v1, 32)
+        v9 += v13
+        v5 = b2_ror(v5 ^ v9, 24)
+        v1 += v5 + m4
+        v13 = b2_ror(v13 ^ v1, 16)
+        v9 += v13
+        v5 = b2_ror(v5 ^ v9, 63)
+        v2 += v6 + m7
+        v14 = b2_ror(v14 ^ v2, 32)
+        v10 += v14
+        v6 = b2_ror(v6 ^ v10, 24)
+        v2 += v6 + m6
+        v14 = b2_ror(v14 ^ v2, 16)
+        v10 += v14
+        v6 = b2_ror(v6 ^ v10, 63)
+        v3 += v7 + m1
+        v15 = b2_ror(v15 ^ v3, 32)
+        v11 += v15
+        v7 = b2_ror(v7 ^ v11, 24)
+        v3 += v7 + m5
+        v15 = b2_ror(v15 ^ v3, 16)
+        v11 += v15
+        v7 = b2_ror(v7 ^ v11, 63)
+        v0 += v5 + m15
+        v15 = b2_ror(v15 ^ v0, 32)
+        v10 += v15
+        v5 = b2_ror(v5 ^ v10, 24)
+        v0 += v5 + m11
+        v15 = b2_ror(v15 ^ v0, 16)
+        v10 += v15
+        v5 = b2_ror(v5 ^ v10, 63)
+        v1 += v6 + m9
+        v12 = b2_ror(v12 ^ v1, 32)
+        v11 += v12
+        v6 = b2_ror(v6 ^ v11, 24)
+        v1 += v6 + m14
+        v12 = b2_ror(v12 ^ v1, 16)
+        v11 += v12
+        v6 = b2_ror(v6 ^ v11, 63)
+        v2 += v7 + m3
+        v13 = b2_ror(v13 ^ v2, 32)
+        v8 += v13
+        v7 = b2_ror(v7 ^ v8, 24)
+        v2 += v7 + m12
+        v13 = b2_ror(v13 ^ v2, 16)
+        v8 += v13
+        v7 = b2_ror(v7 ^ v8, 63)
+        v3 += v4 + m13
+        v14 = b2_ror(v14 ^ v3, 32)
+        v9 += v14
+        v4 = b2_ror(v4 ^ v9, 24)
+        v3 += v4 + m0
+        v14 = b2_ror(v14 ^ v3, 16)
+        v9 += v14
+        v4 = b2_ror(v4 ^ v9, 63)
+        // Round 10
+        v0 += v4 + m0
+        v12 = b2_ror(v12 ^ v0, 32)
+        v8 += v12
+        v4 = b2_ror(v4 ^ v8, 24)
+        v0 += v4 + m1
+        v12 = b2_ror(v12 ^ v0, 16)
+        v8 += v12
+        v4 = b2_ror(v4 ^ v8, 63)
+        v1 += v5 + m2
+        v13 = b2_ror(v13 ^ v1, 32)
+        v9 += v13
+        v5 = b2_ror(v5 ^ v9, 24)
+        v1 += v5 + m3
+        v13 = b2_ror(v13 ^ v1, 16)
+        v9 += v13
+        v5 = b2_ror(v5 ^ v9, 63)
+        v2 += v6 + m4
+        v14 = b2_ror(v14 ^ v2, 32)
+        v10 += v14
+        v6 = b2_ror(v6 ^ v10, 24)
+        v2 += v6 + m5
+        v14 = b2_ror(v14 ^ v2, 16)
+        v10 += v14
+        v6 = b2_ror(v6 ^ v10, 63)
+        v3 += v7 + m6
+        v15 = b2_ror(v15 ^ v3, 32)
+        v11 += v15
+        v7 = b2_ror(v7 ^ v11, 24)
+        v3 += v7 + m7
+        v15 = b2_ror(v15 ^ v3, 16)
+        v11 += v15
+        v7 = b2_ror(v7 ^ v11, 63)
+        v0 += v5 + m8
+        v15 = b2_ror(v15 ^ v0, 32)
+        v10 += v15
+        v5 = b2_ror(v5 ^ v10, 24)
+        v0 += v5 + m9
+        v15 = b2_ror(v15 ^ v0, 16)
+        v10 += v15
+        v5 = b2_ror(v5 ^ v10, 63)
+        v1 += v6 + m10
+        v12 = b2_ror(v12 ^ v1, 32)
+        v11 += v12
+        v6 = b2_ror(v6 ^ v11, 24)
+        v1 += v6 + m11
+        v12 = b2_ror(v12 ^ v1, 16)
+        v11 += v12
+        v6 = b2_ror(v6 ^ v11, 63)
+        v2 += v7 + m12
+        v13 = b2_ror(v13 ^ v2, 32)
+        v8 += v13
+        v7 = b2_ror(v7 ^ v8, 24)
+        v2 += v7 + m13
+        v13 = b2_ror(v13 ^ v2, 16)
+        v8 += v13
+        v7 = b2_ror(v7 ^ v8, 63)
+        v3 += v4 + m14
+        v14 = b2_ror(v14 ^ v3, 32)
+        v9 += v14
+        v4 = b2_ror(v4 ^ v9, 24)
+        v3 += v4 + m15
+        v14 = b2_ror(v14 ^ v3, 16)
+        v9 += v14
+        v4 = b2_ror(v4 ^ v9, 63)
+        // Round 11
+        v0 += v4 + m14
+        v12 = b2_ror(v12 ^ v0, 32)
+        v8 += v12
+        v4 = b2_ror(v4 ^ v8, 24)
+        v0 += v4 + m10
+        v12 = b2_ror(v12 ^ v0, 16)
+        v8 += v12
+        v4 = b2_ror(v4 ^ v8, 63)
+        v1 += v5 + m4
+        v13 = b2_ror(v13 ^ v1, 32)
+        v9 += v13
+        v5 = b2_ror(v5 ^ v9, 24)
+        v1 += v5 + m8
+        v13 = b2_ror(v13 ^ v1, 16)
+        v9 += v13
+        v5 = b2_ror(v5 ^ v9, 63)
+        v2 += v6 + m9
+        v14 = b2_ror(v14 ^ v2, 32)
+        v10 += v14
+        v6 = b2_ror(v6 ^ v10, 24)
+        v2 += v6 + m15
+        v14 = b2_ror(v14 ^ v2, 16)
+        v10 += v14
+        v6 = b2_ror(v6 ^ v10, 63)
+        v3 += v7 + m13
+        v15 = b2_ror(v15 ^ v3, 32)
+        v11 += v15
+        v7 = b2_ror(v7 ^ v11, 24)
+        v3 += v7 + m6
+        v15 = b2_ror(v15 ^ v3, 16)
+        v11 += v15
+        v7 = b2_ror(v7 ^ v11, 63)
+        v0 += v5 + m1
+        v15 = b2_ror(v15 ^ v0, 32)
+        v10 += v15
+        v5 = b2_ror(v5 ^ v10, 24)
+        v0 += v5 + m12
+        v15 = b2_ror(v15 ^ v0, 16)
+        v10 += v15
+        v5 = b2_ror(v5 ^ v10, 63)
+        v1 += v6 + m0
+        v12 = b2_ror(v12 ^ v1, 32)
+        v11 += v12
+        v6 = b2_ror(v6 ^ v11, 24)
+        v1 += v6 + m2
+        v12 = b2_ror(v12 ^ v1, 16)
+        v11 += v12
+        v6 = b2_ror(v6 ^ v11, 63)
+        v2 += v7 + m11
+        v13 = b2_ror(v13 ^ v2, 32)
+        v8 += v13
+        v7 = b2_ror(v7 ^ v8, 24)
+        v2 += v7 + m7
+        v13 = b2_ror(v13 ^ v2, 16)
+        v8 += v13
+        v7 = b2_ror(v7 ^ v8, 63)
+        v3 += v4 + m5
+        v14 = b2_ror(v14 ^ v3, 32)
+        v9 += v14
+        v4 = b2_ror(v4 ^ v9, 24)
+        v3 += v4 + m3
+        v14 = b2_ror(v14 ^ v3, 16)
+        v9 += v14
+        v4 = b2_ror(v4 ^ v9, 63)
+        h0 = h0 ^ v0 ^ v8
+        h1 = h1 ^ v1 ^ v9
+        h2 = h2 ^ v2 ^ v10
+        h3 = h3 ^ v3 ^ v11
+        h4 = h4 ^ v4 ^ v12
+        h5 = h5 ^ v5 ^ v13
+        h6 = h6 ^ v6 ^ v14
+        h7 = h7 ^ v7 ^ v15
+        at += 128
     }
-    i = 0
-    while i < 8 { d.h[i] = d.h[i] ^ d.w[i] ^ d.w[i + 8]; i += 1 }
-}
-
-fn blake_order() -> List[int] {
-    [
-        0,
-        1,
-        2,
-        3,
-        4,
-        5,
-        6,
-        7,
-        8,
-        9,
-        10,
-        11,
-        12,
-        13,
-        14,
-        15,
-        14,
-        10,
-        4,
-        8,
-        9,
-        15,
-        13,
-        6,
-        1,
-        12,
-        0,
-        2,
-        11,
-        7,
-        5,
-        3,
-        11,
-        8,
-        12,
-        0,
-        5,
-        2,
-        15,
-        13,
-        10,
-        14,
-        3,
-        6,
-        7,
-        1,
-        9,
-        4,
-        7,
-        9,
-        3,
-        1,
-        13,
-        12,
-        11,
-        14,
-        2,
-        6,
-        5,
-        10,
-        4,
-        0,
-        15,
-        8,
-        9,
-        0,
-        5,
-        7,
-        2,
-        4,
-        10,
-        15,
-        14,
-        1,
-        11,
-        12,
-        6,
-        8,
-        3,
-        13,
-        2,
-        12,
-        6,
-        10,
-        0,
-        11,
-        8,
-        3,
-        4,
-        13,
-        7,
-        5,
-        15,
-        14,
-        1,
-        9,
-        12,
-        5,
-        1,
-        15,
-        14,
-        13,
-        4,
-        10,
-        0,
-        7,
-        6,
-        3,
-        9,
-        2,
-        8,
-        11,
-        13,
-        11,
-        7,
-        14,
-        12,
-        1,
-        3,
-        9,
-        5,
-        0,
-        15,
-        4,
-        8,
-        6,
-        2,
-        10,
-        6,
-        15,
-        14,
-        9,
-        11,
-        3,
-        0,
-        8,
-        12,
-        2,
-        13,
-        7,
-        1,
-        4,
-        10,
-        5,
-        10,
-        2,
-        8,
-        4,
-        7,
-        6,
-        1,
-        5,
-        15,
-        11,
-        9,
-        14,
-        3,
-        12,
-        13,
-        0,
-    ]
+    h[0] = h0
+    h[1] = h1
+    h[2] = h2
+    h[3] = h3
+    h[4] = h4
+    h[5] = h5
+    h[6] = h6
+    h[7] = h7
+    at
 }
