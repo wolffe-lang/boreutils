@@ -195,9 +195,10 @@ fn meanings() -> List[int] {
     m
 }
 
-/// The bytes asked of the host per read: `cat`'s measured knee.
+/// The bytes asked of the host per read: 64 KiB stays L2-resident and
+/// avoids per-chunk mmap/munmap churn on Linux while keeping RSS bounded.
 fn read_size() -> int {
-    262144
+    65536
 }
 
 /// Copy standard input to standard output and every open file, until
@@ -205,12 +206,47 @@ fn read_size() -> int {
 /// one failed (already reported), and stops at the first failure when
 /// `stop_on_error`.
 ///
+/// With no FILE operands and a seekable standard input, copies in kernel
+/// via `fs_copy_chunk` and rewinds to fall back to the read/write loop
+/// on any `io` error so the failing side and errno are preserved.
+///
 /// One `region` per chunk, as in `cat`: `fs_read_chunk` allocates the
 /// list it answers and the ambient region never frees one
 /// (wolf-lang#416). The chunk is region-local, so standard output takes
 /// it through `write_direct` (the writer by READ) and the files through
 /// `fs_write_chunk` directly.
 fn pump(out: bore.Out, src: bore.In, fds: List[int], names: List[str], stop_on_error: bool) -> int {
+    if fds.len == 0 {
+        let start_pos = bore.position_of(src)
+        if start_pos >= 0 {
+            var copied = 0
+            var done = false
+            var copy_failed = false
+            while !done && !copy_failed {
+                let moved = fs_copy_chunk(src.fd, out.fd, 1048576) else |e| match e {
+                    eof => {
+                        done = true
+                        0
+                    },
+                    io => {
+                        copy_failed = true
+                        0
+                    },
+                }
+                if moved == 0 {
+                    if !copy_failed {
+                        done = true
+                    }
+                } else {
+                    copied += moved
+                }
+            }
+            if !copy_failed {
+                return 0
+            }
+            bore.seek_to(src, start_pos + copied)
+        }
+    }
     var failed = 0
     var to_stdout = true
     var alive = List[bool]()
