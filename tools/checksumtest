@@ -135,6 +135,53 @@ class Checksums(unittest.TestCase):
                                 actual = run(exe, argv, data, td)
                                 self.assertEqual((actual.returncode, actual.stdout, actual.stderr),
                                                  (0, expected.stdout, b""))
+    def test_sum_work_and_edges(self):
+        rng = random.Random(0x5015)
+        with tempfile.TemporaryDirectory(prefix="bore-sum-edges.") as td:
+            for size in list(range(71)) + [511, 512, 513, 1023, 1024, 1025, 65535, 65536, 65537]:
+                data = rng.randbytes(size)
+                if size >= 4:
+                    buf = bytearray(data)
+                    buf[0] = 0
+                    buf[size // 2] = 255
+                    data = bytes(buf)
+                (Path(td) / "in").write_bytes(data)
+                for flags in [[], ["-s"]]:
+                    for args in [[*flags, "in"], [*flags, "-"]]:
+                        with self.subTest(size=size, args=args):
+                            expected = run(gnu("sum"), args, data, td)
+                            self.assertEqual((expected.returncode, expected.stderr), (0, b""))
+                            actual = run(BIN / "sum", args, data, td)
+                            self.assertEqual((actual.returncode, actual.stdout, actual.stderr),
+                                             (0, expected.stdout, b""))
+            # Verify SysV sum folds past 2^16 cleanly (1000 x 0xff = 255000).
+            hi = b"\xff" * 1000
+            for flags in [[], ["-s"]]:
+                expected = run(gnu("sum"), flags, hi)
+                actual = run(BIN / "sum", flags, hi)
+                self.assertEqual((actual.returncode, actual.stdout, actual.stderr),
+                                 (0, expected.stdout, b""))
+            if os.uname().sysname == "Linux" and shutil.which("valgrind"):
+                one_mib = Path(td) / "one_mib"
+                one_mib.write_bytes(bytes(range(256)) * 4096)
+                for flags, limit in [(["-s"], 3000000), ([], 13000000)]:
+                    with self.subTest(work_flags=flags):
+                        cg = Path(td) / "cg.out"
+                        p = subprocess.run(
+                            ["valgrind", "--tool=callgrind", f"--callgrind-out-file={cg}",
+                             str(BIN / "sum"), *flags, str(one_mib)],
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=ENV, timeout=60,
+                        )
+                        self.assertEqual(p.returncode, 0, p.stderr)
+                        g = run(gnu("sum"), [*flags, str(one_mib)])
+                        self.assertEqual(p.stdout, g.stdout)
+                        m = re.search(rb"I\s+refs:\s+([0-9,]+)", p.stderr)
+                        self.assertIsNotNone(m, p.stderr)
+                        ir = int(m.group(1).replace(b",", b""))
+                        self.assertLessEqual(ir, limit, f"sum {flags}: Ir={ir} > {limit}")
+            else:
+                self.skipTest("callgrind instruction count requires Linux valgrind")
+
     def test_reference_identity(self):
         for tool in ["cksum", "sum", *ALGORITHMS]:
             self.assertIn(b"9.11", run(gnu(tool), ["--version"]).stdout.splitlines()[0])
