@@ -32,8 +32,12 @@ class Producer(unittest.TestCase):
 
     def test_checksum_probe_and_release_checks_run_on_opposite_sides_of_handoff(self):
         loader = unittest.defaultTestLoader
-        self.assertEqual(loader.getTestCaseNames(SUM['WorkProbe']), ['test_sha256_full_block_direct'])
-        self.assertNotIn('test_sha256_full_block_direct', loader.getTestCaseNames(SUM['Checksums']))
+        # Each probe builds its own scratch program from instrumented sources
+        # with the pinned compiler, and reads no release product and no oracle.
+        probes = ['test_crc_block_work', 'test_sha256_full_block_direct']
+        self.assertEqual(loader.getTestCaseNames(SUM['WorkProbe']), probes)
+        for probe in probes:
+            self.assertNotIn(probe, loader.getTestCaseNames(SUM['Checksums']))
         self.assertIn('test_memory_is_bounded', loader.getTestCaseNames(SUM['Checksums']))
         source = ast.parse((ROOT / 'tools/checksumtest').read_text())
         checker = next(n for n in source.body if isinstance(n, ast.ClassDef) and n.name == 'Checksums')
