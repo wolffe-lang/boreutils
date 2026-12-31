@@ -317,6 +317,72 @@ class StreamAndRefusals(unittest.TestCase):
             else:
                 self.skipTest('stat syscall count requires Linux strace')
 
+    def test_du_memory_and_edges(self):
+        import re
+        tier = os.environ.get('BORE_TEXT_TIER', 'release')
+        exe = str(ROOT / 'target' / tier / 'du')
+        env_c = dict(os.environ, LC_ALL='C')
+        with tempfile.TemporaryDirectory(prefix='bore-du-mem.') as td:
+            pdir = Path(td)
+            # Hard-link deduplication: counted once without -l, twice with -l.
+            hl = pdir / 'hl'
+            hl.mkdir()
+            f1 = hl / 'a'
+            f1.write_bytes(b'x' * 100)
+            f2 = hl / 'b'
+            os.link(f1, f2)
+            p = subprocess.run([exe, '-sb', str(hl)], capture_output=True, env=env_c, timeout=15)
+            self.assertEqual((p.returncode, p.stderr), (0, b''))
+            self.assertEqual(p.stdout.split()[0], b'100')
+            p = subprocess.run([exe, '-sbl', str(hl)], capture_output=True, env=env_c, timeout=15)
+            self.assertEqual((p.returncode, p.stderr), (0, b''))
+            self.assertEqual(p.stdout.split()[0], b'200')
+            # Repeated operand without -l is deduplicated; with -l printed twice.
+            p = subprocess.run([exe, '-b', str(f1), str(f1)], capture_output=True, env=env_c, timeout=15)
+            self.assertEqual((p.returncode, len(p.stdout.splitlines()), p.stderr), (0, 1, b''))
+            p = subprocess.run([exe, '-bl', str(f1), str(f1)], capture_output=True, env=env_c, timeout=15)
+            self.assertEqual((p.returncode, len(p.stdout.splitlines()), p.stderr), (0, 2, b''))
+            # -L circular symlink detection.
+            cyc = pdir / 'cyc'
+            cyc.mkdir()
+            (cyc / 'loop').symlink_to(cyc)
+            p = subprocess.run([exe, '-L', str(cyc)], capture_output=True, env=env_c, timeout=15)
+            self.assertEqual(p.returncode, 1)
+            self.assertIn(b'Circular directory structure', p.stderr)
+            # --exclude and -S (separate-dirs) and --inodes.
+            ex = pdir / 'ex'
+            (ex / 'sub').mkdir(parents=True)
+            (ex / 'keep').write_bytes(b'12345')
+            (ex / 'drop.tmp').write_bytes(b'1234567890')
+            (ex / 'sub' / 'in').write_bytes(b'123')
+            p = subprocess.run([exe, '-sb', '--exclude=*.tmp', str(ex)], capture_output=True, env=env_c, timeout=15)
+            self.assertEqual((p.returncode, p.stdout.split()[0], p.stderr), (0, b'8', b''))
+            p = subprocess.run([exe, '-Sb', str(ex)], capture_output=True, env=env_c, timeout=15)
+            self.assertEqual((p.returncode, p.stderr), (0, b''))
+            by_path = {line.split(b'\t')[1]: int(line.split(b'\t')[0]) for line in p.stdout.splitlines()}
+            self.assertEqual(by_path[str(ex / 'sub').encode()], 3)
+            self.assertEqual(by_path[str(ex).encode()], 15)
+            # Bounded RSS on a tree of 8,000 files (4,000 flat + 40x100 deep).
+            if os.uname().sysname == 'Linux' and Path('/usr/bin/time').exists():
+                tree = pdir / 'tree'
+                flat = tree / 'flat'
+                flat.mkdir(parents=True)
+                for i in range(4000):
+                    (flat / f'f{i:04d}').write_bytes(b'')
+                for d in range(40):
+                    sub = tree / 'deep' / f'd{d:02d}'
+                    sub.mkdir(parents=True)
+                    for i in range(100):
+                        (sub / f'g{i:03d}').write_bytes(b'')
+                p = subprocess.run(['/usr/bin/time', '-v', exe, '-s', str(tree)],
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, env=env_c, timeout=30)
+                self.assertEqual(p.returncode, 0, p.stderr)
+                rm = re.search(rb'Maximum resident set size \(kbytes\):\s+([0-9]+)', p.stderr)
+                self.assertIsNotNone(rm, p.stderr)
+                rss = int(rm.group(1))
+                self.assertLessEqual(rss, 4000, f'du -s 8k-file tree peak RSS={rss} KiB > 4000 KiB')
+
+
 
 class CpDestinationValidationTests(unittest.TestCase):
     """cp -r must run per-entry pre-action destination checks even in fresh directories."""
