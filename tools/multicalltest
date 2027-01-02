@@ -2,12 +2,12 @@
 """multicalltest - the rows that hold `bore`, the multicall program, to the
 separate programs it replaces.
 
-`bore` carries every utility but six, which stay separate programs (the
+`bore` carries every utility but seven, which stay separate programs (the
 SEPARATE_ONLY tuple): `dd` and `timeout` name a signal-listening call, which
 makes the runtime's signal hub (a thread and two pipes) before `main` on every
 run, and those two with `sleep`, `tail`, `sync` and `shred` reach
 `time_sleep_ms` or `fs_sync`, which link the runtime's thread path (about 78
-pages that every utility in `bore` would carry). `bore NAME` for one of the six
+pages that every utility in `bore` would carry). `bore NAME` for one of the seven
 runs the one installed beside `bore`.
 
 Each step prints `ok   bore-STEP: ...` or `FAIL bore-STEP: ...` lines, a SKIP
@@ -16,7 +16,7 @@ step it ran is green, 1 when a step is red, and 2 when the harness itself
 cannot run (a missing program, a malformed file).
 
   census        `bore --list` is, byte for byte, the sorted names of the
-                `src/*.lu` entries less `bore` and the six, one a line, and
+                `src/*.lu` entries less `bore` and the seven, one a line, and
                 the entries less `bore` are the binaries
                 `.github/release.json` ships; both ways
   refusals      every case of the refusal file: argv[0] (text, or bytes as
@@ -58,9 +58,9 @@ cannot run (a missing program, a malformed file).
                 judges both arms.
                 `--judge-startup HOST SEP_S MC_S SEP_RSS MC_RSS` prints the
                 verdict on given figures (seconds, bytes) and exits 0 or 1
-  no-hub        the six are not in `bore`: `bore --list` names none, and a
+  no-hub        the seven are not in `bore`: `bore --list` names none, and a
                 link named after one is an unknown program name; and no file
-                under src/ but the six entries and the tests names a call
+                under src/ but the seven entries and the tests names a call
                 that makes the signal hub or the readiness set before `main`
                 (HUB_CALLS, REACTOR_CALLS) or links the runtime's thread path
                 (THREAD_CALLS, std `time.sleep`), so a later utility cannot
@@ -70,12 +70,12 @@ cannot run (a missing program, a malformed file).
                 scanf); a FAIL names the utility whose code reaches the
                 symbol first, by a backward search over the references
                 `objdump -d` shows, or the symbol alone without objdump
-  siblings      for each of the six, `bore NAME` with the separate program
+  siblings      for each of the seven, `bore NAME` with the separate program
                 beside `bore` runs it (stdout, stderr and status equal to
                 running it directly), and with none beside `bore` answers
                 `bore: unknown utility: NAME`, status 127; PATH holds decoys
-                of all six names, so a PATH search is red; `bore --help` says
-                the six are separate programs
+                of all seven names, so a PATH search is red; `bore --help` says
+                the seven are separate programs
 
 usage: tools/multicalltest [--bore PATH] [--bin DIR] [--cases FILE]
                            [--size FILE] [--src DIR] [STEP...]
@@ -84,6 +84,8 @@ usage: tools/multicalltest [--bore PATH] [--bin DIR] [--cases FILE]
   --cases FILE  the refusal cases (default tests/multicall/cases.toml)
   --size FILE   the size ceilings (default tests/multicall/size.toml)
   --src DIR     the sources the census and no-hub read (default src)
+  --standin-inventory   print the separate table, carried table and help names
+                        (three lines for multicalltest-selftest)
 """
 
 import collections
@@ -105,7 +107,7 @@ STEPS = ("census", "refusals", "dispositions", "size", "pax-pages", "startup", "
 # which copies every loadable page at each exec: 2 MiB in 4 KiB pages.
 PAX_PAGES = 512
 # The utilities that stay separate programs, never in `bore`.
-SEPARATE_ONLY = ("dd", "shred", "sleep", "sync", "tail", "timeout")
+SEPARATE_ONLY = ("csplit", "dd", "shred", "sleep", "sync", "tail", "timeout")
 # The calls that make the signal hub before `main` (`[os.signal.hub]`), and
 # those that make the readiness set before `main` (`[os.net.reactor]`).
 HUB_CALLS = ("os_signal_listen", "os_signal_wait", "os_signal_wait_fd", "os_signal_wait_fds",
@@ -146,6 +148,12 @@ def utilities(src):
 def in_bore(src):
     """The utilities `bore` carries: all of them but SEPARATE_ONLY."""
     return [n for n in utilities(src) if n not in SEPARATE_ONLY]
+
+
+def separate_help_names():
+    if len(SEPARATE_ONLY) < 2:
+        return ' '.join(SEPARATE_ONLY)
+    return ', '.join(SEPARATE_ONLY[:-1]) + ' and ' + SEPARATE_ONLY[-1]
 
 
 def run(argv, executable=None, env=None, timeout=30):
@@ -224,7 +232,8 @@ def step_census(o):
         red = 1
     if not red:
         print(f"ok   bore-census: `bore --list` names the {len(want)} utilities it carries; "
-              f"those and the six ({', '.join(SEPARATE_ONLY)}) are the {len(every)} .github/release.json ships")
+              f"those and the {len(SEPARATE_ONLY)} separate programs ({', '.join(SEPARATE_ONLY)}) "
+              f"are the {len(every)} .github/release.json ships")
     return red
 
 
@@ -614,7 +623,7 @@ def step_no_hub(o):
             print(f"FAIL bore-no-hub: src/{rel}:{line} names {name}, which {what}")
             red = 1
     if not red:
-        print(f"ok   bore-no-hub: none of the six separate programs is in the table "
+        print(f"ok   bore-no-hub: none of the {len(SEPARATE_ONLY)} separate programs is in the table "
               f"({', '.join(SEPARATE_ONLY)}), and none of the {len(files)} files under src/ (all but "
               f"their entries and the tests) names a call that makes the signal hub or the readiness "
               f"set or links the runtime's thread path")
@@ -819,7 +828,8 @@ def step_siblings(o):
         with open(small, "w") as fh:
             fh.write("one line of text\nand a second\n")
         env = dict(os.environ, PATH=f"{decoys}:/usr/bin:/bin")
-        calls = {"dd": ([f"if={small}", "bs=4", "status=none"], [f"if={top}/absent"], ["--version"]),
+        calls = {"csplit": (["-s", "-f", f"{top}/piece-", small, "2"], [f"{top}/absent", "2"], ["--version"]),
+                 "dd": ([f"if={small}", "bs=4", "status=none"], [f"if={top}/absent"], ["--version"]),
                  "timeout": (["5", os.path.join(o["bin"], "echo"), "beside"], [], ["--version"]),
                  "sleep": (["0"], ["--frob"], ["--version"]),
                  "tail": (["-n", "1", small], [f"{top}/absent"], ["--version"]),
@@ -840,7 +850,8 @@ def step_siblings(o):
             else:
                 print(f"ok   bore-siblings: {n} beside: `bore {n}` runs the {n} beside it ({len(calls[n])} calls)")
             have = run(["bore", n] + calls[n][0], executable=os.path.join(alone, "bore"), env=env)
-            want = (127, b"", f"bore: unknown utility: {n}\n".encode())
+            want = (127, b"", (b"bore: csplit is a separate program; install it beside bore\n"
+                               if n == "csplit" else f"bore: unknown utility: {n}\n".encode()))
             if have == want:
                 print(f"ok   bore-siblings: {n} absent: the unknown-utility refusal")
             else:
@@ -848,12 +859,12 @@ def step_siblings(o):
                 print(f"FAIL bore-siblings: {n} absent: {have!r}, not {want!r}")
         code, out, err = run(["bore", "--help"], executable=os.path.join(alone, "bore"), env=env)
         said = b" ".join(out.split())
-        if code == 0 and b"dd, shred, sleep, sync, tail and timeout are separate programs" in said:
-            print("ok   bore-siblings: --help says dd, shred, sleep, sync, tail and timeout are separate programs")
+        help_line = f"{separate_help_names()} are separate programs"
+        if code == 0 and help_line.encode() in said:
+            print(f"ok   bore-siblings: --help says {help_line}")
         else:
             red = 1
-            print(f"FAIL bore-siblings: --help: status {code}, it does not say dd, shred, sleep, sync, tail "
-                  f"and timeout are separate programs")
+            print(f"FAIL bore-siblings: --help: status {code}, it does not list the separate programs")
     return red
 
 
@@ -863,6 +874,11 @@ def main(argv):
          "cases": os.path.join(ROOT, "tests", "multicall", "cases.toml"),
          "size": os.path.join(ROOT, "tests", "multicall", "size.toml"),
          "src": os.path.join(ROOT, "src")}
+    if argv == ["--standin-inventory"]:
+        print(" ".join(SEPARATE_ONLY))
+        print(" ".join(in_bore(o["src"])))
+        print(separate_help_names())
+        return 0
     if "--wall-information" in argv:
         argv = [a for a in argv if a != "--wall-information"]
         if os.environ.get("GITHUB_ACTIONS") != "true":

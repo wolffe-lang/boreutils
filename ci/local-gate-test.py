@@ -4,6 +4,7 @@ set, module pushes run nothing, and shared-path pushes run full CI. Explicit
 publication/deployment exceptions keep their original push/job bytes. Every
 original command, matrix, budget and nightly/release check is preserved.
 """
+import ast
 import fnmatch
 import hashlib
 import json
@@ -159,6 +160,20 @@ class Gate(unittest.TestCase):
         for event in ("schedule", "workflow_dispatch", "push"):
             self.assertTrue(expression(GATE, event))
         self.assertTrue(expression(GATE, "pull_request", ["release-matrix"]))
+
+    def test_multicall_link_dispatch_covers_separate_utilities(self):
+        checker = ast.parse((ROOT / "tools/multicalltest").read_text())
+        definitions = [node for node in checker.body if isinstance(node, ast.Assign)
+                       and any(isinstance(target, ast.Name) and target.id == "SEPARATE_ONLY"
+                               for target in node.targets)]
+        self.assertEqual(len(definitions), 1)
+        expected = tuple(ast.literal_eval(definitions[0].value))
+        for workflow in (BASE["main"], "release-gate.yml"):
+            text = (ROOT / ".github/workflows" / workflow).read_text()
+            dispatches = re.findall(r'case " ([a-z ]+) " in\n +\*" \$n "\*\) ln -s', text)
+            self.assertEqual(len(dispatches), 2, workflow)
+            for dispatch in dispatches:
+                self.assertEqual(tuple(dispatch.split()), expected, workflow)
 
     def test_deploy_not_selected_for_pull_requests(self):
         if "deploy" not in BASE["exempt_jobs"]:

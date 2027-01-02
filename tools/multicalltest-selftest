@@ -17,12 +17,6 @@ BORE_ROOT=$(cd "$(dirname "$0")/.." && pwd)
 cd "$BORE_ROOT"
 python3 -I tools/multicalltest-version-test
 bin=$BORE_ROOT/target/release
-for u in true cat echo env nohup yes dd shred sleep sync tail timeout; do
-    if [ ! -x "$bin/$u" ]; then
-        echo "multicalltest-selftest: no $bin/$u; run tools/build first"
-        exit 1
-    fi
-done
 for t in hyperfine /usr/bin/time; do
     if ! command -v "$t" > /dev/null; then
         echo "multicalltest-selftest: no $t; the startup step needs it"
@@ -33,14 +27,26 @@ work=$(mktemp -d "${TMPDIR:-/tmp}/bore-multicalltest-selftest.XXXXXX")
 trap 'rm -rf "$work"' EXIT
 set -f
 
-# The utilities `bore` carries, in byte order: every src/*.lu entry but the
-# tests, `bore` itself, and the six that stay separate programs.
-six='dd shred sleep sync tail timeout'
-names=$(ls src | sed -n 's/\.lu$//p' | grep -v '_test$' | grep -vx -e bore -e dd -e shred -e sleep -e sync -e tail -e timeout | LC_ALL=C sort)
+# Use the same table for dispatch, help and the self-test's refusal fixture.
+# The real binary's golden refusal rows remain independent of the stand-in.
+python3 -I tools/multicalltest --standin-inventory > "$work/inventory"
+{
+    IFS= read -r separate
+    IFS= read -r names
+    IFS= read -r separate_words
+} < "$work/inventory"
+separate_count=0
+for u in $separate; do separate_count=$((separate_count+1)); done
+for u in true cat echo env nohup yes $separate; do
+    if [ ! -x "$bin/$u" ]; then
+        echo "multicalltest-selftest: no $bin/$u; run tools/build first"
+        exit 1
+    fi
+done
 
 sleep_bin=$(command -v sleep)
 # standin DIR VARIANT: write DIR/bore, a stand-in for `bore`, with the
-# six separate programs beside it. Each variant but `good` is planted
+# separate programs beside it. Each variant but `good` is planted
 # with one difference:
 #   census        its table lacks yes
 #   refusals      an unknown utility exits 1, not 127
@@ -48,11 +54,11 @@ sleep_bin=$(command -v sleep)
 #   size          (none: the size plants are files, below)
 #   startup       every utility starts 50 ms late
 #   nohub         dd is in its table
-#   siblings      `bore NAME` for the six searches PATH, and --help does not
-#                 say they are separate programs
+#   siblings      `bore NAME` for standalone programs searches PATH, and
+#                 --help does not say they are separate programs
 standin() {
     mkdir -p "$1"
-    for n in $six; do ln -s "$bin/$n" "$1/$n"; done
+    for n in $separate; do ln -s "$bin/$n" "$1/$n"; done
     extra='' drop='/' wrap='' nap='' search='' unknown=127
     case $2 in
     good) ;;
@@ -67,7 +73,7 @@ standin() {
     {
         echo '#!/bin/sh'
         echo "# A stand-in for bore ($2), written by tools/multicalltest-selftest."
-        printf "bin='%s'\nnames='%s'\n" "$bin" "$names"
+        printf "bin='%s'\nnames='%s'\nseparate='%s'\nseparate_words='%s'\n" "$bin" "$names" "$separate" "$separate_words"
         printf "extra='%s' drop='%s' wrap='%s' nap='%s' search='%s' unknown=%s sleep_bin='%s'\n" \
             "$extra" "$drop" "$wrap" "$nap" "$search" "$unknown" "$sleep_bin"
         cat <<'EOF'
@@ -85,7 +91,7 @@ usage() {
     echo 'Usage: bore UTILITY [ARGUMENT]...'
     echo '  or:  bore --list | --help | --version'
     [ -n "$search" ] && return 0
-    echo 'dd, shred, sleep, sync, tail and timeout are'
+    printf '%s are\n' "$separate_words"
     echo 'separate programs; bore runs the one installed beside it.'
 }
 # Its own work is the shell's builtins and absolute paths alone: links to it
@@ -122,8 +128,8 @@ case $1 in
 esac
 u=$1
 shift
-case $u in
-dd|shred|sleep|sync|tail|timeout)
+case " $separate " in
+*" $u "*)
     if [ -n "$search" ]; then
         if command -v "$u" > /dev/null; then exec "$u" "$@"; fi
     elif [ -x "$here/$u" ]; then
@@ -134,6 +140,10 @@ dd|shred|sleep|sync|tail|timeout)
     if known "$u"; then run "$u" "$@"; fi
     ;;
 esac
+if [ "$u" = csplit ]; then
+    echo 'bore: csplit is a separate program; install it beside bore' >&2
+    exit 127
+fi
 printf 'bore: unknown utility: %s\n' "$u" >&2
 exit "$unknown"
 EOF
@@ -204,7 +214,8 @@ fails 1
 proved "census: the good stand-in green, the plant red by name"
 
 # refusals
-cases=tests/selftest-multicalltest/cases.toml
+cases=$work/refusals.toml
+sed "s/@separate_programs@/$separate_words/" tests/selftest-multicalltest/cases.toml > "$cases"
 mt --bore "$good" --cases "$cases" refusals
 must 0 "refusals through the good stand-in"
 for c in "no operand" "unknown utility" "unknown program name" \
@@ -324,15 +335,15 @@ proved "pax-pages: on the bound green, a page past it red, a dynamic program a S
 # no-hub: the table, a link named dd or timeout, and the sources.
 mt --bore "$good" no-hub
 must 0 "no-hub through the good stand-in"
-seen "ok   bore-no-hub: none of the six separate programs is in the table"
+seen "ok   bore-no-hub: none of the $separate_count separate programs is in the table"
 mt --bore "$work/nohub/bore" no-hub
 must 1 "no-hub through a stand-in whose table holds dd"
 line "FAIL bore-no-hub: dd is in the table (\`bore --list\` names it)"
 seen "FAIL bore-no-hub: dd by a link to bore: "
 fails 2
-# A copy of src/ with calls planted in a file of a utility's module: six
+# A copy of src/ with calls planted in a file of a utility's module: seven
 # calls count (three that make the hub or the readiness set, three that link
-# the runtime's thread path); a comment, a string and the six separate
+# the runtime's thread path); a comment, a string and the seven separate
 # programs' own calls do not.
 cp -R src "$work/src"
 mkdir -p "$work/src/cmd/sleep"
@@ -363,20 +374,21 @@ proved "no-hub: the good stand-in green, the table and source plants red by name
 # siblings
 mt --bore "$good" siblings
 must 0 "siblings through the good stand-in"
-for n in $six; do
+for n in $separate; do
     seen "ok   bore-siblings: $n beside: "
     seen "ok   bore-siblings: $n absent: "
 done
-seen "ok   bore-siblings: --help says dd, shred, sleep, sync, tail and timeout are separate programs"
+seen "ok   bore-siblings: --help says $separate_words are separate programs"
 mt --bore "$work/siblings/bore" siblings
 must 1 "siblings through a stand-in that searches PATH"
-for n in $six; do
+for n in $separate; do
     line "FAIL bore-siblings: $n beside"
     seen "FAIL bore-siblings: $n absent: "
 done
 seen "FAIL bore-siblings: --help: "
-fails 13
-proved "siblings: the good stand-in green, the plant red in all thirteen cases"
+siblings_failures=$((2 * separate_count + 1))
+fails "$siblings_failures"
+proved "siblings: the good stand-in green, the plant red in all $siblings_failures cases"
 
 # symbols (M8's second half): on linux, bore's symbol table names nothing of
 # the runtime's thread path. The control is the separate `true`. The plant

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise the real multicall version case against a stand-in executable."""
+"""Exercise the real version case and the shared stand-in inventory."""
 import os
 from pathlib import Path
 import re
@@ -31,6 +31,26 @@ class VersionCase(unittest.TestCase):
             return subprocess.run([sys.executable, "-I", str(root / "tools/multicalltest"),
                                    "--bore", str(bore), "--cases", str(root / "cases.toml"), "refusals"],
                                   text=True, capture_output=True, env=os.environ.copy())
+
+    def test_standin_inventory_follows_table(self):
+        with tempfile.TemporaryDirectory(prefix="multicall-inventory-") as tmp:
+            root = Path(tmp)
+            tools = root / "tools"
+            tools.mkdir()
+            src = root / "src"
+            src.mkdir()
+            names = ("bore", "cat", "csplit", "dd", "future", "zzz_test")
+            for name in names:
+                (src / (name + ".lu")).touch()
+            source, n = re.subn(r"^SEPARATE_ONLY = .*$", 'SEPARATE_ONLY = ("csplit", "dd", "future")',
+                                (ROOT / "tools/multicalltest").read_text(), flags=re.M)
+            self.assertEqual(n, 1)
+            checker = tools / "multicalltest"
+            checker.write_text(source)
+            result = subprocess.run([sys.executable, "-I", str(checker), "--standin-inventory"],
+                                    text=True, capture_output=True)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(result.stdout.splitlines(), ["csplit dd future", "cat", "csplit, dd and future"])
 
     def test_current_manifest_version_passes(self):
         result = self.run_case('pkg { version: "0.1.1" }\n', '0.1.1')

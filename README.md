@@ -148,7 +148,7 @@ descriptor 0 and writes descriptor 1 directly, bu19.)
 
 ## `bore`, the utilities in one program (experimental)
 
-`tools/build` also builds `bore`, one program that carries 102 of the 108
+`tools/build` also builds `bore`, one program that carries 101 of the 108
 utilities and runs each by the name it is run under. A link named after a
 utility is that utility, given the arguments its own program would be
 given; `bore NAME ARG...` runs NAME on the ARGs:
@@ -167,12 +167,12 @@ with one program: a utility started under another argv[0] (`exec -a`,
 `env --argv0`) is that other name, and in the `bore NAME` form the
 message for an argument that is not UTF-8 counts `NAME` as argument 1.
 
-`dd`, `shred`, `sleep`, `sync`, `tail` and `timeout` stay separate
+`csplit`, `dd`, `shred`, `sleep`, `sync`, `tail` and `timeout` stay separate
 programs. Each makes a call that starts the runtime's signal-handling
-thread (`dd` reports progress on a signal; `timeout` forwards signals to
-its command) or links its thread pool (the waits of `sleep`, `tail`,
+thread (`csplit` cleans its output pieces on interruption, `dd` reports
+progress, and `timeout` forwards signals to its command) or links its thread pool (the waits of `sleep`, `tail`,
 `sync` and `shred`); carried in `bore`, that cost would be in every
-utility's process. `bore NAME` for one of the six runs the program
+utility's process. `bore NAME` for one of these runs the program
 installed beside `bore`, and with none there it is the unknown-utility
 refusal.
 

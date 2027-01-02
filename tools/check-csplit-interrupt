@@ -1,0 +1,136 @@
+#!/usr/bin/env python3
+"""Check csplit cleanup when an output is first visible (isolated Linux)."""
+import argparse
+import os
+from pathlib import Path
+import re
+import resource
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+
+ROOT = Path(__file__).resolve().parent
+
+
+def run(trigger, binary, name, sig, ignored, keep=False, huge=False):
+    with tempfile.TemporaryDirectory(prefix='interrupt-') as temp:
+        directory = Path(temp)
+        output = directory / 'outputs'
+        output.mkdir()
+        unrelated = output / 'keep-me'
+        unrelated.write_bytes(b'untouched\n')
+        home = directory / 'home'
+        home.mkdir()
+        data = b''.join(f'{i:06d} line\n'.encode() for i in range(8000, 0, -1))
+        env = {'PATH': '/usr/bin:/bin', 'HOME': str(home), 'SHELL': '/bin/sh', 'LC_ALL': 'C',
+               'TMPDIR': str(output)}
+        if huge:
+            data = (b'x' * (262144 - 1) + b'\n') * 65
+            env['INTERRUPT_AFTER_BYTES'] = str(4 * 1024 * 1024)
+        source = directory / 'input'
+        source.write_bytes(data)
+        pattern = 'piece-'
+        argv = (['-k'] if keep else []) + ['-s', '-f', str(output / pattern), str(source)]
+        argv += ['65'] if huge else ['101', '{78}']
+        result = subprocess.run([trigger, str(output), pattern, 'ignore' if ignored else 'default', str(int(sig)),
+                                 str(binary), *argv], cwd=directory, env=env, stdin=subprocess.DEVNULL,
+                                capture_output=True, timeout=20)
+        got = re.findall(rb'^WITNESS sent=1 raw=(\d+) ms=(\d+)$', result.stderr, re.M)
+        if result.returncode or len(got) != 1:
+            raise RuntimeError(f'no controlled interruption: trigger exit {result.returncode}: {result.stderr[-300:]!r}')
+        st, ms = map(int, got[0])
+        kept = sorted(q for q in output.iterdir() if q.name.startswith(pattern))
+        untouched = source.read_bytes() == data and unrelated.read_bytes() == b'untouched\n'
+        if ignored:
+            good = os.WIFEXITED(st) and os.WEXITSTATUS(st) == 0
+            good &= bool(kept) and b''.join(q.read_bytes() for q in kept) == data
+        else:
+            good = os.WIFSIGNALED(st) and os.WTERMSIG(st) == sig
+            good &= bool(kept) if keep else not kept
+            if huge: good &= ms < 1000
+        print(f'{"PASS" if good and untouched else "FAIL"} {name} raw={st} owned-files={len(kept)} untouched={int(untouched)} ms={ms}', flush=True)
+        return bool(good and untouched)
+
+
+def linux_pipe_wait(proc, work):
+    return Path(f'/proc/{proc.pid}/wchan').read_text().strip() in ('pipe_read', 'anon_pipe_read')
+
+
+def stalled(binary, waiting=linux_pipe_wait):
+    with tempfile.TemporaryDirectory(prefix='csplit-stall-') as name:
+        work = Path(name)
+        (work / 'home').mkdir()
+        env = {'PATH':'/usr/bin:/bin','HOME':str(work/'home'),'TMPDIR':name,'SHELL':'/bin/sh','LC_ALL':'C'}
+
+        def unblocked():
+            signal.signal(signal.SIGINT, signal.SIG_DFL)
+            signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGINT})
+
+        proc = subprocess.Popen([binary, '-s', '-f', 'piece-', '-', '2'], stdin=subprocess.PIPE,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, env=env,
+                                cwd=work, preexec_fn=unblocked, start_new_session=True)
+        try:
+            proc.stdin.write(b'first line\n')
+            proc.stdin.flush()
+            until = time.monotonic() + 5
+            while proc.poll() is None and time.monotonic() < until:
+                if waiting(proc, work):
+                    break
+                time.sleep(0.005)
+            else:
+                raise RuntimeError('child did not block in the owned input pipe')
+            start = time.monotonic()
+            os.kill(proc.pid, signal.SIGINT)
+            rc = proc.wait(timeout=1)
+            ms = int(1000 * (time.monotonic() - start))
+            kept = len(list(work.glob('piece-*')))
+            passed = rc == -signal.SIGINT and not kept and ms < 1000
+            print(f'{"PASS" if passed else "FAIL"} csplit-stalled-input-int return={rc} owned-files={kept} ms={ms}', flush=True)
+            return passed
+        finally:
+            proc.stdin.close()
+            proc.stderr.close()
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=2)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--bin', type=Path, required=True, help='the csplit executable')
+    parser.add_argument('--gnu', action='store_true', help='require the GNU 9.11 oracle')
+    args = parser.parse_args()
+    if sys.platform != 'linux':
+        print('REFUSED Linux syscall-stop witness required')
+        return 75
+    cc = shutil.which('cc')
+    if not cc:
+        print('REFUSED cc required')
+        return 75
+    binary = args.bin.resolve()
+    if args.gnu:
+        version = subprocess.check_output([binary, '--version'], text=True).splitlines()[0]
+        assert version == 'csplit (GNU coreutils) 9.11', version
+        print(f'ORACLE {version}')
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    rows = (
+        ('csplit-output-int', signal.SIGINT, False, False),
+        ('csplit-keep-int', signal.SIGINT, False, True),
+        ('csplit-inherited-int', signal.SIGINT, True, False),
+        ('csplit-huge-piece-int', signal.SIGINT, False, False, True),
+    )
+    with tempfile.TemporaryDirectory(prefix='output-trigger-') as tmp:
+        helper = str(Path(tmp) / 'trigger')
+        subprocess.run([cc, '-std=gnu11', '-Wall', '-Wextra', '-Werror', '-O2',
+                        str(ROOT / 'interrupt-at-csplit-output.c'), '-o', helper], check=True, timeout=30)
+        results = [run(helper, binary, *case) for case in rows]
+    results.append(stalled(binary))
+    print(f'csplit-interrupt: {sum(results)} passed, {len(results)-sum(results)} failed')
+    return int(not all(results))
+
+
+if __name__ == '__main__':
+    sys.exit(main())
