@@ -1,0 +1,370 @@
+#!/usr/bin/env python3
+"""Long-record correctness and peak-memory checks under RLIMIT_AS ceilings.
+
+Each row exercises inputs that must never fail or take more resident memory
+than the baseline (5d49bfa):
+  1. Single 64 MiB record with a trailing newline
+  2. Single 64 MiB record without a trailing newline
+  3. Keyed sort with a 64 MiB+ record (tests full-width length and comparison)
+  4. Single 200 MiB record without a trailing newline
+  5. Many ~1 MiB unsorted records (100 x 1,100,000 B)
+  6. A 20 MiB record longer than -S 10M (plain external sort + merge)
+  7. A 20 MiB record longer than -S 10M (keyed -k1,1 external sort + merge)
+  8. Short 2-byte first record + unterminated record just over 2^26 (67,108,865 B)
+     and just under 2^26 (67,108,848 B), with and without -z and -S 10M
+
+Base 5d49bfa peak RSS ceilings (measured on x86_64 Linux, KiB) plus 512 KiB
+page-accounting margin so the base itself passes cleanly without flakiness;
+each row also enforces an RLIMIT_AS that the base passes.
+"""
+import argparse
+import hashlib
+import os
+from pathlib import Path
+import resource
+import subprocess
+import sys
+import time
+
+
+def sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        while True:
+            buf = fh.read(1 << 20)
+            if not buf:
+                break
+            h.update(buf)
+    return h.hexdigest()
+
+
+def run_bounded(binary, opts, inp_path, out_path, env, cwd, as_limit_mib):
+    def preexec():
+        if sys.platform == "linux" and as_limit_mib is not None:
+            lim = as_limit_mib * 1024 * 1024
+            resource.setrlimit(resource.RLIMIT_AS, (lim, lim))
+
+    t0 = time.monotonic()
+    with open(out_path, "wb") as fout:
+        proc = subprocess.Popen(
+            [str(binary)] + opts + [str(inp_path)],
+            stdin=subprocess.DEVNULL,
+            stdout=fout,
+            stderr=subprocess.PIPE,
+            env=env,
+            cwd=cwd,
+            preexec_fn=preexec,
+        )
+        _, status, rusage = os.wait4(proc.pid, 0)
+        stderr = proc.stderr.read()
+        proc.stderr.close()
+    dt_ms = (time.monotonic() - t0) * 1000.0
+    if os.WIFSIGNALED(status):
+        rc = 128 + os.WTERMSIG(status)
+    else:
+        rc = os.WEXITSTATUS(status)
+    rss_kib = rusage.ru_maxrss // 1024 if sys.platform == "darwin" else rusage.ru_maxrss
+    return rc, rss_kib, dt_ms, stderr
+
+
+def gen_64m_nl(path):
+    blk = b"a" * (1 << 20)
+    with open(path, "wb") as fh:
+        for _ in range(64):
+            fh.write(blk)
+        fh.write(b"\n")
+    return 64 * (1 << 20) + 1, sha256_file(path)
+
+
+def gen_64m_nonl(path):
+    blk = b"a" * (1 << 20)
+    h = hashlib.sha256()
+    with open(path, "wb") as fh:
+        for _ in range(64):
+            fh.write(blk)
+            h.update(blk)
+        fh.write(b"z")
+        h.update(b"z\n")
+    return 64 * (1 << 20) + 2, h.hexdigest()
+
+
+def gen_64m_keyed(path):
+    blk = b"a" * (1 << 20)
+    line_a = b"a short_line\n"
+    line_z_head = b"z "
+    h = hashlib.sha256()
+    h.update(line_a)
+    h.update(line_z_head)
+    with open(path, "wb") as fh:
+        fh.write(line_z_head)
+        for _ in range(64):
+            fh.write(blk)
+            h.update(blk)
+        fh.write(b"\n")
+        h.update(b"\n")
+        fh.write(line_a)
+    return len(line_a) + len(line_z_head) + 64 * (1 << 20) + 1, h.hexdigest()
+
+
+def gen_64m_tie(path):
+    # Two records sharing the same first 64 bytes, one > 64 MiB (exceeds 2^26).
+    blk = b"a" * (1 << 20)
+    short_line = b"a" * 64 + b"a\n"
+    h = hashlib.sha256()
+    h.update(short_line)
+    with open(path, "wb") as fh:
+        for _ in range(64):
+            fh.write(blk)
+            h.update(blk)
+        fh.write(b"z\n")
+        h.update(b"z\n")
+        fh.write(short_line)
+    return len(short_line) + 64 * (1 << 20) + 2, h.hexdigest()
+
+
+def gen_200m_nonl(path):
+    blk = b"b" * (1 << 20)
+    h = hashlib.sha256()
+    with open(path, "wb") as fh:
+        for _ in range(200):
+            fh.write(blk)
+            h.update(blk)
+        fh.write(b"y")
+        h.update(b"y\n")
+    return 200 * (1 << 20) + 2, h.hexdigest()
+
+
+def gen_100x1m(path):
+    # 100 unsorted records of 1,100,000 bytes each (> 2 x 512 KiB chunks).
+    pad = b"x" * (1_100_000 - 11) + b"\n"
+    with open(path, "wb") as fh:
+        for i in range(100):
+            k = (i * 37 + 13) % 100
+            fh.write(f"{k:09d} ".encode() + pad)
+    h = hashlib.sha256()
+    for k in range(100):
+        h.update(f"{k:09d} ".encode())
+        h.update(pad)
+    return 100 * 1_100_000, h.hexdigest()
+
+
+def gen_gt_s10m(path):
+    # 300,000 short lines (~19.5 MiB) plus one 20 MiB record (> -S 10M budget).
+    short_a = [
+        f"{(i * 7919) % 1_000_000:06d} line padding text to reach 64 bytes per record {i:07d}\n".encode()
+        for i in range(150_000)
+    ]
+    short_b = [
+        f"{(i * 6271) % 1_000_000:06d} more padding text to reach 64 bytes per record {i:07d}\n".encode()
+        for i in range(150_000)
+    ]
+    big_head = b"500000 "
+    big_blk = b"Q" * (1 << 20)
+    with open(path, "wb") as fh:
+        fh.writelines(short_a)
+        fh.write(big_head)
+        for _ in range(20):
+            fh.write(big_blk)
+        fh.write(b"\n")
+        fh.writelines(short_b)
+    # Expected sorted order for both plain and -k1,1: every 6-digit prefix
+    # before "500000 ", then the 20 MiB line (no other line starts with
+    # "500000 " because 7919*i and 6271*i mod 10^6 hit 500000 at unique i?
+    # Check directly by sorting the lines with a placeholder for the 20 MiB line).
+    sentinel = b"500000 \xff"
+    all_lines = short_a + [sentinel] + short_b
+    # Note: for -k1,1, "500000" ties break by whole-line last resort; 'Q' < 'l' and 'Q' < 'm'.
+    # So use "500000 Q" as the sort proxy (identical order for both plain and -k1,1).
+    proxy = b"500000 Q\n"
+    ordered = sorted(short_a + [proxy] + short_b)
+    h = hashlib.sha256()
+    total = 0
+    for ln in ordered:
+        if ln == proxy:
+            h.update(big_head)
+            for _ in range(20):
+                h.update(big_blk)
+            h.update(b"\n")
+            total += len(big_head) + 20 * (1 << 20) + 1
+        else:
+            h.update(ln)
+            total += len(ln)
+    return total, h.hexdigest()
+
+
+def make_short_plus_unterm(delim, long_len):
+    def gen(path):
+        # 2-byte first record ("z" + delim) followed by an unterminated long
+        # record of 'b' bytes, so sorting must reorder the long record first
+        # and supply the missing trailing delimiter.
+        blk = b"b" * (1 << 20)
+        h = hashlib.sha256()
+        with open(path, "wb") as fh:
+            fh.write(b"z" + delim)
+            rem = long_len
+            while rem >= len(blk):
+                fh.write(blk)
+                h.update(blk)
+                rem -= len(blk)
+            if rem > 0:
+                tail = b"b" * rem
+                fh.write(tail)
+                h.update(tail)
+        h.update(delim)
+        h.update(b"z" + delim)
+        return long_len + 3, h.hexdigest()
+
+    return gen
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--binary", type=Path, required=True)
+    p.add_argument("--reference", type=Path)
+    p.add_argument("--work", type=Path, required=True)
+    args = p.parse_args()
+
+    work = args.work.resolve()
+    if work in (Path("/"), Path.home()):
+        raise ValueError("unsafe work directory")
+    for sub in ("home", "tmp", "data"):
+        (work / sub).mkdir(parents=True, exist_ok=True)
+    env = {
+        "PATH": "/usr/bin:/bin",
+        "LC_ALL": "C",
+        "_POSIX2_VERSION": "200112",
+        "SHELL": "/bin/sh",
+        "HOME": str(work / "home"),
+        "TMPDIR": str(work / "tmp"),
+    }
+    binary = args.binary.resolve()
+    ref = args.reference.resolve() if args.reference else None
+    if ref is not None:
+        ver = subprocess.run(
+            [str(ref), "--version"], env=env, capture_output=True, check=True
+        ).stdout.splitlines()[0]
+        if ver != b"sort (GNU coreutils) 9.11":
+            raise ValueError("reference must be GNU coreutils 9.11")
+
+    # (row_name, generator, opts, as_limit_mib, base_peak_rss_kib)
+    # base_peak_rss_kib is 5d49bfa's measured peak RSS + 512 KiB page jitter margin.
+    rows = [
+        ("sort-long-64m-nl", gen_64m_nl, [], 512, 199_808 + 512),
+        ("sort-long-64m-nonl", gen_64m_nonl, [], 512, 199_808 + 512),
+        ("sort-long-64m-tie", gen_64m_tie, [], 512, 199_808 + 512),
+        ("sort-long-64m-keyed", gen_64m_keyed, ["-t", " ", "-k1,1"], 512, 199_808 + 512),
+        ("sort-long-200m-nonl", gen_200m_nonl, [], 1024, 470_144 + 512),
+        ("sort-long-100x1m", gen_100x1m, [], 512, 241_776 + 512),
+        ("sort-long-gt-s10m-plain", gen_gt_s10m, ["-S", "10M"], 512, 267_368 + 512),
+        ("sort-long-gt-s10m-keyed", gen_gt_s10m, ["-S", "10M", "-k1,1"], 512, 267_368 + 512),
+        (
+            "sort-long-over26-z-s10m",
+            make_short_plus_unterm(b"\x00", (1 << 26) + 1),
+            ["-z", "-S", "10M"],
+            512,
+            199_808 + 512,
+        ),
+        (
+            "sort-long-over26-z-mem",
+            make_short_plus_unterm(b"\x00", (1 << 26) + 1),
+            ["-z"],
+            512,
+            199_808 + 512,
+        ),
+        (
+            "sort-long-over26-nl-s10m",
+            make_short_plus_unterm(b"\n", (1 << 26) + 1),
+            ["-S", "10M"],
+            512,
+            199_808 + 512,
+        ),
+        (
+            "sort-long-over26-nl-mem",
+            make_short_plus_unterm(b"\n", (1 << 26) + 1),
+            [],
+            512,
+            199_808 + 512,
+        ),
+        (
+            "sort-long-under26-z-s10m",
+            make_short_plus_unterm(b"\x00", (1 << 26) - 16),
+            ["-z", "-S", "10M"],
+            512,
+            134_400 + 512,
+        ),
+        (
+            "sort-long-under26-z-mem",
+            make_short_plus_unterm(b"\x00", (1 << 26) - 16),
+            ["-z"],
+            512,
+            134_400 + 512,
+        ),
+        (
+            "sort-long-under26-nl-s10m",
+            make_short_plus_unterm(b"\n", (1 << 26) - 16),
+            ["-S", "10M"],
+            512,
+            134_400 + 512,
+        ),
+        (
+            "sort-long-under26-nl-mem",
+            make_short_plus_unterm(b"\n", (1 << 26) - 16),
+            [],
+            512,
+            134_400 + 512,
+        ),
+    ]
+
+    failures = []
+    inp = work / "data" / "input.bin"
+    out = work / "data" / "output.bin"
+    ref_out = work / "data" / "ref.bin"
+
+    for name, gen, opts, as_mib, rss_limit_kib in rows:
+        exp_size, exp_sha = gen(inp)
+        try:
+            rc, rss_kib, dt_ms, stderr = run_bounded(binary, opts, inp, out, env, work, as_mib)
+            got_size = out.stat().st_size if out.exists() else -1
+            got_sha = sha256_file(out) if rc == 0 and out.exists() else "ERR"
+            ok = (
+                rc == 0
+                and stderr == b""
+                and got_size == exp_size
+                and got_sha == exp_sha
+                and (sys.platform != "linux" or rss_kib <= rss_limit_kib)
+            )
+            ref_note = ""
+            if ref is not None:
+                rrc, _, _, rerr = run_bounded(ref, opts, inp, ref_out, env, work, None)
+                rsize = ref_out.stat().st_size if ref_out.exists() else -1
+                rsha = sha256_file(ref_out) if rrc == 0 and ref_out.exists() else "ERR"
+                if rrc != 0 or rerr != b"" or rsize != exp_size or rsha != exp_sha:
+                    ok = False
+                    ref_note = f" ref_mismatch(rc={rrc},sz={rsize})"
+                else:
+                    ref_note = " ref=ok"
+                if ref_out.exists():
+                    ref_out.unlink()
+            status = "PASS" if ok else "FAIL"
+            print(
+                f"{status} {name} rc={rc} rss_kib={rss_kib} limit_kib={rss_limit_kib} "
+                f"as_mib={as_mib} out={got_size}/{exp_size} sha_ok={got_sha == exp_sha} "
+                f"wall_ms={dt_ms:.1f}{ref_note}",
+                flush=True,
+            )
+            if not ok:
+                failures.append(name)
+        finally:
+            for pth in (inp, out, ref_out):
+                if pth.exists():
+                    pth.unlink()
+
+    return int(bool(failures))
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        print(f"FAIL sort-long-record-test {error}", flush=True)
+        raise SystemExit(1)

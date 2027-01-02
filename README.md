@@ -185,7 +185,7 @@ wired those checks in:
 
 | | Linux x86-64 (dynamic build) | macOS arm64 | bound |
 |---|---|---|---|
-| loadable bytes | 2,128,673 | 1,851,392 | 2,473,102 and 2,129,100 (1.15 times a recorded build) |
+| loadable bytes | 2,128,673 | 1,851,392 | 2,520,000 and 2,230,000 (both raised for the sort rewrite) |
 | `true`, least wall time, separate and `bore` | 0.638 and 0.681 ms | 1.398 and 1.705 ms | max(+10 %, +0.5 ms) |
 | `cat` on a small file, the same | 0.797 and 0.853 ms | 1.477 and 1.745 ms | max(+10 %, +0.5 ms) |
 | peak resident size, `true` and `cat`, more than separate | +958,464 and +1,347,584 bytes | +294,912 and +360,448 bytes | +2 MiB (2,097,152 bytes) |

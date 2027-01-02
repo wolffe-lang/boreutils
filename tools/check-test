@@ -19,7 +19,27 @@ python3 -I tools/sort-identity-stage-test
 python3 -I tools/make-sort-probe "$BORE_ROOT" "$scratch/probe"
 "$WOLF" build --release --deny-warnings src/sort.lu -o "$scratch/sort"
 "$WOLF" build --release --deny-warnings "$scratch/probe/src/sort.lu" -o "$scratch/probe-sort"
-python3 -I tools/sort-prefix-test --binary "$scratch/sort" --probe "$scratch/probe-sort" --work "$scratch/controls"
+gnu_prefix="${BORE_GNU_PREFIX-}"
+if [ -z "${BORE_GNU_PREFIX+x}" ] && [ "$(uname -s)" = "Darwin" ]; then
+    gnu_prefix="g"
+fi
+gnu_sort=""
+for cand in "$(command -v "${gnu_prefix}sort" 2>/dev/null || true)" "$BORE_ROOT/.gnu-bin/bin/sort"; do
+    if [ -n "$cand" ] && [ -x "$cand" ] && [ "$("$cand" --version 2>/dev/null | head -n 1)" = "sort (GNU coreutils) 9.11" ]; then
+        gnu_sort="$cand"
+        break
+    fi
+done
+if [ -n "$gnu_sort" ]; then
+    python3 -I tools/sort-prefix-test --binary "$scratch/sort" --probe "$scratch/probe-sort" --reference "$gnu_sort" --work "$scratch/controls"
+    python3 -I tools/sort-work-test --binary "$scratch/sort" --probe "$scratch/probe-sort" --reference "$gnu_sort" --work "$scratch/work-controls"
+    python3 -I tools/sort-long-record-test --binary "$scratch/sort" --reference "$gnu_sort" --work "$scratch/long-controls"
+else
+    python3 -I tools/sort-prefix-test --binary "$scratch/sort" --probe "$scratch/probe-sort" --work "$scratch/controls"
+    python3 -I tools/sort-work-test --binary "$scratch/sort" --probe "$scratch/probe-sort" --work "$scratch/work-controls"
+    python3 -I tools/sort-long-record-test --binary "$scratch/sort" --work "$scratch/long-controls"
+fi
+python3 -I tools/difftest --bin "$scratch" --cases tests/cases-extra sort
 "$WOLF" build --release --deny-warnings src/cp.lu -o "$scratch/cp"
 python3 -I tools/cpmemtest --wolf "$WOLF" --binary "$scratch/cp"
 python3 -I tools/lsmemtest --wolf "$WOLF"

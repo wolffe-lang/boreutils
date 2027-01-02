@@ -1,0 +1,739 @@
+#!/usr/bin/env python3
+"""Deterministic work-counting and edge-case checks for sort optimizations.
+
+Uses tools/make-sort-probe's PHASE region-byte counters (read_bytes,
+index_bytes, sort_bytes, emit_bytes) and byte-exact output checks.
+When --reference is given, also asserts identical output against GNU 9.11.
+"""
+import argparse
+import array
+import fcntl
+import os
+from pathlib import Path
+import random
+import re
+import select
+import shutil
+import subprocess
+import sys
+import tempfile
+import termios
+import time
+
+
+PHASE_RE = re.compile(
+    rb"PHASE read_ns=(\d+) index_ns=(\d+) sort_ns=(\d+) emit_ns=(\d+) "
+    rb"read_bytes=(\d+) index_bytes=(\d+) sort_bytes=(\d+) emit_bytes=(\d+) read_chunks=(\d+)"
+)
+
+
+def parse_phase(stderr):
+    m = PHASE_RE.search(stderr)
+    if not m:
+        raise ValueError(f"missing PHASE line in probe stderr: {stderr[:300]!r}")
+    keys = (
+        "read_ns", "index_ns", "sort_ns", "emit_ns",
+        "read_bytes", "index_bytes", "sort_bytes", "emit_bytes", "read_chunks",
+    )
+    return {k: int(v) for k, v in zip(keys, m.groups())}
+
+
+def run_prog(binary, options, env, cwd, stdin_data=None, stdin_path=None):
+    if stdin_path is not None:
+        with open(stdin_path, "rb") as fh:
+            return subprocess.run(
+                [str(binary)] + options,
+                stdin=fh,
+                env=env,
+                cwd=cwd,
+                capture_output=True,
+                timeout=120,
+            )
+    return subprocess.run(
+        [str(binary)] + options,
+        input=stdin_data,
+        env=env,
+        cwd=cwd,
+        capture_output=True,
+        timeout=120,
+    )
+
+
+PIPE_BURSTS = (1, 511, 4096, 65536)
+
+
+def run_paced_pipe(binary, options, env, cwd, payload, sizes=PIPE_BURSTS):
+    # Observe the input queue on our duplicate of the consumer's read fd.
+    # Do not send the next burst until the previous one has been consumed.
+    # Kernel capacity may split a burst, but cannot coalesce adjacent bursts.
+    with tempfile.TemporaryFile(dir=cwd) as stdout, tempfile.TemporaryFile(dir=cwd) as stderr:
+        reader, writer = os.pipe()
+        try:
+            with subprocess.Popen([str(binary), *options], stdin=reader, stdout=stdout,
+                                  stderr=stderr, env=env, cwd=cwd) as child:
+                os.set_blocking(writer, False)
+                end = time.monotonic() + 45
+                data = memoryview(payload)
+                start = steps = 0
+                try:
+                    while start < len(data):
+                        stop = min(start + sizes[steps % len(sizes)], len(data))
+                        steps += 1
+                        sent = start
+                        while sent < stop:
+                            if child.poll() is not None:
+                                raise RuntimeError(f'pipe reader exited with {child.returncode}')
+                            left = end - time.monotonic()
+                            if left <= 0:
+                                raise TimeoutError('pipe writer deadline')
+                            if select.select([], [writer], [], min(left, .05))[1]:
+                                try:
+                                    sent += os.write(writer, data[sent:stop])
+                                except BlockingIOError:
+                                    pass
+                        while True:
+                            count = array.array('i', [0])
+                            fcntl.ioctl(reader, termios.FIONREAD, count, True)
+                            if not count[0]:
+                                break
+                            if child.poll() is not None:
+                                raise RuntimeError(f'pipe reader exited with {child.returncode}')
+                            if time.monotonic() >= end:
+                                raise TimeoutError('pipe drain deadline')
+                            time.sleep(.0005)
+                        start = stop
+                    os.close(writer)
+                    writer = None
+                    rc = child.wait(timeout=max(1, end - time.monotonic()))
+                except BaseException:
+                    if child.poll() is None:
+                        child.kill()
+                        child.wait()
+                    raise
+                stdout.seek(0)
+                stderr.seek(0)
+                return subprocess.CompletedProcess(child.args, rc, stdout.read(), stderr.read()), steps
+        finally:
+            if writer is not None:
+                os.close(writer)
+            os.close(reader)
+
+
+
+def check_output(got, expected, binary_ref, options, env, cwd, stdin_data=None, stdin_path=None):
+    if got.returncode != 0:
+        return False, f"exit={got.returncode}"
+    if got.stdout != expected:
+        return False, f"stdout mismatch (len {len(got.stdout)} vs {len(expected)})"
+    if binary_ref is not None:
+        ref = run_prog(binary_ref, options, env, cwd, stdin_data=stdin_data, stdin_path=stdin_path)
+        if (got.returncode, got.stdout) != (ref.returncode, ref.stdout) or ref.stderr != b"":
+            return False, f"oracle mismatch (ref exit={ref.returncode})"
+    return True, ""
+
+
+def make_lines(count, width=65, trailing_nl=True):
+    # Deterministic unsorted lines whose total size exceeds a power-of-two boundary.
+    lines = []
+    step = 919
+    v = 0
+    pad = max(0, width - 15)
+    tail = b"x" * pad
+    for i in range(count):
+        lines.append(f"{v:06d} {i:08d}".encode() + tail)
+        v = (v + step) % 1000000
+    body = b"\n".join(lines)
+    if trailing_nl:
+        body += b"\n"
+    expected = b"\n".join(sorted(lines)) + b"\n"
+    return body, expected
+
+
+def callgrind_ir(binary, options, env, cwd, out_file):
+    cmd = [
+        "valgrind", "--tool=callgrind",
+        f"--callgrind-out-file={out_file}",
+        str(binary),
+    ] + options
+    res = subprocess.run(cmd, env=env, cwd=cwd, capture_output=True, timeout=180)
+    if res.returncode != 0:
+        raise RuntimeError(f"callgrind run failed with exit={res.returncode}")
+    text = Path(out_file).read_text(errors="replace")
+    m = re.search(r"^summary:\s*(\d+)", text, re.M)
+    if not m:
+        raise RuntimeError("missing callgrind summary line")
+    return int(m.group(1)), res.stdout
+
+
+def make_text_corpus(seed, newline_every, size):
+    rng = random.Random(seed)
+    table = bytearray()
+    for i in range(256):
+        if i % newline_every == 0:
+            table.append(10)
+        elif i % 6 == 0:
+            table.append(32)
+        else:
+            table.append(97 + i % 26)
+    return rng.randbytes(size).translate(bytes(table))
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--binary", type=Path, required=True)
+    p.add_argument("--probe", type=Path, required=True)
+    p.add_argument("--reference", type=Path)
+    p.add_argument("--work", type=Path, required=True)
+    args = p.parse_args()
+
+    work = args.work.resolve()
+    if work in (Path("/"), Path.home()):
+        raise ValueError("unsafe work directory")
+    for sub in ("home", "tmp", "data"):
+        (work / sub).mkdir(parents=True, exist_ok=True)
+    env = {
+        "PATH": "/usr/bin:/bin",
+        "LC_ALL": "C",
+        "_POSIX2_VERSION": "200112",
+        "SHELL": "/bin/sh",
+        "HOME": str(work / "home"),
+        "TMPDIR": str(work / "tmp"),
+    }
+    binary = args.binary.resolve()
+    probe = args.probe.resolve()
+    ref = args.reference.resolve() if args.reference else None
+    if ref is not None:
+        ver = subprocess.run(
+            [str(ref), "--version"], env=env, capture_output=True, check=True
+        ).stdout.splitlines()[0]
+        if ver != b"sort (GNU coreutils) 9.11":
+            raise ValueError("reference must be GNU coreutils 9.11")
+
+    failures = []
+
+    def report(name, ok, detail):
+        print(f"{'PASS' if ok else 'FAIL'} {name} {detail}", flush=True)
+        if not ok:
+            failures.append(name)
+
+    def report_skip(name, reason):
+        print(f"SKIP {name} {reason}", flush=True)
+
+    # 1. File read allocation: 16,385 lines * 66 B = 1,081,410 B (just past 1 MiB).
+    # Unreserved doubling allocates ~4 MiB; exact read stays near 1.0x.
+    body_1m, exp_1m = make_lines(16385, width=65, trailing_nl=True)
+    f_1m = work / "data" / "file_1m.txt"
+    f_1m.write_bytes(body_1m)
+    got = run_prog(probe, [str(f_1m)], env, work)
+    ok, err = check_output(got, exp_1m, ref, [str(f_1m)], env, work)
+    if ok:
+        ph = parse_phase(got.stderr)
+        limit = int(len(body_1m) * 1.25) + 4096
+        ok = ph["read_bytes"] <= limit
+        report("sort-read-bytes-file", ok, f"read_bytes={ph['read_bytes']} limit={limit} size={len(body_1m)}")
+    else:
+        report("sort-read-bytes-file", False, err)
+
+    # 2. Regular-file stdin read allocation: same 1 MiB+ file redirected on fd 0.
+    got = run_prog(probe, [], env, work, stdin_path=f_1m)
+    ok, err = check_output(got, exp_1m, ref, [], env, work, stdin_path=f_1m)
+    if ok:
+        ph = parse_phase(got.stderr)
+        limit = int(len(body_1m) * 1.25) + 4096
+        ok = ph["read_bytes"] <= limit
+        report("sort-read-bytes-stdin", ok, f"read_bytes={ph['read_bytes']} limit={limit} size={len(body_1m)}")
+    else:
+        report("sort-read-bytes-stdin", False, err)
+
+    # 2b. Non-seekable pipe stdin read allocation: same 1 MiB+ input over a pipe.
+    # Doubling a single flat buffer allocates ~4 MiB; chunked read stays near 1.0x.
+    got = run_prog(probe, [], env, work, stdin_data=body_1m)
+    ok, err = check_output(got, exp_1m, ref, [], env, work, stdin_data=body_1m)
+    if ok:
+        ph = parse_phase(got.stderr)
+        limit = int(len(body_1m) * 1.25) + 4096
+        ok = ph["read_bytes"] <= limit
+        report("sort-read-bytes-pipe", ok, f"read_bytes={ph['read_bytes']} limit={limit} size={len(body_1m)}")
+    else:
+        report("sort-read-bytes-pipe", False, err)
+
+    # 2c. Drain each write burst before the next. A 512-byte writer makes
+    # the charge red on either host; uneven bursts also guard against
+    # retaining one chunk per read when still below the charge ceiling.
+    for label, sizes in (("small", (512,)), ("uneven", PIPE_BURSTS)):
+        name = f"sort-read-bytes-{label}-pipe"
+        try:
+            got, bursts = run_paced_pipe(probe, [], env, work, body_1m, sizes)
+            ok, err = check_output(got, exp_1m, None, [], env, work)
+            if ok and ref is not None:
+                oracle, _ = run_paced_pipe(ref, [], env, work, body_1m, sizes)
+                ok = oracle.returncode == 0 and oracle.stdout == got.stdout and not oracle.stderr
+                err = f"{label} GNU pipe mismatch"
+            if ok:
+                ph = parse_phase(got.stderr)
+                limit = int(len(body_1m) * 1.25) + 4096
+                # A logical chunk is 512 KiB; a boundary may add one joined row.
+                chunks_limit = 2 * ((len(body_1m) + 524287) // 524288) + 1
+                ok = ph["read_bytes"] <= limit and 0 < ph["read_chunks"] <= chunks_limit
+                report(name, ok, f"read_bytes={ph['read_bytes']} limit={limit} size={len(body_1m)} "
+                       f"chunks={ph['read_chunks']} chunks_limit={chunks_limit} bursts={bursts}")
+            else:
+                report(name, False, err)
+        except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
+            report(name, False, str(exc))
+
+    # 3. No trailing newline: must not reallocate/double buf to append a newline.
+    body_nonl, exp_nonl = make_lines(16385, width=65, trailing_nl=False)
+    f_nonl = work / "data" / "file_1m_nonl.txt"
+    f_nonl.write_bytes(body_nonl)
+    got = run_prog(probe, [str(f_nonl)], env, work)
+    ok, err = check_output(got, exp_nonl, ref, [str(f_nonl)], env, work)
+    if ok:
+        ph = parse_phase(got.stderr)
+        limit = int(len(body_nonl) * 1.25) + 4096
+        ok = ph["read_bytes"] <= limit
+        report("sort-read-bytes-nonl", ok, f"read_bytes={ph['read_bytes']} limit={limit} size={len(body_nonl)}")
+    else:
+        report("sort-read-bytes-nonl", False, err)
+
+    # 4. Line index + retained sort allocation: 65,537 lines (just past 65,536).
+    # Indexing is fused into sort_index (so index_bytes holds only the empty
+    # starts header while perm (8 B/line) + full-width 64-bit lens (8 B/line;
+    # wide_* empty on <=512 KiB chunks) live in sort_bytes — 16 B/line total,
+    # matching base 5d49bfa's starts + perm retention); report both and bound combined.
+    body_idx, exp_idx = make_lines(65537, width=16, trailing_nl=True)
+    f_idx = work / "data" / "file_65k_lines.txt"
+    f_idx.write_bytes(body_idx)
+    got = run_prog(probe, [str(f_idx)], env, work)
+    ok, err = check_output(got, exp_idx, ref, [str(f_idx)], env, work)
+    if ok:
+        ph = parse_phase(got.stderr)
+        combined = ph["index_bytes"] + ph["sort_bytes"]
+        limit = int((65537 + 2) * 16 * 1.25) + 8192
+        ok = combined <= limit
+        report(
+            "sort-index-bytes",
+            ok,
+            f"index_bytes={ph['index_bytes']} (fused into sort_index) "
+            f"sort_bytes={ph['sort_bytes']} combined={combined} limit={limit} lines=65537",
+        )
+    else:
+        report("sort-index-bytes", False, err)
+
+    # 5. Output buffer boundary edge cases (lines spanning 64 KiB, exact fit, NULs, -z, -u).
+    edge_cases = [
+        ("long-line-over-128k", [], [b"b" * 135000, b"a" * 122879, b"a" * 122880, b"a" * 122881, b""], b"\n"),
+        ("long-line-over-64k", [], [b"b" * 70000, b"a" * 65535, b"a" * 65536, b"a" * 65537, b""], b"\n"),
+        ("exact-64k-boundary", [], [b"x" * 65535, b"y" * 65535, b"a" * 65534, b"z"], b"\n"),
+        ("nul-bytes-in-lines", [], [b"b\x00a", b"b", b"b\x00", b"a\x00\x00c", b""], b"\n"),
+        ("zero-terminated-long", ["-z"], [b"c\n" * 40000, b"a\n" * 35000, b"b"], b"\x00"),
+        ("unique-across-64k", ["-u"], [b"a" * 40000, b"b" * 40000, b"a" * 40000, b"b" * 40000], b"\n"),
+    ]
+    edge_bad = []
+    for name, opts, lines, delim in edge_cases:
+        data = delim.join(lines) + delim
+        if "-u" in opts:
+            exp = delim.join(sorted(set(lines))) + delim
+        else:
+            exp = delim.join(sorted(lines)) + delim
+        got = run_prog(binary, opts, env, work, stdin_data=data)
+        ok, err = check_output(got, exp, ref, opts, env, work, stdin_data=data)
+        if not ok or got.stderr != b"":
+            edge_bad.append(f"{name}:{err or 'stderr'}")
+    report("sort-emit-edges", not edge_bad, "ok" if not edge_bad else ",".join(edge_bad))
+
+    # 6. Empty input must not allocate an output buffer in emit_lines.
+    got = run_prog(probe, [], env, work, stdin_data=b"")
+    ok, err = check_output(got, b"", ref, [], env, work, stdin_data=b"")
+    if ok:
+        ph = parse_phase(got.stderr)
+        ok = ph["emit_bytes"] == 0
+        report("sort-empty-emit-bytes", ok, f"emit_bytes={ph['emit_bytes']} limit=0")
+    else:
+        report("sort-empty-emit-bytes", False, err)
+
+    # 7. Plain sort retained allocation: scratch sort buffers live in a nested
+    # region so only perm (8 B/line) + full-width lens (8 B/line) survive in region run.
+    got = run_prog(probe, [str(f_idx)], env, work)
+    ok, err = check_output(got, exp_idx, ref, [str(f_idx)], env, work)
+    if ok:
+        ph = parse_phase(got.stderr)
+        limit = int(65537 * 16 * 1.25) + 8192
+        ok = ph["sort_bytes"] <= limit
+        report("sort-plain-bytes", ok, f"sort_bytes={ph['sort_bytes']} limit={limit} lines=65537")
+    else:
+        report("sort-plain-bytes", False, err)
+
+    # 8. Plain radix & packed-perm boundary cases (n > 4096 to exercise radix path).
+    plain_cases = [
+        (
+            "plain-lengths-0-to-128",
+            [],
+            [
+                b"",
+                b"a",
+                b"a\x00",
+                b"a\x00\x00",
+                b"ab",
+                b"abcdef",
+                b"abcdefg",
+                b"abcdefgh",
+                b"abcdefghi",
+                b"a" * 15,
+                b"a" * 16,
+                b"a" * 17,
+                b"a" * 32 + b"z",
+                b"a" * 32 + b"a",
+                b"a" * 32,
+                b"\xff" * 9,
+                b"\x80" * 7,
+                b"\x00" * 10 + b"b",
+                b"\x00" * 10 + b"a",
+                b"\x00" * 9,
+                b"x" * 128,
+            ] * 300,
+            b"\n",
+        ),
+        (
+            "plain-lengths-reversed-unique",
+            ["-r", "-u"],
+            [
+                b"",
+                b"a",
+                b"a\x00",
+                b"abcdefg",
+                b"abcdefgh",
+                b"abcdefghi",
+                b"a" * 32 + b"z",
+                b"a" * 32 + b"a",
+                b"\xff" * 8 + b"\x01",
+                b"\xff" * 8,
+            ] * 500,
+            b"\n",
+        ),
+    ]
+    plain_bad = []
+    for name, opts, lines, delim in plain_cases:
+        data = delim.join(lines) + delim
+        seq = set(lines) if "-u" in opts else lines
+        exp = delim.join(sorted(seq, reverse=("-r" in opts))) + delim
+        got = run_prog(binary, opts, env, work, stdin_data=data)
+        ok, err = check_output(got, exp, ref, opts, env, work, stdin_data=data)
+        if not ok or got.stderr != b"":
+            plain_bad.append(f"{name}:{err or 'stderr'}")
+    report("sort-plain-radix-edges", not plain_bad, "ok" if not plain_bad else ",".join(plain_bad))
+
+    # 9. Deterministic instruction counts via callgrind Ir (when valgrind is available).
+    if shutil.which("valgrind"):
+        cg_big = work / "data" / "cg_big.txt"
+        cg_big_data = make_text_corpus(0xB0BE, 64, 1024 * 1024)
+        cg_big.write_bytes(cg_big_data)
+        ir_big, out_big = callgrind_ir(binary, [str(cg_big)], env, work, work / "tmp" / "cg_big.out")
+        exp_big = b"\n".join(sorted(cg_big_data.splitlines())) + b"\n"
+        # Full 64-bit parallel `lens` (no narrow length field) costs +1.22M Ir vs 26-bit packed len.
+        limit_big = 12_000_000
+        ok_big = (out_big == exp_big) and (ir_big <= limit_big)
+        report("sort-plain-insns-big", ok_big, f"Ir={ir_big} limit={limit_big} eq={out_big == exp_big}")
+
+        cg_short = work / "data" / "cg_short.txt"
+        cg_short_data = make_text_corpus(0x11E5, 4, 65536)
+        cg_short.write_bytes(cg_short_data)
+        ir_short, out_short = callgrind_ir(binary, [str(cg_short)], env, work, work / "tmp" / "cg_short.out")
+        exp_short = b"\n".join(sorted(cg_short_data.splitlines())) + b"\n"
+        limit_short = 8_000_000
+        ok_short = (out_short == exp_short) and (ir_short <= limit_short)
+        report("sort-plain-insns-short", ok_short, f"Ir={ir_short} limit={limit_short} eq={out_short == exp_short}")
+
+        # 11. Stage 3 keyed / -f / -n instruction-count ceilings on 1 MiB text + numeric corpora.
+        keyed_cg = [
+            ("sort-keyed-insns-tk22", ["-t", " ", "-k2,2"], cg_big, 22_000_000),
+            ("sort-keyed-insns-k2", ["-k2"], cg_big, 18_000_000),
+            ("sort-keyed-insns-sk11", ["-s", "-k1,1"], cg_big, 18_000_000),
+            ("sort-keyed-insns-f", ["-f"], cg_big, 16_000_000),
+            ("sort-keyed-insns-n", ["-n"], cg_big, 16_000_000),
+        ]
+        # Numeric corpus with real negatives, zeros, decimals, and large ints (16,384 lines).
+        rng_n = random.Random(0x4E554D)
+        num_lines = []
+        for idx in range(16384):
+            kind = idx % 8
+            if kind == 0:
+                num_lines.append(f"-{rng_n.randint(1, 999999999)}.{rng_n.randint(0, 9999):04d} tag{idx}".encode())
+            elif kind == 1:
+                num_lines.append(f"{rng_n.randint(1, 999999999)}.{rng_n.randint(0, 9999):04d} tag{idx}".encode())
+            elif kind == 2:
+                num_lines.append(f"  {rng_n.randint(-50, 50)} tag{idx}".encode())
+            elif kind == 3:
+                num_lines.append(f"0.0000{rng_n.randint(0, 999):03d} tag{idx}".encode())
+            elif kind == 4:
+                num_lines.append(f"-0.0000{rng_n.randint(0, 999):03d} tag{idx}".encode())
+            elif kind == 5:
+                num_lines.append(f"{rng_n.randint(10**14, 10**15)} tag{idx}".encode())
+            elif kind == 6:
+                num_lines.append(f"alpha{idx % 37} tag{idx}".encode())
+            else:
+                num_lines.append(f"-0.00 tag{idx}".encode())
+        cg_num = work / "data" / "cg_num.txt"
+        cg_num.write_bytes(b"\n".join(num_lines) + b"\n")
+        keyed_cg.append(("sort-keyed-insns-n-real", ["-n"], cg_num, 24_000_000))
+
+        for name, opts, fpath, limit in keyed_cg:
+            ir_val, out_val = callgrind_ir(binary, opts + [str(fpath)], env, work, work / "tmp" / f"{name}.out")
+            eq_ok = True
+            if ref is not None:
+                ref_res = run_prog(ref, opts + [str(fpath)], env, work)
+                eq_ok = (ref_res.returncode == 0 and ref_res.stdout == out_val)
+            report(name, eq_ok and ir_val <= limit, f"Ir={ir_val} limit={limit} eq={eq_ok}")
+
+        # 13. Stage 4 external merge (-S 64K) and 16-file -m instruction-count ceilings.
+        m_dir = work / "data" / "m16"
+        m_dir.mkdir(parents=True, exist_ok=True)
+        cg_lines = cg_big_data.splitlines()
+        per_run = (len(cg_lines) + 15) // 16
+        m_files = []
+        for idx in range(16):
+            part = sorted(cg_lines[idx * per_run:(idx + 1) * per_run])
+            mf = m_dir / f"r{idx:02d}.txt"
+            mf.write_bytes(b"\n".join(part) + b"\n")
+            m_files.append(str(mf))
+        ir_m16, out_m16 = callgrind_ir(binary, ["-m"] + m_files, env, work, work / "tmp" / "cg_m16.out")
+        limit_m16 = 18_000_000
+        ok_m16 = (out_m16 == exp_big) and (ir_m16 <= limit_m16)
+        report("sort-merge-insns-m16", ok_m16, f"Ir={ir_m16} limit={limit_m16} eq={out_m16 == exp_big}")
+
+        ext_tmp = work / "tmp" / "ext_runs"
+        ext_tmp.mkdir(parents=True, exist_ok=True)
+        ir_ext, out_ext = callgrind_ir(
+            binary,
+            ["-S", "64K", "-T", str(ext_tmp), str(cg_big)],
+            env,
+            work,
+            work / "tmp" / "cg_ext.out",
+        )
+        limit_ext = 38_000_000
+        ok_ext = (out_ext == exp_big) and (ir_ext <= limit_ext)
+        report("sort-merge-insns-ext", ok_ext, f"Ir={ir_ext} limit={limit_ext} eq={out_ext == exp_big}")
+
+        # 13b. Stage 5 pipe stdin instruction-count ceiling on 1 MiB text corpus.
+        pipe_out_file = work / "tmp" / "cg_pipe.out"
+        pipe_res = subprocess.run(
+            ["valgrind", "--tool=callgrind", f"--callgrind-out-file={pipe_out_file}", str(binary)],
+            input=cg_big_data,
+            env=env,
+            cwd=work,
+            capture_output=True,
+            timeout=180,
+        )
+        if pipe_res.returncode == 0:
+            m_p = re.search(r"^summary:\s*(\d+)", pipe_out_file.read_text(errors="replace"), re.M)
+            ir_pipe = int(m_p.group(1)) if m_p else -1
+            limit_pipe = 14_000_000
+            ok_pipe = (pipe_res.stdout == exp_big) and (0 <= ir_pipe <= limit_pipe)
+            report("sort-pipe-insns", ok_pipe, f"Ir={ir_pipe} limit={limit_pipe} eq={pipe_res.stdout == exp_big}")
+        else:
+            report("sort-pipe-insns", False, f"exit={pipe_res.returncode}")
+    else:
+        for row in (
+            "sort-plain-insns-big",
+            "sort-plain-insns-short",
+            "sort-keyed-insns-tk22",
+            "sort-keyed-insns-k2",
+            "sort-keyed-insns-sk11",
+            "sort-keyed-insns-f",
+            "sort-keyed-insns-n",
+            "sort-keyed-insns-n-real",
+            "sort-merge-insns-m16",
+            "sort-merge-insns-ext",
+            "sort-pipe-insns",
+        ):
+            report_skip(row, "valgrind not available")
+
+    # 10. Keyed sort retained allocation: scratch key buffers live in a nested
+    # region so only perm (8 B/line) + full-width lens (8 B/line) survive in region run.
+    got = run_prog(probe, ["-t", " ", "-k2,2", str(f_idx)], env, work)
+    ok = got.returncode == 0
+    if ok and ref is not None:
+        ref_res = run_prog(ref, ["-t", " ", "-k2,2", str(f_idx)], env, work)
+        ok = (ref_res.returncode == 0 and got.stdout == ref_res.stdout)
+    if ok:
+        ph = parse_phase(got.stderr)
+        limit = int(65537 * 16 * 1.25) + 8192
+        ok = ph["sort_bytes"] <= limit
+        report("sort-keyed-bytes", ok, f"sort_bytes={ph['sort_bytes']} limit={limit} lines=65537")
+    else:
+        report("sort-keyed-bytes", False, f"exit={got.returncode}")
+
+    # 12. Keyed / -f / -n / -h / -M / -d / -i boundary cases with n > 256 (radix path).
+    if ref is not None:
+        keyed_edges = [
+            ("tk22r-last-resort", ["-t", " ", "-k2,2r"],
+             [b"a x 1", b"b x 2", b"c a 3", b"a z 4", b"b  5", b"d", b"a x\x001", b"a x 0"] * 120),
+            ("global-r-k22", ["-r", "-t", " ", "-k2,2"],
+             [b"a x 1", b"b x 2", b"c a 3", b"a z 4", b"b  5", b"d"] * 120),
+            ("stable-k11-ties", ["-s", "-k1,1"],
+             [b"b 1", b"a 2", b"b 3", b"  a 4", b"\ta 5", b"b 6", b"c 7", b""] * 120),
+            ("fold-high-bytes", ["-f"],
+             [b"abc", b"ABC", b"AbC", b"_x", b"z", b"Z", b"\xe1a", b"\xc1a", b"a" * 20 + b"b", b"a" * 20 + b"B"] * 120),
+            ("fold-unique", ["-f", "-u"],
+             [b"B", b"a", b"b", b"A", b"aa", b"AA", b"Aa"] * 120),
+            ("numeric-extreme", ["-n"],
+             [b"-100000000000000000000002", b"-100000000000000000000001",
+              b"-1.5", b"-0.00000000000000002", b"-0.00000000000000001",
+              b"-0", b"-0.0", b"0", b"0.000", b"+0", b"abc", b"",
+              b"0.00000000000000001", b"0.00000000000000002", b"1.5",
+              b"100000000000000000000001", b"100000000000000000000002"] * 80),
+            ("numeric-stable-rev", ["-n", "-r", "-s"],
+             [b"0 a", b"-0 b", b"0.0 c", b"x d", b"-1 e", b"1 f", b"1.00 g"] * 120),
+            ("human-numeric", ["-h"],
+             [b"-2M", b"-1M", b"-2K", b"-1k", b"-100", b"-0M", b"0", b"0K",
+              b"500", b"1k", b"1K", b"1.5K", b"2K", b"1M", b"1G", b"1T", b"abc"] * 80),
+            ("month-ties", ["-M"],
+             [b"DEC 2", b"jan 1", b"JAN 3", b"feb 4", b"foo 5", b"bar 6", b"Aug 7", b"MAR 8"] * 120),
+            ("dict-fold", ["-d", "-f"],
+             [b"a-b", b"A_B", b"a b", b"ab", b"a!b", b"b-a", b"B A", b""] * 120),
+            ("nonprint", ["-i"],
+             [b"\x01b", b"a\x02", b"a\x7f", b"ab", b"\x00a", b"b"] * 120),
+            ("multi-key", ["-t:", "-k2,2n", "-k1,1r"],
+             [b"a:10:x", b"b:10:y", b"c:2:z", b"a:2:w", b"d:-5:q", b"b:0:p", b"a:0.0:r"] * 120),
+        ]
+        ke_bad = []
+        for name, opts, lines in keyed_edges:
+            data = b"\n".join(lines) + b"\n"
+            got = run_prog(binary, opts, env, work, stdin_data=data)
+            ref_res = run_prog(ref, opts, env, work, stdin_data=data)
+            if (got.returncode, got.stdout, got.stderr) != (ref_res.returncode, ref_res.stdout, ref_res.stderr):
+                ke_bad.append(f"{name}:mismatch")
+        report("sort-keyed-edges", not ke_bad, "ok" if not ke_bad else ",".join(ke_bad))
+
+        # 14. External merge & -m boundary cases (loser tree, stability, non-pow2, grow, -z, -u).
+        me_dir = work / "data" / "merge_edges"
+        me_tmp = work / "tmp" / "merge_edges_tmp"
+        me_dir.mkdir(parents=True, exist_ok=True)
+        me_tmp.mkdir(parents=True, exist_ok=True)
+        me_bad = []
+        # 256 KiB deterministic corpus -> ~4 runs at -S 64K (multi-level at --batch-size=3).
+        me_text = make_text_corpus(0x5EED4, 48, 256 * 1024)
+        me_file = me_dir / "ext_256k.txt"
+        me_file.write_bytes(me_text)
+        ext_cases = [
+            ("ext-plain", ["-S", "64K", "-T", str(me_tmp), str(me_file)]),
+            ("ext-rev", ["-r", "-S", "64K", "-T", str(me_tmp), str(me_file)]),
+            ("ext-uniq", ["-u", "-S", "64K", "-T", str(me_tmp), str(me_file)]),
+            ("ext-batch3", ["-S", "64K", "--batch-size=3", "-T", str(me_tmp), str(me_file)]),
+            ("ext-tk22", ["-t", " ", "-k2,2", "-S", "64K", "-T", str(me_tmp), str(me_file)]),
+            ("ext-sk11", ["-s", "-k1,1", "-S", "64K", "-T", str(me_tmp), str(me_file)]),
+            ("ext-fold", ["-f", "-S", "64K", "-T", str(me_tmp), str(me_file)]),
+            ("ext-num", ["-n", "-S", "64K", "-T", str(me_tmp), str(me_file)]),
+        ]
+        for name, opts in ext_cases:
+            got = run_prog(binary, opts, env, work)
+            ref_res = run_prog(ref, opts, env, work)
+            if (got.returncode, got.stdout, got.stderr) != (ref_res.returncode, ref_res.stdout, ref_res.stderr):
+                me_bad.append(f"{name}:mismatch")
+
+        # NUL-delimited multi-run merge (-z -S 64K).
+        me_z_file = me_dir / "ext_z.bin"
+        me_z_file.write_bytes(me_text.replace(b"\n", b"\x00"))
+        z_opts = ["-z", "-S", "64K", "-T", str(me_tmp), str(me_z_file)]
+        got_z = run_prog(binary, z_opts, env, work)
+        ref_z = run_prog(ref, z_opts, env, work)
+        if (got_z.returncode, got_z.stdout, got_z.stderr) != (ref_z.returncode, ref_z.stdout, ref_z.stderr):
+            me_bad.append("ext-z:mismatch")
+
+        # -m with non-power-of-two inputs, empty files, duplicates, and >64 KiB line (triggers grow).
+        f_a = me_dir / "m_a.txt"
+        f_b = me_dir / "m_b.txt"
+        f_c = me_dir / "m_c.txt"
+        f_e = me_dir / "m_empty.txt"
+        f_long = me_dir / "m_long.txt"
+        f_a.write_bytes(b"a 1\nb 1\nd 1\ne 1\n")
+        f_b.write_bytes(b"a 2\nc 2\nd 2\n")
+        f_c.write_bytes(b"b 3\nd 3\nf 3")  # no trailing newline
+        f_e.write_bytes(b"")
+        f_long.write_bytes(b"a " + b"x" * 70000 + b"\nz " + b"y" * 70000 + b"\n")
+        m_cases = [
+            ("m-5files-empty-long", ["-m", str(f_e), str(f_a), str(f_b), str(f_c), str(f_long)]),
+            ("m-stable-k11", ["-m", "-s", "-k1,1", str(f_a), str(f_b), str(f_c)]),
+            ("m-unique-k11", ["-m", "-u", "-k1,1", str(f_a), str(f_b), str(f_c)]),
+        ]
+        for name, opts in m_cases:
+            got = run_prog(binary, opts, env, work)
+            ref_res = run_prog(ref, opts, env, work)
+            if (got.returncode, got.stdout, got.stderr) != (ref_res.returncode, ref_res.stdout, ref_res.stderr):
+                me_bad.append(f"{name}:mismatch")
+        report("sort-merge-edges", not me_bad, "ok" if not me_bad else ",".join(me_bad))
+
+        # 15. Stage 5 chunk-boundary, straddling-line, multi-file, and pipe edge cases.
+        ce_dir = work / "data" / "chunk_edges"
+        ce_dir.mkdir(parents=True, exist_ok=True)
+        ce_bad = []
+        # Exact 122,880-byte chunk boundary straddles (line crossing 1, 2, and 3 chunks).
+        straddle_lines = [
+            b"z " + b"x" * 122870,
+            b"m " + b"y" * 20,  # straddles 122880 boundary
+            b"a " + b"p" * 300000,  # spans 3 chunks
+            b"b " + b"q" * 122878,
+            b"c " + b"r" * 122879,
+            b"d " + b"s" * 122880,
+            b"e " + b"t" * 122881,
+            b"",
+            b"k short",
+        ]
+        f_str = ce_dir / "straddle.txt"
+        f_str.write_bytes(b"\n".join(straddle_lines) + b"\n")
+        for name, opts in [
+            ("chunk-straddle-plain", [str(f_str)]),
+            ("chunk-straddle-rev", ["-r", str(f_str)]),
+            ("chunk-straddle-uniq", ["-u", str(f_str)]),
+            ("chunk-straddle-tk22", ["-t", " ", "-k2,2", str(f_str)]),
+            ("chunk-straddle-sk11", ["-s", "-k1,1", str(f_str)]),
+        ]:
+            got = run_prog(binary, opts, env, work)
+            ref_res = run_prog(ref, opts, env, work)
+            if (got.returncode, got.stdout, got.stderr) != (ref_res.returncode, ref_res.stdout, ref_res.stderr):
+                ce_bad.append(f"{name}:mismatch")
+
+        # Multi-file >120 KiB where file 1 lacks a trailing newline (must not join file 2).
+        f_mf1 = ce_dir / "mf1.txt"
+        f_mf2 = ce_dir / "mf2.txt"
+        f_mf1.write_bytes(make_text_corpus(0xAA11, 64, 150000).rstrip(b"\n"))
+        f_mf2.write_bytes(b"first_of_f2 line\n" + make_text_corpus(0xBB22, 64, 150000))
+        for name, opts in [
+            ("chunk-multifile-plain", [str(f_mf1), str(f_mf2)]),
+            ("chunk-multifile-k2", ["-k2", str(f_mf1), str(f_mf2)]),
+        ]:
+            got = run_prog(binary, opts, env, work)
+            ref_res = run_prog(ref, opts, env, work)
+            if (got.returncode, got.stdout, got.stderr) != (ref_res.returncode, ref_res.stdout, ref_res.stderr):
+                ce_bad.append(f"{name}:mismatch")
+
+        # Pipe >256 KiB across plain, keyed, -f, -n, -u, -r, -z.
+        pipe_256k = make_text_corpus(0xCC33, 64, 280000)
+        for name, opts, data in [
+            ("pipe-256k-plain", [], pipe_256k),
+            ("pipe-256k-rev-uniq", ["-r", "-u"], pipe_256k),
+            ("pipe-256k-tk22", ["-t", " ", "-k2,2"], pipe_256k),
+            ("pipe-256k-sk11", ["-s", "-k1,1"], pipe_256k),
+            ("pipe-256k-fold", ["-f"], pipe_256k),
+            ("pipe-256k-num", ["-n"], pipe_256k),
+            ("pipe-256k-zero", ["-z"], pipe_256k.replace(b"\n", b"\x00")),
+        ]:
+            got = run_prog(binary, opts, env, work, stdin_data=data)
+            ref_res = run_prog(ref, opts, env, work, stdin_data=data)
+            if (got.returncode, got.stdout, got.stderr) != (ref_res.returncode, ref_res.stdout, ref_res.stderr):
+                ce_bad.append(f"{name}:mismatch")
+        report("sort-chunk-edges", not ce_bad, "ok" if not ce_bad else ",".join(ce_bad))
+    else:
+        report_skip("sort-keyed-edges", "no --reference (GNU sort 9.11 required)")
+        report_skip("sort-merge-edges", "no --reference (GNU sort 9.11 required)")
+        report_skip("sort-chunk-edges", "no --reference (GNU sort 9.11 required)")
+
+    return int(bool(failures))
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        print(f"FAIL sort-work-test {error}", flush=True)
+        raise SystemExit(1)
