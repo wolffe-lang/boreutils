@@ -11,6 +11,8 @@ import json
 from pathlib import Path
 import re
 import subprocess
+import sys
+import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -174,6 +176,36 @@ class Gate(unittest.TestCase):
             self.assertEqual(len(dispatches), 2, workflow)
             for dispatch in dispatches:
                 self.assertEqual(tuple(dispatch.split()), expected, workflow)
+
+    def test_linux_sort_instruction_wiring(self):
+        gauntlet = blocks(self.main())["gauntlet"]
+        setup = "      - name: the Linux sort instruction counter\n        if: runner.os == 'Linux'\n"
+        gate = ("      - name: wolf test\n        env:\n"
+                "          BORE_REQUIRE_CALLGRIND: ${{ runner.os == 'Linux' && '1' || '0' }}\n"
+                "        run: tools/check-test\n")
+        self.assertIn(setup, gauntlet)
+        self.assertIn(gate, gauntlet)
+        start = gauntlet.index(setup)
+        setup_body = gauntlet[start:gauntlet.index("\n      - ", start + len(setup))]
+        self.assertIn("sudo apt-get install -y -qq --no-install-recommends valgrind", setup_body)
+        self.assertIn('valgrind --tool=callgrind --callgrind-out-file="$counts" /bin/true', setup_body)
+        self.assertIn("grep -Eq '^summary: [1-9][0-9]*$'", setup_body)
+        self.assertLess(start, gauntlet.index(gate))
+
+    def test_required_callgrind_rejects_missing_valgrind(self):
+        with tempfile.TemporaryDirectory(prefix="bore-missing-callgrind-") as scratch:
+            root = Path(scratch)
+            work = root / "not-created"
+            env = {"PATH": scratch, "HOME": scratch, "TMPDIR": scratch, "SHELL": "/bin/sh",
+                   "BORE_REQUIRE_CALLGRIND": "1"}
+            take = subprocess.run([
+                sys.executable, "-I", "-B", str(ROOT / "tools/sort-work-test"),
+                "--binary", str(root / "not-built"), "--probe", str(root / "not-built-probe"),
+                "--work", str(work),
+            ], env=env, capture_output=True, text=True, timeout=15)
+            self.assertEqual(take.returncode, 1, take.stdout + take.stderr)
+            self.assertIn("FAIL sort-work-test Valgrind is required for the sort instruction gates", take.stdout)
+            self.assertFalse(work.exists(), "missing Callgrind must fail before making a fixture")
 
     def test_deploy_not_selected_for_pull_requests(self):
         if "deploy" not in BASE["exempt_jobs"]:
