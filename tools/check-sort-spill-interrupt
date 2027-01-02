@@ -1,0 +1,87 @@
+#!/usr/bin/env python3
+"""Check sort cleanup after the first spill write (isolated Linux)."""
+import argparse
+import os
+from pathlib import Path
+import re
+import resource
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+
+ROOT = Path(__file__).resolve().parent
+
+
+def run(trigger, binary, name, use_tmp, sig, ignored):
+    with tempfile.TemporaryDirectory(prefix='interrupt-') as temp:
+        directory = Path(temp)
+        output = directory / 'outputs'
+        output.mkdir()
+        unrelated = output / 'keep-me'
+        unrelated.write_bytes(b'untouched\n')
+        home = directory / 'home'
+        home.mkdir()
+        data = b''.join(f'{i:06d} line\n'.encode() for i in range(37000, 0, -1))
+        source = directory / 'input'
+        source.write_bytes(data)
+        env = {'PATH': '/usr/bin:/bin', 'HOME': str(home), 'SHELL': '/bin/sh', 'LC_ALL': 'C',
+               'TMPDIR': str(output)}
+        pattern = 'sort'
+        argv = ['--batch-size=2', '-S', '64K'] + ([] if use_tmp else ['-T', str(output)]) + [str(source)]
+        result = subprocess.run([trigger, str(output), pattern, 'ignore' if ignored else 'default', str(int(sig)),
+                                 str(binary), *argv], cwd=directory, env=env, stdin=subprocess.DEVNULL,
+                                capture_output=True, timeout=20)
+        got = re.findall(rb'^WITNESS sent=1 raw=(\d+)$', result.stderr, re.M)
+        if result.returncode or len(got) != 1:
+            raise RuntimeError(f'no controlled interruption: trigger exit {result.returncode}: {result.stderr[-300:]!r}')
+        st = int(got[0])
+        kept = sorted(q for q in output.iterdir() if q.name.startswith(pattern))
+        untouched = source.read_bytes() == data and unrelated.read_bytes() == b'untouched\n'
+        if ignored:
+            good = os.WIFEXITED(st) and os.WEXITSTATUS(st) == 0
+            good &= not kept and result.stdout == b''.join(sorted(data.splitlines(keepends=True)))
+        else:
+            good = os.WIFSIGNALED(st) and os.WTERMSIG(st) == sig
+            good &= not kept
+        print(f'{"PASS" if good and untouched else "FAIL"} {name} raw={st} owned-files={len(kept)} untouched={int(untouched)}', flush=True)
+        return bool(good and untouched)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--bin', type=Path, required=True, help='directory holding sort and csplit')
+    parser.add_argument('--gnu', action='store_true', help='require the GNU 9.11 oracle')
+    args = parser.parse_args()
+    if sys.platform != 'linux':
+        print('REFUSED Linux syscall-stop witness required')
+        return 75
+    cc = shutil.which('cc')
+    if not cc:
+        print('REFUSED cc required')
+        return 75
+    binaries = {n: (args.bin / n).resolve() for n in ('sort',)}
+    if args.gnu:
+        for name, exe in binaries.items():
+            version = subprocess.check_output([exe, '--version'], text=True).splitlines()[0]
+            assert version == f'{name} (GNU coreutils) 9.11', version
+            print(f'ORACLE {version}')
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    rows = (
+        ('sort-spill-int', False, signal.SIGINT, False),
+        ('sort-tmpdir-int', True, signal.SIGINT, False),
+        ('sort-spill-kill', True, signal.SIGKILL, False),
+        ('sort-inherited-hup', True, signal.SIGHUP, True),
+    )
+    with tempfile.TemporaryDirectory(prefix='output-trigger-') as tmp:
+        helper = str(Path(tmp) / 'trigger')
+        subprocess.run([cc, '-std=gnu11', '-Wall', '-Wextra', '-Werror', '-O2',
+                        str(ROOT / 'interrupt-at-spill-write.c'), '-o', helper], check=True, timeout=30)
+        results = [run(helper, binaries['sort'], *case) for case in rows]
+    print(f'interrupt-output: {sum(results)} passed, {len(results)-sum(results)} failed')
+    return int(not all(results))
+
+
+if __name__ == '__main__':
+    sys.exit(main())
